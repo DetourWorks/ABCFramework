@@ -1,0 +1,8 @@
+#pragma once
+#include <abc/brand_config.hpp>
+#include <string_view>
+ABC_NAMESPACE_BEGIN
+namespace ue5::generated {
+inline constexpr std::string_view kBuildProfileSchema = R"ABC_UE_SCHEMA(@ABC_UE5_BUILD_PROFILE_SCHEMA_JSON@)ABC_UE_SCHEMA";
+}
+ABC_NAMESPACE_END

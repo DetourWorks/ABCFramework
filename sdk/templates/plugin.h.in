@@ -1,0 +1,35 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/plugin.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/ui.h"
+#include "@ABC_BRAND_LOWER@/sdk/version.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct @ABC_BRAND_PASCAL@HostApiV1 {
+    uint32_t struct_size; uint16_t api_major; uint16_t api_minor; void* host_context;
+    @ABC_BRAND_PASCAL@AllocatorV1 allocator;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *query_service)(void* host_context, @ABC_BRAND_PASCAL@StringViewV1 service_id, uint32_t minimum_version, const void** service);
+} @ABC_BRAND_PASCAL@HostApiV1;
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@PluginRenderCallbackV1)(
+    void* plugin_context, const @ABC_BRAND_PASCAL@UiServiceV1* ui);
+typedef struct @ABC_BRAND_PASCAL@PluginDescriptorV1 {
+    uint32_t struct_size; uint16_t api_major; uint16_t api_minor;
+    @ABC_BRAND_PASCAL@StringViewV1 id; @ABC_BRAND_PASCAL@StringViewV1 name; @ABC_BRAND_PASCAL@StringViewV1 author; @ABC_BRAND_PASCAL@StringViewV1 version;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *on_load)(const @ABC_BRAND_PASCAL@HostApiV1* host, void** plugin_context);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *on_start)(void* plugin_context);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *on_stop)(void* plugin_context, uint32_t deadline_milliseconds);
+    void (@ABC_BRAND_UPPER@_CALL *on_unload)(void* plugin_context);
+    void (@ABC_BRAND_UPPER@_CALL *on_update)(void* plugin_context, double delta_seconds);
+    @ABC_BRAND_PASCAL@PluginRenderCallbackV1 on_draw;
+#if @ABC_SDK_HAS_PLUGIN_OVERLAY@
+    // Persistent game-window overlay. Runs every render frame while started,
+    // including while the plugin catalog window is closed. Do not create UI
+    // windows here; use draw_screen_primitives or other draw-only operations.
+    @ABC_BRAND_PASCAL@PluginRenderCallbackV1 on_overlay;
+#endif
+} @ABC_BRAND_PASCAL@PluginDescriptorV1;
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@PluginEntryV1Fn)(@ABC_BRAND_PASCAL@PluginDescriptorV1* descriptor);
+#ifdef __cplusplus
+}
+#endif

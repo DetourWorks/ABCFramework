@@ -1,0 +1,55 @@
+// AUTO-GENERATED from ABCFramework/sdk/templates/; edit the template instead.
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_UNITY_OVERLAY_SERVICE_V1_ID "@ABC_BRAND_LOWER@.unity.overlay"
+#define @ABC_BRAND_UPPER@_UNITY_OVERLAY_SERVICE_V1_VERSION 1u
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef enum @ABC_BRAND_PASCAL@UnityOverlayFrameFlagsV1 {
+    @ABC_BRAND_UPPER@_UNITY_OVERLAY_FRAME_V1_NONE = 0
+} @ABC_BRAND_PASCAL@UnityOverlayFrameFlagsV1;
+typedef struct @ABC_BRAND_PASCAL@UnityOverlayFrameV1 {
+    uint32_t struct_size; uint32_t flags; void* user;
+    uint32_t viewport_width; uint32_t viewport_height;
+    int (@ABC_BRAND_UPPER@_CALL *project)(
+        void* user, const double world[3], float screen[2], double* depth);
+    int (@ABC_BRAND_UPPER@_CALL *measure_text)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 text, float scale, float* width, float* height);
+    int (@ABC_BRAND_UPPER@_CALL *draw_text)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 text, float x, float y,
+        uint32_t color_rgba, float scale);
+    int (@ABC_BRAND_UPPER@_CALL *draw_line)(
+        void* user, float start_x, float start_y, float end_x, float end_y,
+        uint32_t color_rgba, float thickness);
+    int (@ABC_BRAND_UPPER@_CALL *draw_rect)(
+        void* user, float x, float y, float width, float height,
+        uint32_t color_rgba);
+} @ABC_BRAND_PASCAL@UnityOverlayFrameV1;
+// The host calls every subscriber on one thread for the frame, in subscription
+// order, from inside Present.  The frame and every function in it are valid only
+// until the callback returns; nothing in it may be retained.
+//
+// This is NOT the UE Game thread, and it is NOT a Unity UGUI canvas hook.  @ABC_BRAND_PASCAL@'s
+// overlay presents on the game's swapchain, so the callback runs on whatever thread
+// calls Present -- which is why the render-domain rules in plugin.h apply here: no
+// allocation, no blocking, no IL2CPP.
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@UnityOverlayDrawCallbackV1)(
+    void* user, const @ABC_BRAND_PASCAL@UnityOverlayFrameV1* frame);
+typedef struct @ABC_BRAND_PASCAL@UnityOverlayServiceV1 {
+    uint32_t struct_size; uint32_t service_version; void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *subscribe)(
+        void* user, @ABC_BRAND_PASCAL@UnityOverlayDrawCallbackV1 callback, void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unsubscribe)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+} @ABC_BRAND_PASCAL@UnityOverlayServiceV1;
+// A successful unsubscribe prevents future callback admission and normally
+// drains an already-entered callback before returning. Self-unsubscribe from
+// that callback only closes future admission; callback_user must remain valid
+// until the current callback returns.
+
+#ifdef __cplusplus
+}
+#endif

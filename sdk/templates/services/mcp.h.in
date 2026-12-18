@@ -1,0 +1,64 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/mcp.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_MCP_SERVICE_V1_ID "@ABC_BRAND_LOWER@.mcp"
+#define @ABC_BRAND_UPPER@_MCP_SERVICE_V1_VERSION 1u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@McpDomainV1 {
+    @ABC_BRAND_UPPER@_MCP_DOMAIN_V1_LIFECYCLE = 1,
+    @ABC_BRAND_UPPER@_MCP_DOMAIN_V1_WORKER = 2,
+    @ABC_BRAND_UPPER@_MCP_DOMAIN_V1_GAME = 3
+} @ABC_BRAND_PASCAL@McpDomainV1;
+
+typedef enum @ABC_BRAND_PASCAL@McpToolFlagsV1 {
+    @ABC_BRAND_UPPER@_MCP_TOOL_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_MCP_TOOL_V1_READ_ONLY = 1u << 0u,
+    @ABC_BRAND_UPPER@_MCP_TOOL_V1_DESTRUCTIVE = 1u << 1u
+} @ABC_BRAND_PASCAL@McpToolFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@McpToolSpecV1 {
+    uint32_t struct_size;
+    uint32_t domain;
+    uint32_t flags;
+    uint32_t reserved;
+    // Local tool name; the host prefixes it with the owning plugin ID.
+    @ABC_BRAND_PASCAL@StringViewV1 name;
+    @ABC_BRAND_PASCAL@StringViewV1 title;
+    @ABC_BRAND_PASCAL@StringViewV1 description;
+    // UTF-8 JSON Schema object, copied before register_tool returns.
+    @ABC_BRAND_PASCAL@StringViewV1 input_schema;
+} @ABC_BRAND_PASCAL@McpToolSpecV1;
+
+// arguments is borrowed for the callback duration. Copy it for asynchronous work.
+// Complete exactly once with a standard MCP CallToolResult JSON object.
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@McpToolCallbackV1)(
+    void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 request, @ABC_BRAND_PASCAL@StringViewV1 arguments);
+
+typedef struct @ABC_BRAND_PASCAL@McpServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_tool)(
+        void* user, const @ABC_BRAND_PASCAL@McpToolSpecV1* spec, @ABC_BRAND_PASCAL@McpToolCallbackV1 callback,
+        void* callback_user, @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release_tool)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    // Result supports text and inline image content, e.g.
+    // {"content":[{"type":"image","mimeType":"image/png","data":"<base64>"}]}.
+    // The host copies result_json without parsing or I/O on the caller's domain.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *complete)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 request, @ABC_BRAND_PASCAL@StringViewV1 result_json);
+    // Deferred Game work must check this immediately before applying a change.
+    // Expired, cancelled, completed or stopped requests report active = 0.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *request_active)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 request, int32_t* active);
+} @ABC_BRAND_PASCAL@McpServiceV1;
+
+#ifdef __cplusplus
+}
+#endif

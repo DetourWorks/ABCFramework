@@ -1,0 +1,34 @@
+#pragma once
+
+#include <abc/brand_config.hpp>
+#include <array>
+#include <string>
+#include <string_view>
+
+#define ABC_LAUNCHER_GAME_EXECUTABLE_A "@ABC_GAME_EXECUTABLE@"
+#define ABC_LAUNCHER_GAME_EXECUTABLE_W L"@ABC_GAME_EXECUTABLE@"
+#define ABC_LAUNCHER_ARMED_EVENT_W L"Local\\@ABC_BRAND_PASCAL@@ABC_LAUNCHER_ARMED_EVENT_SUFFIX@"
+#cmakedefine01 ABC_MANUAL_MAP_COMPATIBILITY
+#cmakedefine01 ABC_LAUNCHER_RELEASE_SHARE_LINKS
+#cmakedefine01 ABC_LAUNCHER_RELEASE_PROCESS_IMAGE_NAME
+#cmakedefine01 ABC_LAUNCHER_ENABLE_PROXY_TOOLS
+
+ABC_NAMESPACE_BEGIN
+namespace launcher_policy {
+inline constexpr std::wstring_view kLauncherProcessNames[]{
+    @ABC_LAUNCHER_PROCESS_NAMES_INITIALIZER@
+};
+inline constexpr std::array<std::wstring_view, @ABC_LAUNCHER_PROCESS_PREFIX_COUNT@>
+    kLauncherProcessPrefixes{
+        @ABC_LAUNCHER_PROCESS_PREFIXES_INITIALIZER@
+    };
+}
+namespace launcher::release_metadata {
+inline const std::string kReleaseRepository = ABC_TEXT("@ABC_RELEASE_REPOSITORY@");
+inline const std::string kReleasePageUrl = ABC_TEXT("https://github.com/@ABC_RELEASE_REPOSITORY@/releases/latest");
+inline constexpr std::string_view kReleaseRuntimeAssetSuffix{"-runtime.zip"};
+inline const std::wstring kLauncherExecutableName = ABC_TEXT(L"" ABC_BRAND_PASCAL L"Launcher.exe");
+inline const std::string kReleaseQuarkUrl = ABC_TEXT("@ABC_RELEASE_QUARK_URL@");
+inline const std::string kReleaseBaiduUrl = ABC_TEXT("@ABC_RELEASE_BAIDU_URL@");
+}
+ABC_NAMESPACE_END

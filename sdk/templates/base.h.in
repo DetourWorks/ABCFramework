@@ -1,0 +1,63 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/base.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define @ABC_BRAND_UPPER@_CALL __cdecl
+#if defined(__cplusplus)
+#define @ABC_BRAND_UPPER@_SDK_EXPORT extern "C" __declspec(dllexport)
+#else
+#define @ABC_BRAND_UPPER@_SDK_EXPORT __declspec(dllexport)
+#endif
+#else
+#define @ABC_BRAND_UPPER@_CALL
+#define @ABC_BRAND_UPPER@_SDK_EXPORT
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct @ABC_BRAND_PASCAL@StringViewV1 { const char* data; size_t size; } @ABC_BRAND_PASCAL@StringViewV1;
+typedef struct @ABC_BRAND_PASCAL@ByteSpanV1 { const uint8_t* data; size_t size; } @ABC_BRAND_PASCAL@ByteSpanV1;
+typedef struct @ABC_BRAND_PASCAL@MutableByteSpanV1 { uint8_t* data; size_t size; } @ABC_BRAND_PASCAL@MutableByteSpanV1;
+
+typedef enum @ABC_BRAND_PASCAL@StatusCodeV1 {
+    @ABC_BRAND_UPPER@_STATUS_V1_OK = 0,
+    @ABC_BRAND_UPPER@_STATUS_V1_INVALID_ARGUMENT = 1,
+    @ABC_BRAND_UPPER@_STATUS_V1_UNAVAILABLE = 2,
+    @ABC_BRAND_UPPER@_STATUS_V1_NOT_FOUND = 3,
+    @ABC_BRAND_UPPER@_STATUS_V1_BUFFER_TOO_SMALL = 4,
+    @ABC_BRAND_UPPER@_STATUS_V1_FAILED = 5,
+    @ABC_BRAND_UPPER@_STATUS_V1_TIMEOUT = 6,
+    @ABC_BRAND_UPPER@_STATUS_V1_PERMISSION_DENIED = 7,
+    @ABC_BRAND_UPPER@_STATUS_V1_CONFLICT = 8,
+    @ABC_BRAND_UPPER@_STATUS_V1_CANCELLED = 9
+} @ABC_BRAND_PASCAL@StatusCodeV1;
+
+typedef struct @ABC_BRAND_PASCAL@StatusV1 {
+    uint32_t code;
+    uint32_t reserved;
+    @ABC_BRAND_PASCAL@StringViewV1 message;
+} @ABC_BRAND_PASCAL@StatusV1;
+
+typedef struct @ABC_BRAND_PASCAL@AllocatorV1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    void* user;
+    void* (@ABC_BRAND_UPPER@_CALL *allocate)(void* user, size_t size, size_t alignment);
+    void* (@ABC_BRAND_UPPER@_CALL *reallocate)(void* user, void* memory, size_t size, size_t alignment);
+    void (@ABC_BRAND_UPPER@_CALL *release)(void* user, void* memory, size_t alignment);
+} @ABC_BRAND_PASCAL@AllocatorV1;
+
+typedef struct @ABC_BRAND_PASCAL@GenerationHandleV1 { uint64_t id; uint64_t generation; } @ABC_BRAND_PASCAL@GenerationHandleV1;
+typedef enum @ABC_BRAND_PASCAL@FeatureStateV1 {
+    @ABC_BRAND_UPPER@_FEATURE_V1_UNAVAILABLE = 0,
+    @ABC_BRAND_UPPER@_FEATURE_V1_AVAILABLE = 1
+} @ABC_BRAND_PASCAL@FeatureStateV1;
+
+#ifdef __cplusplus
+}
+#endif

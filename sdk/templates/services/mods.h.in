@@ -1,0 +1,70 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/mods.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+#define @ABC_BRAND_UPPER@_MODS_SERVICE_V1_ID "@ABC_BRAND_LOWER@.mods"
+#define @ABC_BRAND_UPPER@_MODS_SERVICE_V1_VERSION 1u
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct @ABC_BRAND_PASCAL@ModEntryV1 {
+    uint32_t struct_size;
+    uint32_t enabled;
+    uint32_t disabled_files;
+    uint32_t index_complete;
+    @ABC_BRAND_PASCAL@StringViewV1 key;
+    @ABC_BRAND_PASCAL@StringViewV1 name;
+    // Comma-separated vehicle identifiers, derived from container paths; vehicle cleanup only.
+    @ABC_BRAND_PASCAL@StringViewV1 vehicles;
+    @ABC_BRAND_PASCAL@StringViewV1 analysis_error;
+    // Optional tail: comma-separated classification identifiers from resource directories.
+    // Presentation only; a shared group does not imply a conflict or support for cleanup.
+    @ABC_BRAND_PASCAL@StringViewV1 resource_groups;
+    // Optional tail: the directory containing this mod, relative to ~mods, with '/' separators.
+    // Empty for a mod directly under ~mods. Preserves the original folder name casing.
+    @ABC_BRAND_PASCAL@StringViewV1 parent_folder;
+#if @ABC_SDK_MOD_ENTRY_HAS_CATALOG_REVISION@
+    // Optional tail. Changes when the source directory or container set changes.
+    // Compare only within this service lifetime. Zero means unavailable.
+    uint64_t catalog_revision;
+#endif
+} @ABC_BRAND_PASCAL@ModEntryV1;
+typedef int (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@ModVisitorV1)(void* user, const @ABC_BRAND_PASCAL@ModEntryV1* entry);
+typedef int (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@ModAssetVisitorV1)(void* user, @ABC_BRAND_PASCAL@StringViewV1 package_path);
+typedef struct @ABC_BRAND_PASCAL@ModsServiceV1 {
+    uint32_t struct_size; uint32_t service_version; void* user;
+    // Any thread, immutable process startup mode: 1 = compatibility, 0 = hot.
+    uint32_t (@ABC_BRAND_UPPER@_CALL *compatibility_mode)(void* user);
+    // Lifecycle/Worker only. Visitors run synchronously without internal locks held;
+    // all views expire on callback return. No callbacks are retained.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *enumerate)(void* user, @ABC_BRAND_PASCAL@ModVisitorV1 visitor, void* visitor_user);
+    // Writes the same settings as Launcher; enabling atomically disables conflicting mods unless the
+    // selection is forced (`forceLoad`), when they stay enabled and engine read priority settles overlaps.
+    // The runtime watcher applies the selection. OK is a saved choice, not proof of mounting/GC.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *set_enabled)(void* user, @ABC_BRAND_PASCAL@StringViewV1 key, uint32_t enabled);
+    // Enumerates package paths from the complete index; fails if any container is unreadable.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *assets)(void* user, @ABC_BRAND_PASCAL@StringViewV1 key,
+        @ABC_BRAND_PASCAL@ModAssetVisitorV1 visitor, void* visitor_user);
+    // Worker only. Applies and verifies the effective selection. Conflicting mods keep their
+    // current mounts and are reported in pak-mods.json; a forced selection mounts them instead and
+    // reports them under `forcedConflicts`. Unrelated mods still synchronize.
+    // A failed preflight or mount leaves other candidates eligible after safe cleanup.
+    // A failure's status.message is valid until the next synchronize call on this thread.
+    // Does not clear resident UObjects. Compatibility mode returns CONFLICT.
+    // Hot mode also returns CONFLICT when selected scripts require world reload.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *synchronize)(void* user);
+    // Optional V1 tail. Worker: freezes a full-fidelity mount selection and visits
+    // its package referencer closure. Returning zero cancels preparation. No UObject work.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *prepare_world_reload)(void* user,
+        @ABC_BRAND_PASCAL@ModAssetVisitorV1 visitor, void* visitor_user, @ABC_BRAND_PASCAL@GenerationHandleV1* transaction);
+    // Game only, after the requested old world has ended actors: swaps the prepared
+    // containers without schema-retention overlays. Caller retires package names first.
+    // UNAVAILABLE / NOT_FOUND reject before mutation, so restore the retired names.
+    // FAILED can mean a partial swap. CONFLICT indicates an already committed token.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *commit_world_reload)(void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 transaction);
+    // Any thread: releases an unused/completed transaction. After commit, subsequent
+    // selection changes remain staged until the next full world reload in this process.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *finish_world_reload)(void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 transaction);
+} @ABC_BRAND_PASCAL@ModsServiceV1;
+#ifdef __cplusplus
+}
+#endif

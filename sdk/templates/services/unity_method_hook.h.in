@@ -1,0 +1,106 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/unity_method_hook.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/services/unity_metadata.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/il2cpp.h"
+#define @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_SERVICE_V1_ID "@ABC_BRAND_LOWER@.unity.method-hook"
+#define @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_V1_INTERPRETED 1u
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookRequestV1 {
+    uint32_t struct_size;
+    @ABC_BRAND_PASCAL@UnityMethodRequestV1 method;
+    void* detour;
+    /* Published before the first callback can run. Must outlive the hook. */
+    uintptr_t* passthrough;
+    @ABC_BRAND_PASCAL@StringViewV1 label;
+    /* Optional named native ABI evidence in the active host Unity Profile. */
+    @ABC_BRAND_PASCAL@StringViewV1 abi_evidence;
+} @ABC_BRAND_PASCAL@UnityMethodHookRequestV1;
+
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookInfoV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    uintptr_t original;
+    @ABC_BRAND_PASCAL@GenerationHandleV1 handle;
+} @ABC_BRAND_PASCAL@UnityMethodHookInfoV1;
+
+/* create/refresh require the observed Game domain. The host validates the exact
+ * method shape and Profile instruction evidence. Interpreted methods change only
+ * their own verified dispatch aliases; a shared interpreter body is never hooked.
+ * Each detour must acquire a callback lease, including passthrough invocations.
+ * A failed lease acquisition must immediately call original and return.
+ * release disables the source before draining leases. After scope stop starts,
+ * leases fail and callbacks may only call original. Native methods may omit an
+ * unused MethodInfo argument; interpreted callbacks must match the exact opaque
+ * MethodInfo identity they resolved inside with_runtime.
+ * ABI evidence failure or dispatch ownership change returns UNAVAILABLE. */
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *create)(void*, const @ABC_BRAND_PASCAL@UnityMethodHookRequestV1*, @ABC_BRAND_PASCAL@UnityMethodHookInfoV1*);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *refresh)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *begin_callback)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1, @ABC_BRAND_PASCAL@GenerationHandleV1*);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *end_callback)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    /* Borrow V2 only during a live callback lease on the observed Game thread.
+     * Background detours receive PERMISSION_DENIED and must pass through. */
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *with_runtime)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1 callback_lease,
+        @ABC_BRAND_PASCAL@Il2CppCallbackV2, void* callback_user);
+} @ABC_BRAND_PASCAL@UnityMethodHookServiceV1;
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_SERVICE_V2_ID      @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_SERVICE_V1_ID
+#define @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_SERVICE_V2_VERSION 2u
+
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookSpecV2 {
+    uint32_t struct_size;
+    uint32_t flags;        /* @ABC_BRAND_PASCAL@HookFlagsV2 (default: disabled on creation!) */
+    int32_t  priority;     /* @ABC_BRAND_PASCAL@HookPriorityV2, clamped to [-1000, 1000] */
+    uint32_t reserved;
+    @ABC_BRAND_PASCAL@UnityMethodRequestV1 method;
+    void* detour;
+    @ABC_BRAND_PASCAL@StringViewV1 label;
+    @ABC_BRAND_PASCAL@StringViewV1 abi_evidence;
+} @ABC_BRAND_PASCAL@UnityMethodHookSpecV2;
+
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookInfoV2 {
+    uint32_t struct_size;
+    uint32_t flags;        /* @ABC_BRAND_UPPER@_UNITY_METHOD_HOOK_V1_INTERPRETED bitmask */
+    uint32_t chain_index;
+    uint32_t enabled;
+    uintptr_t resolved_target; /* AOT: canonical entry; Interpreted: MethodInfo* */
+    uintptr_t original;        /* Immutable host next_stub callable pointer */
+    @ABC_BRAND_PASCAL@GenerationHandleV1 handle;
+} @ABC_BRAND_PASCAL@UnityMethodHookInfoV2;
+
+typedef struct @ABC_BRAND_PASCAL@UnityMethodHookServiceV2 {
+    /* V1 binary-compatible prefix */
+    uint32_t struct_size;
+    uint32_t service_version; /* 2u */
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *create)(void*, const @ABC_BRAND_PASCAL@UnityMethodHookRequestV1*, @ABC_BRAND_PASCAL@UnityMethodHookInfoV1*);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *refresh)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *begin_callback)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1, @ABC_BRAND_PASCAL@GenerationHandleV1*);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *end_callback)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *with_runtime)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1 callback_lease,
+        @ABC_BRAND_PASCAL@Il2CppCallbackV2, void* callback_user);
+
+    /* V2 additions */
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *create_v2)(void*, const @ABC_BRAND_PASCAL@UnityMethodHookSpecV2*, @ABC_BRAND_PASCAL@UnityMethodHookInfoV2*);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *enable)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *disable)(void*, @ABC_BRAND_PASCAL@GenerationHandleV1);
+} @ABC_BRAND_PASCAL@UnityMethodHookServiceV2;
+
+#ifdef __cplusplus
+}
+#endif

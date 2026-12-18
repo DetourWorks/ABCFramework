@@ -1,0 +1,285 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ui_resources.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_WINDOW_SERVICE_V1_ID "@ABC_BRAND_LOWER@.window"
+#define @ABC_BRAND_UPPER@_WINDOW_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_FONT_SERVICE_V1_ID "@ABC_BRAND_LOWER@.font"
+#define @ABC_BRAND_UPPER@_FONT_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_TEXTURE_SERVICE_V1_ID "@ABC_BRAND_LOWER@.texture"
+#define @ABC_BRAND_UPPER@_TEXTURE_SERVICE_V1_VERSION 1u
+#if @ABC_SDK_HAS_GPU_TEXTURE@
+#define @ABC_BRAND_UPPER@_GPU_TEXTURE_SERVICE_V1_ID "@ABC_BRAND_LOWER@.texture.gpu"
+#define @ABC_BRAND_UPPER@_GPU_TEXTURE_SERVICE_V1_VERSION 1u
+#endif
+#define @ABC_BRAND_UPPER@_INPUT_SERVICE_V1_ID "@ABC_BRAND_LOWER@.input"
+#define @ABC_BRAND_UPPER@_INPUT_SERVICE_V1_VERSION 1u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@WindowFlagsV1 {
+    @ABC_BRAND_UPPER@_WINDOW_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_WINDOW_V1_NO_SAVED_SETTINGS = 1u << 0u,
+    @ABC_BRAND_UPPER@_WINDOW_V1_NO_COLLAPSE = 1u << 1u
+} @ABC_BRAND_PASCAL@WindowFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@WindowSpecV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    @ABC_BRAND_PASCAL@StringViewV1 id;
+    @ABC_BRAND_PASCAL@StringViewV1 title;
+    float initial_width;
+    float initial_height;
+    float minimum_width;
+    float minimum_height;
+    float maximum_width;
+    float maximum_height;
+    int32_t default_open;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@WindowSpecV1;
+
+typedef struct @ABC_BRAND_PASCAL@WindowStateV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    float width;
+    float height;
+    uint64_t ui_generation;
+    int32_t open;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@WindowStateV1;
+
+typedef enum @ABC_BRAND_PASCAL@GlyphRangeV1 {
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_DEFAULT = 0,
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_LATIN = 1,
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_CYRILLIC = 2,
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_JAPANESE = 3,
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_CHINESE_FULL = 4,
+    // The Basic Multilingual Plane private use area (U+E000..U+F8FF), where icon fonts
+    // such as Material Symbols place their glyphs.
+    @ABC_BRAND_UPPER@_GLYPH_RANGE_V1_PRIVATE_USE = 5
+} @ABC_BRAND_PASCAL@GlyphRangeV1;
+
+typedef struct @ABC_BRAND_PASCAL@FontRequestV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    @ABC_BRAND_PASCAL@StringViewV1 relative_path;
+    float size_pixels;
+    uint32_t glyph_range;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@FontRequestV1;
+
+typedef enum @ABC_BRAND_PASCAL@FontStateFlagsV1 {
+    @ABC_BRAND_UPPER@_FONT_STATE_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_FONT_STATE_V1_QUEUED = 1u << 0u,
+    @ABC_BRAND_UPPER@_FONT_STATE_V1_READY = 1u << 1u,
+    @ABC_BRAND_UPPER@_FONT_STATE_V1_FAILED = 1u << 2u,
+    @ABC_BRAND_UPPER@_FONT_STATE_V1_STALE_DEVICE = 1u << 3u
+} @ABC_BRAND_PASCAL@FontStateFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@FontStateV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    float effective_size_pixels;
+    float scale;
+    uint64_t device_generation;
+    int32_t ready;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@FontStateV1;
+
+typedef enum @ABC_BRAND_PASCAL@TextureFormatV1 {
+    @ABC_BRAND_UPPER@_TEXTURE_FORMAT_V1_AUTO = 0,
+    @ABC_BRAND_UPPER@_TEXTURE_FORMAT_V1_RGBA8 = 1
+} @ABC_BRAND_PASCAL@TextureFormatV1;
+
+typedef enum @ABC_BRAND_PASCAL@TextureStateFlagsV1 {
+    @ABC_BRAND_UPPER@_TEXTURE_STATE_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_TEXTURE_STATE_V1_QUEUED = 1u << 0u,
+    @ABC_BRAND_UPPER@_TEXTURE_STATE_V1_READY = 1u << 1u,
+    @ABC_BRAND_UPPER@_TEXTURE_STATE_V1_FAILED = 1u << 2u,
+    @ABC_BRAND_UPPER@_TEXTURE_STATE_V1_STALE_DEVICE = 1u << 3u
+} @ABC_BRAND_PASCAL@TextureStateFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@TextureRequestV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    @ABC_BRAND_PASCAL@StringViewV1 relative_path;
+    @ABC_BRAND_PASCAL@ByteSpanV1 encoded_bytes;
+    uint32_t format;
+    // Required for @ABC_BRAND_UPPER@_TEXTURE_FORMAT_V1_RGBA8. Encoded formats discover
+    // dimensions during decode and leave these fields zero.
+    uint32_t width;
+    uint32_t height;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@TextureRequestV1;
+
+typedef struct @ABC_BRAND_PASCAL@TextureStateV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint64_t device_generation;
+    uint64_t byte_size;
+} @ABC_BRAND_PASCAL@TextureStateV1;
+
+typedef enum @ABC_BRAND_PASCAL@InputModifiersV1 {
+    @ABC_BRAND_UPPER@_INPUT_MODIFIER_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_INPUT_MODIFIER_V1_SHIFT = 1u << 0u,
+    @ABC_BRAND_UPPER@_INPUT_MODIFIER_V1_CONTROL = 1u << 1u,
+    @ABC_BRAND_UPPER@_INPUT_MODIFIER_V1_ALT = 1u << 2u,
+    @ABC_BRAND_UPPER@_INPUT_MODIFIER_V1_SUPER = 1u << 3u
+} @ABC_BRAND_PASCAL@InputModifiersV1;
+
+typedef enum @ABC_BRAND_PASCAL@InputCaptureFlagsV1 {
+    @ABC_BRAND_UPPER@_INPUT_CAPTURE_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_INPUT_CAPTURE_V1_MOUSE = 1u << 0u,
+    @ABC_BRAND_UPPER@_INPUT_CAPTURE_V1_KEYBOARD = 1u << 1u,
+    @ABC_BRAND_UPPER@_INPUT_CAPTURE_V1_TEXT = 1u << 2u
+} @ABC_BRAND_PASCAL@InputCaptureFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@InputSnapshotV1 {
+    uint32_t struct_size;
+    uint32_t modifiers;
+    uint64_t sequence;
+    uint64_t timestamp_milliseconds;
+    float mouse_x;
+    float mouse_y;
+    int32_t mouse_wheel;
+    uint32_t capture_flags;
+    uint8_t keys[32];
+    uint8_t mouse_buttons;
+    uint8_t reserved[7];
+} @ABC_BRAND_PASCAL@InputSnapshotV1;
+
+typedef struct @ABC_BRAND_PASCAL@HotkeySpecV1 {
+    uint32_t struct_size;
+    uint32_t modifiers;
+    uint32_t virtual_key;
+    uint32_t flags;
+    @ABC_BRAND_PASCAL@StringViewV1 id;
+} @ABC_BRAND_PASCAL@HotkeySpecV1;
+
+typedef enum @ABC_BRAND_PASCAL@HotkeyFlagsV1 {
+    @ABC_BRAND_UPPER@_HOTKEY_V1_NONE = 0,
+    // By default modifiers match exactly. This permits additional modifiers.
+    @ABC_BRAND_UPPER@_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS = 1u << 0u,
+    @ABC_BRAND_UPPER@_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED = 1u << 1u,
+    @ABC_BRAND_UPPER@_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u,
+#if @ABC_SDK_HOTKEY_HAS_CONSUME_GAME_INPUT@
+    // While the host UI is open, reserve matching key messages instead of forwarding them to the game.
+    @ABC_BRAND_UPPER@_HOTKEY_V1_CONSUME_GAME_INPUT = 1u << 3u
+#endif
+} @ABC_BRAND_PASCAL@HotkeyFlagsV1;
+
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@HotkeyCallbackV1)(
+    void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 hotkey, const @ABC_BRAND_PASCAL@InputSnapshotV1* snapshot);
+
+typedef struct @ABC_BRAND_PASCAL@WindowServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_window)(
+        void* user, const @ABC_BRAND_PASCAL@WindowSpecV1* spec, @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release_window)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *set_open)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, int32_t open);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *toggle)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *state)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@WindowStateV1* state);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *begin)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, uint32_t flags, int32_t* visible);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *end)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+} @ABC_BRAND_PASCAL@WindowServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@FontServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *request)(
+        void* user, const @ABC_BRAND_PASCAL@FontRequestV1* request, @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *state)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@FontStateV1* state);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *push)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *pop)(void* user);
+} @ABC_BRAND_PASCAL@FontServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@TextureServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *request)(
+        void* user, const @ABC_BRAND_PASCAL@TextureRequestV1* request, @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *state)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@TextureStateV1* state);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *draw)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, float width, float height,
+        uint32_t tint_rgba);
+    // Optional append-only: draws the texture on the foreground of the main viewport at
+    // (x, y) in viewport pixels, above every window, like the @ABC_BRAND_LOWER@.ui overlay calls.
+    // Valid only during on_draw.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *draw_overlay)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, float x, float y, float width,
+        float height, uint32_t tint_rgba);
+} @ABC_BRAND_PASCAL@TextureServiceV1;
+
+#if @ABC_SDK_HAS_GPU_TEXTURE@
+// Imports a shader-readable D3D12 texture on the current graphics
+// adapter. No pixels cross the CPU and no GPU completion wait is performed.
+// The producer must order writes before sampling on the host graphics queue,
+// restoring the pixel-shader-readable state after every update. Cross-queue
+// synchronization is the producer's responsibility. The Host duplicates the borrowed NT handle
+// during this call, owns the imported texture until release, and retires GPU
+// descriptors behind the submission fence. The returned handle belongs to the
+// @ABC_BRAND_LOWER@.texture domain: use that service's state/draw/release functions.
+typedef struct @ABC_BRAND_PASCAL@GpuTextureServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *request_shared_d3d12)(
+        void* user, uint64_t shared_nt_handle, uint32_t width, uint32_t height, uint32_t flags,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    // Optional append-only. Worker only: read one scoped texture into tightly
+    // packed RGBA8. GPU copying is submitted by Render; waits and pixel copying
+    // occur on Worker. Cancellation follows the plugin scope. The destination
+    // must hold width * height * 4 bytes (maximum 2048 * 2048 * 4).
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *read_rgba8)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+        uint32_t* width, uint32_t* height);
+} @ABC_BRAND_PASCAL@GpuTextureServiceV1;
+typedef enum @ABC_BRAND_PASCAL@GpuTextureFlagsV1 {
+    @ABC_BRAND_UPPER@_GPU_TEXTURE_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_GPU_TEXTURE_V1_FORCE_OPAQUE = 1u << 0u,
+    // Producer leaves this texture readable by both pixel and compute shaders.
+    @ABC_BRAND_UPPER@_GPU_TEXTURE_V1_ALL_SHADER_STAGES = 1u << 1u
+} @ABC_BRAND_PASCAL@GpuTextureFlagsV1;
+
+#endif
+
+typedef struct @ABC_BRAND_PASCAL@InputServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *snapshot)(void* user, @ABC_BRAND_PASCAL@InputSnapshotV1* snapshot);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *was_pressed)(
+        void* user, uint32_t virtual_key, int32_t* pressed);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_hotkey)(
+        void* user, const @ABC_BRAND_PASCAL@HotkeySpecV1* spec, @ABC_BRAND_PASCAL@HotkeyCallbackV1 callback,
+        void* callback_user, @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release_hotkey)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *capture_state)(void* user, uint32_t* capture_flags);
+} @ABC_BRAND_PASCAL@InputServiceV1;
+
+#ifdef __cplusplus
+}
+#endif

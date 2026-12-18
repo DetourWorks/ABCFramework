@@ -1,0 +1,5 @@
+.build/
+.temp/
+.local/
+/.vs/
+CMakeUserPresets.json

@@ -1,0 +1,17 @@
+{
+  "$comment": "AUTO-GENERATED from shared schemas/templates/plugin-enablement.schema.json.in - DO NOT EDIT DIRECTLY",
+@ABC_SCHEMA_METADATA@  "title": "@ABC_BRAND_PASCAL@ Plugin Enablement State v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "defaultEnabled", "plugins"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "defaultEnabled": { "type": "boolean" },
+    "plugins": {
+      "type": "object",
+      "maxProperties": 10000,
+      "propertyNames": { "type": "string", "minLength": 1, "maxLength": 255 },
+      "additionalProperties": { "type": "boolean" }
+    }
+  }
+}

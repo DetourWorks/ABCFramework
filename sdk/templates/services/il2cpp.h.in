@@ -1,0 +1,157 @@
+// AUTO-GENERATED from ABCFramework/sdk/templates/; edit the template instead.
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+#include <stdbool.h>
+
+#define @ABC_BRAND_UPPER@_IL2CPP_SERVICE_V1_ID "@ABC_BRAND_LOWER@.unity.il2cpp"
+#define @ABC_BRAND_UPPER@_IL2CPP_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_IL2CPP_SERVICE_V2_ID @ABC_BRAND_UPPER@_IL2CPP_SERVICE_V1_ID
+#define @ABC_BRAND_UPPER@_IL2CPP_SERVICE_V2_VERSION 2u
+
+/* Opaque identities only; no engine structure layouts are public. C++ aliases
+ * share the host runtime facade's existing opaque types, not its implementation. */
+#ifdef __cplusplus
+namespace @ABC_BRAND_LOWER@::il2cpp {
+struct Il2CppObject;
+struct Il2CppClass;
+struct Il2CppDomain;
+struct Il2CppAssembly;
+struct Il2CppImage;
+struct Il2CppType;
+struct FieldInfo;
+struct MethodInfo;
+struct Il2CppThread;
+struct PropertyInfo;
+struct EventInfo;
+}
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppObject @ABC_BRAND_PASCAL@Il2CppObjectV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppClass @ABC_BRAND_PASCAL@Il2CppClassV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppDomain @ABC_BRAND_PASCAL@Il2CppDomainV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppAssembly @ABC_BRAND_PASCAL@Il2CppAssemblyV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppImage @ABC_BRAND_PASCAL@Il2CppImageV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::Il2CppType @ABC_BRAND_PASCAL@Il2CppTypeV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::FieldInfo @ABC_BRAND_PASCAL@FieldInfoV1;
+typedef @ABC_BRAND_LOWER@::il2cpp::MethodInfo @ABC_BRAND_PASCAL@MethodInfoV1;
+typedef char16_t @ABC_BRAND_PASCAL@Il2CppCharV1;
+extern "C" {
+#else
+typedef struct @ABC_BRAND_PASCAL@Il2CppObjectV1 @ABC_BRAND_PASCAL@Il2CppObjectV1;
+typedef struct @ABC_BRAND_PASCAL@Il2CppClassV1 @ABC_BRAND_PASCAL@Il2CppClassV1;
+typedef struct @ABC_BRAND_PASCAL@Il2CppDomainV1 @ABC_BRAND_PASCAL@Il2CppDomainV1;
+typedef struct @ABC_BRAND_PASCAL@Il2CppAssemblyV1 @ABC_BRAND_PASCAL@Il2CppAssemblyV1;
+typedef struct @ABC_BRAND_PASCAL@Il2CppImageV1 @ABC_BRAND_PASCAL@Il2CppImageV1;
+typedef struct @ABC_BRAND_PASCAL@Il2CppTypeV1 @ABC_BRAND_PASCAL@Il2CppTypeV1;
+typedef struct @ABC_BRAND_PASCAL@FieldInfoV1 @ABC_BRAND_PASCAL@FieldInfoV1;
+typedef struct @ABC_BRAND_PASCAL@MethodInfoV1 @ABC_BRAND_PASCAL@MethodInfoV1;
+typedef uint16_t @ABC_BRAND_PASCAL@Il2CppCharV1;
+#endif
+typedef void* @ABC_BRAND_PASCAL@Il2CppGCHandleV1;
+
+/* Borrowed only for the synchronous with_runtime callback. Never retain the
+ * table or invoke its entries from render/lifecycle threads. Object references
+ * kept after the callback require a GC handle. Metadata handles are runtime-owned.
+ * This is an invocation capability, NOT a read-only grant or a native sandbox. */
+typedef struct @ABC_BRAND_PASCAL@Il2CppApiV1 {
+    uint32_t struct_size;
+    uint32_t api_version;
+    @ABC_BRAND_PASCAL@Il2CppDomainV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_domain_get)();
+    const @ABC_BRAND_PASCAL@Il2CppAssemblyV1** (@ABC_BRAND_UPPER@_CALL *il2cpp_domain_get_assemblies)(const @ABC_BRAND_PASCAL@Il2CppDomainV1*, size_t*);
+    @ABC_BRAND_PASCAL@Il2CppImageV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_assembly_get_image)(const @ABC_BRAND_PASCAL@Il2CppAssemblyV1*);
+    const char* (@ABC_BRAND_UPPER@_CALL *il2cpp_image_get_name)(const @ABC_BRAND_PASCAL@Il2CppImageV1*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_from_name)(const @ABC_BRAND_PASCAL@Il2CppImageV1*, const char*, const char*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_parent)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    @ABC_BRAND_PASCAL@Il2CppTypeV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_type)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    @ABC_BRAND_PASCAL@FieldInfoV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_field_from_name)(@ABC_BRAND_PASCAL@Il2CppClassV1*, const char*);
+    const @ABC_BRAND_PASCAL@MethodInfoV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_method_from_name)(@ABC_BRAND_PASCAL@Il2CppClassV1*, const char*, int);
+    bool (@ABC_BRAND_UPPER@_CALL *il2cpp_class_is_assignable_from)(@ABC_BRAND_PASCAL@Il2CppClassV1*, @ABC_BRAND_PASCAL@Il2CppClassV1*);
+    @ABC_BRAND_PASCAL@Il2CppTypeV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_field_get_type)(@ABC_BRAND_PASCAL@FieldInfoV1*);
+    void (@ABC_BRAND_UPPER@_CALL *il2cpp_field_get_value)(@ABC_BRAND_PASCAL@Il2CppObjectV1*, @ABC_BRAND_PASCAL@FieldInfoV1*, void*);
+    const @ABC_BRAND_PASCAL@Il2CppTypeV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_param)(const @ABC_BRAND_PASCAL@MethodInfoV1*, uint32_t);
+    const char* (@ABC_BRAND_UPPER@_CALL *il2cpp_type_get_name)(const @ABC_BRAND_PASCAL@Il2CppTypeV1*);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_type_get_object)(const @ABC_BRAND_PASCAL@Il2CppTypeV1*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_object_get_class)(@ABC_BRAND_PASCAL@Il2CppObjectV1*);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_runtime_invoke)(const @ABC_BRAND_PASCAL@MethodInfoV1*, void*, void**, @ABC_BRAND_PASCAL@Il2CppObjectV1**);
+    void* (@ABC_BRAND_UPPER@_CALL *il2cpp_object_unbox)(@ABC_BRAND_PASCAL@Il2CppObjectV1*);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_string_new)(const char*);
+    int32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_string_length)(@ABC_BRAND_PASCAL@Il2CppObjectV1*);
+    @ABC_BRAND_PASCAL@Il2CppCharV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_string_chars)(@ABC_BRAND_PASCAL@Il2CppObjectV1*);
+    uint32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_array_length)(@ABC_BRAND_PASCAL@Il2CppObjectV1*);
+    int32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_array_object_header_size)();
+    @ABC_BRAND_PASCAL@Il2CppGCHandleV1 (@ABC_BRAND_UPPER@_CALL *il2cpp_gchandle_new)(@ABC_BRAND_PASCAL@Il2CppObjectV1*, bool);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_gchandle_get_target)(@ABC_BRAND_PASCAL@Il2CppGCHandleV1);
+    void (@ABC_BRAND_UPPER@_CALL *il2cpp_gchandle_free)(@ABC_BRAND_PASCAL@Il2CppGCHandleV1);
+    void (@ABC_BRAND_UPPER@_CALL *il2cpp_free)(void*);
+    const @ABC_BRAND_PASCAL@MethodInfoV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_methods)(@ABC_BRAND_PASCAL@Il2CppClassV1*, void**);
+    const char* (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_name)(const @ABC_BRAND_PASCAL@MethodInfoV1*);
+    uint32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_param_count)(const @ABC_BRAND_PASCAL@MethodInfoV1*);
+    void (@ABC_BRAND_UPPER@_CALL *il2cpp_field_static_get_value)(@ABC_BRAND_PASCAL@FieldInfoV1*, void*);
+    uint32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_field_get_flags)(@ABC_BRAND_PASCAL@FieldInfoV1*);
+    const @ABC_BRAND_PASCAL@Il2CppTypeV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_return_type)(const @ABC_BRAND_PASCAL@MethodInfoV1*);
+    uint32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_flags)(const @ABC_BRAND_PASCAL@MethodInfoV1*, uint32_t*);
+} @ABC_BRAND_PASCAL@Il2CppApiV1;
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@Il2CppCallbackV1)(
+    void* user, const @ABC_BRAND_PASCAL@Il2CppApiV1* api);
+
+typedef struct @ABC_BRAND_PASCAL@Il2CppServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    /* Synchronous, from on_update or a registered Game stop cleanup within the
+     * observed game frame. Matching only the OS thread ID is insufficient. The host
+     * reuses @ABC_BRAND_LOWER@::il2cpp initialization/ThreadScope. Never dispatches or waits. */
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *with_runtime)(
+        void* user, @ABC_BRAND_PASCAL@Il2CppCallbackV1 callback, void* callback_user);
+    /* GC cleanup only; usable in on_stop after callbacks have drained. The caller
+     * supplies valid, distinct handles it owns and clears them after success.
+     * No Unity methods are invoked here. */
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release_handles)(
+        void* user, const @ABC_BRAND_PASCAL@Il2CppGCHandleV1* handles, size_t count);
+} @ABC_BRAND_PASCAL@Il2CppServiceV1;
+/* V2 is a separate table. V1 stays byte-for-byte unchanged. Borrow only during
+ * with_runtime; managed references retained after the callback require GC handles.
+ * Field setters follow IL2CPP: direct object pointer for references, address of
+ * native storage for primitive/value fields. Metadata and value sizes must match.
+ * A successful V2 admission guarantees all V1 and V2 function entries are non-null,
+ * including the V1 introspection tail (class_get_methods, method_get_name,
+ * method_get_param_count, field_static_get_value, field_get_flags,
+ * method_get_return_type and method_get_flags). V1 keeps its optional tail policy. */
+typedef struct @ABC_BRAND_PASCAL@Il2CppApiV2 {
+    uint32_t struct_size;
+    uint32_t api_version;
+    @ABC_BRAND_PASCAL@Il2CppApiV1 v1;
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_object_new)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    void (@ABC_BRAND_UPPER@_CALL *il2cpp_field_set_value)(@ABC_BRAND_PASCAL@Il2CppObjectV1*, @ABC_BRAND_PASCAL@FieldInfoV1*, void*);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_array_new)(@ABC_BRAND_PASCAL@Il2CppClassV1*, size_t);
+    bool (@ABC_BRAND_UPPER@_CALL *il2cpp_class_is_valuetype)(const @ABC_BRAND_PASCAL@Il2CppClassV1*);
+    bool (@ABC_BRAND_UPPER@_CALL *il2cpp_class_is_enum)(const @ABC_BRAND_PASCAL@Il2CppClassV1*);
+    int32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_class_value_size)(@ABC_BRAND_PASCAL@Il2CppClassV1*, uint32_t*);
+    int32_t (@ABC_BRAND_UPPER@_CALL *il2cpp_class_instance_size)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_from_type)(const @ABC_BRAND_PASCAL@Il2CppTypeV1*);
+    const char* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_name)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    const char* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_namespace)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+    size_t (@ABC_BRAND_UPPER@_CALL *il2cpp_field_get_offset)(@ABC_BRAND_PASCAL@FieldInfoV1*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_method_get_class)(const @ABC_BRAND_PASCAL@MethodInfoV1*);
+    bool (@ABC_BRAND_UPPER@_CALL *il2cpp_type_is_byref)(const @ABC_BRAND_PASCAL@Il2CppTypeV1*);
+    const @ABC_BRAND_PASCAL@MethodInfoV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_object_get_virtual_method)(@ABC_BRAND_PASCAL@Il2CppObjectV1*, const @ABC_BRAND_PASCAL@MethodInfoV1*);
+    @ABC_BRAND_PASCAL@Il2CppObjectV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_string_new_len)(const char*, uint32_t);
+    size_t (@ABC_BRAND_UPPER@_CALL *il2cpp_image_get_class_count)(const @ABC_BRAND_PASCAL@Il2CppImageV1*);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_image_get_class)(const @ABC_BRAND_PASCAL@Il2CppImageV1*, size_t);
+    @ABC_BRAND_PASCAL@Il2CppClassV1* (@ABC_BRAND_UPPER@_CALL *il2cpp_class_get_element_class)(@ABC_BRAND_PASCAL@Il2CppClassV1*);
+} @ABC_BRAND_PASCAL@Il2CppApiV2;
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@Il2CppCallbackV2)(void* user, const @ABC_BRAND_PASCAL@Il2CppApiV2* api);
+
+typedef struct @ABC_BRAND_PASCAL@Il2CppServiceV2 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    /* Prefix is binary-compatible with @ABC_BRAND_PASCAL@Il2CppServiceV1. */
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *with_runtime)(void* user, @ABC_BRAND_PASCAL@Il2CppCallbackV1 callback, void* callback_user);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release_handles)(void* user, const @ABC_BRAND_PASCAL@Il2CppGCHandleV1* handles, size_t count);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *with_runtime_v2)(void* user, @ABC_BRAND_PASCAL@Il2CppCallbackV2 callback, void* callback_user);
+} @ABC_BRAND_PASCAL@Il2CppServiceV2;
+
+#ifdef __cplusplus
+}
+#endif

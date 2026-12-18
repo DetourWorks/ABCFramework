@@ -1,0 +1,10 @@
+#pragma once
+#include <abc/brand_config.hpp>
+#include <string_view>
+
+ABC_NAMESPACE_BEGIN
+namespace detail {
+inline constexpr std::string_view kEmbeddedEnglishHostCatalog =
+@ABC_I18N_ENGLISH_CATALOG_LITERALS@;
+}
+ABC_NAMESPACE_END

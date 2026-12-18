@@ -1,0 +1,10 @@
+#pragma once
+#include <abc/brand_config.hpp>
+#include <string_view>
+
+ABC_NAMESPACE_BEGIN
+namespace detail {
+inline constexpr std::string_view @ABC_SCHEMA_CPP_SYMBOL@ =
+@ABC_SCHEMA_JSON_LITERALS@;
+}
+ABC_NAMESPACE_END

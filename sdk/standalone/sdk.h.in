@@ -1,0 +1,33 @@
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+#include "@ABC_BRAND_LOWER@/sdk/plugin.h"
+#include "@ABC_BRAND_LOWER@/sdk/version.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/interop.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/core.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/game_lifecycle.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/ipc.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/json.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/localization.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/platform.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/plugin_state.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/profile.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/ui.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/ui_resources.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/web.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/websocket.h"
+#if @ABC_SDK_HAS_MCP@
+#include "@ABC_BRAND_LOWER@/sdk/services/mcp.h"
+#endif
+#if @ABC_SDK_HAS_MODS@
+#include "@ABC_BRAND_LOWER@/sdk/services/mods.h"
+#endif
+
+#if @ABC_SDK_HAS_UE5@
+#include "@ABC_BRAND_LOWER@/sdk/services/ue5.h"
+#endif
+#if @ABC_SDK_HAS_UNITY@
+#include "@ABC_BRAND_LOWER@/sdk/services/unity_runtime.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/il2cpp.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/unity_metadata.h"
+#include "@ABC_BRAND_LOWER@/sdk/services/unity_method_hook.h"
+#endif

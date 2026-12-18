@@ -1,0 +1,16 @@
+include_guard(GLOBAL)
+function(abc_configure_engine_unity)
+    set(_abc_engine "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/unity")
+    file(GLOB _abc_sources CONFIGURE_DEPENDS "${_abc_engine}/*.cpp")
+    if(NOT ABC_UI_BUILD_SHELL)
+        list(FILTER _abc_sources EXCLUDE REGEX "/unity_platform_host_page_provider\\.cpp$")
+    endif()
+    abc_static_library(abc_engine_unity ${_abc_sources})
+    target_include_directories(abc_engine_unity PUBLIC "${_abc_engine}/include")
+    target_link_libraries(abc_engine_unity PUBLIC abc_runtime abc_hook abc_platform_memory
+        abc_platform_windows abc_plugin_host abc_ui PRIVATE abc_i18n
+        nlohmann_json::nlohmann_json Psapi)
+    if(ABC_UI_BUILD_SHELL)
+        target_link_libraries(abc_engine_unity PRIVATE abc_imgui)
+    endif()
+endfunction()

@@ -1,0 +1,7 @@
+    "pluginId": {
+      "description": "Plugin package identifier, exactly two segments: <author>.<plugin>. The first segment is the author namespace in lower case, written the way the author signs it (CCYellowStar -> ccyellowstar, Mou-Mou-SaMa -> mou-mou-sama); the second is the plugin name. Author and plugin name are each lower-case kebab-case, so neither may carry a dot of its own. Source-tracking segments (local, builtin, plugin), reverse-domain prefixes and any third segment are rejected.",
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^(?!(?:local|builtin|plugin|example|com|org|net|io|dev|cn|co|me)\\.)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },

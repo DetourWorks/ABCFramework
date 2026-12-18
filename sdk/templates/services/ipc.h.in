@@ -1,0 +1,146 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ipc.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_IPC_SERVICE_V1_ID "@ABC_BRAND_LOWER@.ipc"
+#define @ABC_BRAND_UPPER@_IPC_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_IPC_SCHEMA_HASH_V1_SIZE 32u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@IpcModeV1 {
+    @ABC_BRAND_UPPER@_IPC_MODE_V1_SYNC_REQUEST = 1u << 0u,
+    @ABC_BRAND_UPPER@_IPC_MODE_V1_ASYNC_REQUEST = 1u << 1u,
+    @ABC_BRAND_UPPER@_IPC_MODE_V1_EVENT = 1u << 2u
+} @ABC_BRAND_PASCAL@IpcModeV1;
+
+typedef enum @ABC_BRAND_PASCAL@IpcAffinityV1 {
+    @ABC_BRAND_UPPER@_IPC_AFFINITY_V1_CALLER = 0,
+    @ABC_BRAND_UPPER@_IPC_AFFINITY_V1_WORKER = 1,
+    @ABC_BRAND_UPPER@_IPC_AFFINITY_V1_LIFECYCLE = 2,
+    @ABC_BRAND_UPPER@_IPC_AFFINITY_V1_GAME = 3,
+    @ABC_BRAND_UPPER@_IPC_AFFINITY_V1_RENDER = 4
+} @ABC_BRAND_PASCAL@IpcAffinityV1;
+
+typedef enum @ABC_BRAND_PASCAL@IpcReentrancyV1 {
+    @ABC_BRAND_UPPER@_IPC_REENTRANCY_V1_REJECT = 0,
+    @ABC_BRAND_UPPER@_IPC_REENTRANCY_V1_ALLOW = 1
+} @ABC_BRAND_PASCAL@IpcReentrancyV1;
+
+typedef enum @ABC_BRAND_PASCAL@IpcErrorV1 {
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_PROVIDER_MISSING = 1,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_VERSION_MISMATCH = 2,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_SCHEMA_MISMATCH = 3,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_MODE_UNAVAILABLE = 4,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_TIMEOUT = 5,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_REENTRANT_CYCLE = 6,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_QUEUE_FULL = 7,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_STALE_GENERATION = 8,
+    @ABC_BRAND_UPPER@_IPC_ERROR_V1_DEPENDENCY_REQUIRED = 9
+} @ABC_BRAND_PASCAL@IpcErrorV1;
+
+typedef struct @ABC_BRAND_PASCAL@IpcSchemaHashV1 {
+    uint8_t bytes[@ABC_BRAND_UPPER@_IPC_SCHEMA_HASH_V1_SIZE];
+} @ABC_BRAND_PASCAL@IpcSchemaHashV1;
+
+typedef struct @ABC_BRAND_PASCAL@IpcEndpointDescriptorV1 {
+    uint32_t struct_size;
+    @ABC_BRAND_PASCAL@StringViewV1 endpoint_id;
+    uint32_t major_version;
+    uint32_t minor_version;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 request_schema;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 response_schema;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 event_schema;
+    uint32_t modes;
+    uint32_t affinity;
+    uint32_t timeout_milliseconds;
+    uint32_t reentrancy;
+    uint32_t maximum_request_bytes;
+    uint32_t maximum_response_bytes;
+    uint32_t maximum_event_bytes;
+    uint32_t maximum_queue_depth;
+} @ABC_BRAND_PASCAL@IpcEndpointDescriptorV1;
+
+typedef struct @ABC_BRAND_PASCAL@IpcEndpointSelectorV1 {
+    uint32_t struct_size;
+    @ABC_BRAND_PASCAL@StringViewV1 endpoint_id;
+    uint32_t major_version;
+    uint32_t minimum_minor_version;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 request_schema;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 response_schema;
+    @ABC_BRAND_PASCAL@IpcSchemaHashV1 event_schema;
+} @ABC_BRAND_PASCAL@IpcEndpointSelectorV1;
+
+typedef struct @ABC_BRAND_PASCAL@IpcRequestContextV1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t request_id;
+    @ABC_BRAND_PASCAL@StringViewV1 caller_plugin_id;
+} @ABC_BRAND_PASCAL@IpcRequestContextV1;
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@IpcRequestHandlerV1)(
+    void* user,
+    const @ABC_BRAND_PASCAL@IpcRequestContextV1* context,
+    @ABC_BRAND_PASCAL@ByteSpanV1 request,
+    @ABC_BRAND_PASCAL@MutableByteSpanV1 response,
+    size_t* response_size);
+
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@IpcCompletionCallbackV1)(
+    void* user,
+    @ABC_BRAND_PASCAL@GenerationHandleV1 pending_call,
+    @ABC_BRAND_PASCAL@StatusV1 status,
+    @ABC_BRAND_PASCAL@ByteSpanV1 response);
+
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@IpcEventCallbackV1)(
+    void* user,
+    @ABC_BRAND_PASCAL@StringViewV1 endpoint_id,
+    @ABC_BRAND_PASCAL@ByteSpanV1 event);
+
+typedef struct @ABC_BRAND_PASCAL@IpcServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_endpoint)(
+        void* user,
+        const @ABC_BRAND_PASCAL@IpcEndpointDescriptorV1* descriptor,
+        @ABC_BRAND_PASCAL@IpcRequestHandlerV1 request_handler,
+        void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* endpoint);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unregister_endpoint)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 endpoint);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *invoke)(
+        void* user,
+        const @ABC_BRAND_PASCAL@IpcEndpointSelectorV1* selector,
+        @ABC_BRAND_PASCAL@ByteSpanV1 request,
+        @ABC_BRAND_PASCAL@MutableByteSpanV1 response,
+        size_t* response_size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *invoke_async)(
+        void* user,
+        const @ABC_BRAND_PASCAL@IpcEndpointSelectorV1* selector,
+        @ABC_BRAND_PASCAL@ByteSpanV1 request,
+        @ABC_BRAND_PASCAL@IpcCompletionCallbackV1 completion,
+        void* completion_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* pending_call);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *cancel)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 pending_call);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *subscribe)(
+        void* user,
+        const @ABC_BRAND_PASCAL@IpcEndpointSelectorV1* selector,
+        @ABC_BRAND_PASCAL@IpcEventCallbackV1 callback,
+        void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* subscription);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unsubscribe)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 subscription);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *publish)(
+        void* user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1 endpoint,
+        @ABC_BRAND_PASCAL@ByteSpanV1 event);
+} @ABC_BRAND_PASCAL@IpcServiceV1;
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,63 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/json.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_JSON_SERVICE_V1_ID "@ABC_BRAND_LOWER@.json"
+#define @ABC_BRAND_UPPER@_JSON_SERVICE_V1_VERSION 1u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@JsonKindV1 {
+    @ABC_BRAND_UPPER@_JSON_V1_NULL = 0,
+    @ABC_BRAND_UPPER@_JSON_V1_BOOLEAN = 1,
+    @ABC_BRAND_UPPER@_JSON_V1_NUMBER = 2,
+    @ABC_BRAND_UPPER@_JSON_V1_STRING = 3,
+    @ABC_BRAND_UPPER@_JSON_V1_ARRAY = 4,
+    @ABC_BRAND_UPPER@_JSON_V1_OBJECT = 5
+} @ABC_BRAND_PASCAL@JsonKindV1;
+
+// A lightweight, plugin-scoped DOM over nlohmann/json. Every handle returned by
+// parse, array_item, and object_find is owned by the plugin scope and must be
+// released before the DLL is unloaded. Handle tokens are invalidated when the
+// owning plugin generation stops.
+typedef struct @ABC_BRAND_PASCAL@JsonServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *parse)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 document,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *release)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *kind)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, uint32_t* kind);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *boolean_value)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, int32_t* value);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *number_value)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, double* value);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *string_value)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle,
+        char* destination, size_t* inout_size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *array_size)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, size_t* size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *array_item)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, size_t index,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* child);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *object_size)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, size_t* size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *object_key_at)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, size_t index,
+        char* destination, size_t* inout_size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *object_find)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@StringViewV1 key,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* child);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *serialize)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle,
+        char* destination, size_t* inout_size);
+} @ABC_BRAND_PASCAL@JsonServiceV1;
+
+#ifdef __cplusplus
+}
+#endif

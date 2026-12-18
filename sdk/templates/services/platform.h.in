@@ -1,0 +1,197 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/platform.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_CONFIG_SERVICE_V1_ID "@ABC_BRAND_LOWER@.config"
+#define @ABC_BRAND_UPPER@_CONFIG_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_STORAGE_SERVICE_V1_ID "@ABC_BRAND_LOWER@.storage"
+#define @ABC_BRAND_UPPER@_STORAGE_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_RUNTIME_INFO_SERVICE_V1_ID "@ABC_BRAND_LOWER@.runtime-info"
+#define @ABC_BRAND_UPPER@_RUNTIME_INFO_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_DIAGNOSTICS_SERVICE_V1_ID "@ABC_BRAND_LOWER@.diagnostics"
+#define @ABC_BRAND_UPPER@_DIAGNOSTICS_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_SCHEDULER_SERVICE_V1_ID "@ABC_BRAND_LOWER@.scheduler"
+#define @ABC_BRAND_UPPER@_SCHEDULER_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_COMMANDS_SERVICE_V1_ID "@ABC_BRAND_LOWER@.commands"
+#define @ABC_BRAND_UPPER@_COMMANDS_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_NOTIFICATIONS_SERVICE_V1_ID "@ABC_BRAND_LOWER@.notifications"
+#define @ABC_BRAND_UPPER@_NOTIFICATIONS_SERVICE_V1_VERSION 1u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@NotificationSeverityV1 {
+    @ABC_BRAND_UPPER@_NOTIFICATION_V1_INFO = 0,
+    @ABC_BRAND_UPPER@_NOTIFICATION_V1_WARNING = 1,
+    @ABC_BRAND_UPPER@_NOTIFICATION_V1_ERROR = 2
+} @ABC_BRAND_PASCAL@NotificationSeverityV1;
+
+typedef struct @ABC_BRAND_PASCAL@RuntimeInfoV1 {
+    uint32_t struct_size;
+    uint32_t runtime_version_major;
+    uint32_t runtime_version_minor;
+    uint32_t runtime_version_patch;
+    uint32_t process_id;
+    uint32_t thread_id;
+    uint64_t uptime_milliseconds;
+    uint64_t plugin_generation;
+} @ABC_BRAND_PASCAL@RuntimeInfoV1;
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@ConfigMigrationV1)(
+    void* user,
+    uint32_t source_schema_version,
+    @ABC_BRAND_PASCAL@ByteSpanV1 source,
+    @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+    size_t* inout_size);
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@DiagnosticSelfTestV1)(
+    void* user, @ABC_BRAND_PASCAL@MutableByteSpanV1 destination, size_t* inout_size);
+
+typedef void (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@TaskCallbackV1)(
+    void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 task);
+
+typedef @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@CommandCallbackV1)(
+    void* user,
+    @ABC_BRAND_PASCAL@StringViewV1 arguments,
+    @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+    size_t* inout_size);
+
+typedef struct @ABC_BRAND_PASCAL@ConfigServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    // Register the JSON Schema for one plugin-local document. A plugin must
+    // register its stable schema_id in every loaded generation before calling
+    // read, write_atomic, or migrate. The returned handle is scope-owned.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_schema)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 schema_id,
+        uint32_t schema_version,
+        @ABC_BRAND_PASCAL@ByteSpanV1 schema_json,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unregister_schema)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    // Read the persisted JSON document through the standard two-call buffer
+    // protocol. @ABC_BRAND_UPPER@_STATUS_V1_NOT_FOUND means this plugin has no saved
+    // document yet; the returned schema_version is the stored version.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *read)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 schema_id,
+        uint32_t* schema_version,
+        @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+        size_t* inout_size);
+    // Validate against the registered schema and atomically replace the
+    // plugin-local document. The Host owns the durable state location.
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *write_atomic)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 schema_id,
+        uint32_t schema_version,
+        @ABC_BRAND_PASCAL@ByteSpanV1 document);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *migrate)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 schema_id,
+        @ABC_BRAND_PASCAL@ConfigMigrationV1 migration,
+        void* migration_user);
+} @ABC_BRAND_PASCAL@ConfigServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@StorageServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *read)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 relative_path,
+        @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+        size_t* inout_size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *write_atomic)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 relative_path, @ABC_BRAND_PASCAL@ByteSpanV1 source);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *remove)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 relative_path);
+} @ABC_BRAND_PASCAL@StorageServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@RuntimeInfoServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *snapshot)(
+        void* user, @ABC_BRAND_PASCAL@RuntimeInfoV1* snapshot);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *runtime_version_utf8)(
+        void* user, char* destination, size_t* inout_size);
+} @ABC_BRAND_PASCAL@RuntimeInfoServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@DiagnosticsServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_self_test)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 id,
+        @ABC_BRAND_PASCAL@DiagnosticSelfTestV1 callback,
+        void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unregister_self_test)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *run_self_test)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 id,
+        @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+        size_t* inout_size);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *snapshot_json)(
+        void* user, @ABC_BRAND_PASCAL@MutableByteSpanV1 destination, size_t* inout_size);
+} @ABC_BRAND_PASCAL@DiagnosticsServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@SchedulerServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *schedule)(
+        void* user,
+        uint32_t delay_milliseconds,
+        @ABC_BRAND_PASCAL@TaskCallbackV1 callback,
+        void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *cancel)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+} @ABC_BRAND_PASCAL@SchedulerServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@CommandsServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *register_command)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 name,
+        @ABC_BRAND_PASCAL@StringViewV1 description,
+        @ABC_BRAND_PASCAL@CommandCallbackV1 callback,
+        void* callback_user,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *unregister_command)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *invoke)(
+        void* user,
+        @ABC_BRAND_PASCAL@StringViewV1 name,
+        @ABC_BRAND_PASCAL@StringViewV1 arguments,
+        @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
+        size_t* inout_size);
+} @ABC_BRAND_PASCAL@CommandsServiceV1;
+
+typedef struct @ABC_BRAND_PASCAL@NotificationsServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *post)(
+        void* user,
+        @ABC_BRAND_PASCAL@NotificationSeverityV1 severity,
+        @ABC_BRAND_PASCAL@StringViewV1 title,
+        @ABC_BRAND_PASCAL@StringViewV1 body,
+        uint32_t timeout_milliseconds,
+        @ABC_BRAND_PASCAL@GenerationHandleV1* handle);
+    @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *dismiss)(
+        void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle);
+} @ABC_BRAND_PASCAL@NotificationsServiceV1;
+
+#ifdef __cplusplus
+}
+#endif

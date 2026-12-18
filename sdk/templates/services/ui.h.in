@@ -1,0 +1,335 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ui.h.in - DO NOT EDIT DIRECTLY */
+#pragma once
+#include "@ABC_BRAND_LOWER@/sdk/base.h"
+
+#define @ABC_BRAND_UPPER@_UI_SERVICE_V1_ID "@ABC_BRAND_LOWER@.ui"
+#define @ABC_BRAND_UPPER@_UI_SERVICE_V1_VERSION 1u
+#define @ABC_BRAND_UPPER@_RGBA_V1(red, green, blue, alpha) \
+    ((uint32_t)(red) | ((uint32_t)(green) << 8u) | \
+     ((uint32_t)(blue) << 16u) | ((uint32_t)(alpha) << 24u))
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@EspBoxFlagsV1 {
+    @ABC_BRAND_UPPER@_ESP_BOX_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_ESP_BOX_V1_OUTLINE = 1u << 0u
+} @ABC_BRAND_PASCAL@EspBoxFlagsV1;
+
+typedef struct @ABC_BRAND_PASCAL@EspCameraV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    double position[3];
+    double rotation[3];
+    float horizontal_fov_degrees;
+    uint32_t reserved;
+} @ABC_BRAND_PASCAL@EspCameraV1;
+
+typedef struct @ABC_BRAND_PASCAL@EspEntityBoundsV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    double center[3];
+    double extent[3];
+} @ABC_BRAND_PASCAL@EspEntityBoundsV1;
+
+typedef struct @ABC_BRAND_PASCAL@EspBoxStyleV1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint32_t color_rgba;
+    uint32_t outline_color_rgba;
+    float thickness;
+    float outline_thickness;
+} @ABC_BRAND_PASCAL@EspBoxStyleV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiScreenPrimitiveKindV1 {
+    @ABC_BRAND_UPPER@_UI_SCREEN_PRIMITIVE_V1_LINE = 1,
+    @ABC_BRAND_UPPER@_UI_SCREEN_PRIMITIVE_V1_FILLED_RECT = 2,
+    @ABC_BRAND_UPPER@_UI_SCREEN_PRIMITIVE_V1_OUTLINE_RECT = 3,
+    @ABC_BRAND_UPPER@_UI_SCREEN_PRIMITIVE_V1_FILLED_CIRCLE = 4,
+    @ABC_BRAND_UPPER@_UI_SCREEN_PRIMITIVE_V1_OUTLINE_CIRCLE = 5
+} @ABC_BRAND_PASCAL@UiScreenPrimitiveKindV1;
+
+// Batched screen-space game-overlay primitive. It is drawn behind host plugin
+// windows, matching the old AHUD overlay ordering. For LINE, x/y and
+// width/height are the two endpoints. For RECT, x/y is the top-left and
+// width/height is the size. For CIRCLE, x/y is the centre and width is the
+// radius. thickness applies to lines and outlined shapes.
+typedef struct @ABC_BRAND_PASCAL@UiScreenPrimitiveV1 {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint32_t color_rgba;
+    float x;
+    float y;
+    float width;
+    float height;
+    float thickness;
+} @ABC_BRAND_PASCAL@UiScreenPrimitiveV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiFrameStateV1 {
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_ITEM_HOVERED = 1u << 0u,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_WINDOW_FOCUSED = 1u << 1u,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_ITEM_ACTIVE = 1u << 2u,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_WANT_CAPTURE_MOUSE = 1u << 3u,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_WANT_CAPTURE_KEYBOARD = 1u << 4u,
+    @ABC_BRAND_UPPER@_UI_FRAME_V1_WANT_TEXT_INPUT = 1u << 5u
+} @ABC_BRAND_PASCAL@UiFrameStateV1;
+
+#if @ABC_SDK_UI_HAS_LAYOUT@
+// Current child/table content area and scaled widget geometry, valid during on_draw.
+typedef struct @ABC_BRAND_PASCAL@UiLayoutMetricsV1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    float available_width;
+    float available_height;
+    float cursor_x;
+    float font_size;
+    float frame_height;
+    float item_spacing_x;
+    float item_spacing_y;
+    float frame_padding_x;
+    float cell_padding_x;
+    float cell_padding_y;
+    float tab_bar_trailing_height;
+} @ABC_BRAND_PASCAL@UiLayoutMetricsV1;
+#endif
+
+typedef enum @ABC_BRAND_PASCAL@UiTextInputFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_TEXT_INPUT_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_TEXT_INPUT_V1_DIGITS = 1u << 0u,
+    // Mask secret fields without changing the contents of the input buffer.
+    @ABC_BRAND_UPPER@_UI_TEXT_INPUT_V1_PASSWORD = 1u << 1u
+} @ABC_BRAND_PASCAL@UiTextInputFlagsV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiTableFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_TABLE_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_TABLE_V1_SIZING_FIXED_FIT = 1u << 0u,
+    @ABC_BRAND_UPPER@_UI_TABLE_V1_SIZING_STRETCH_PROP = 1u << 1u
+} @ABC_BRAND_PASCAL@UiTableFlagsV1;
+
+// Child flags retain the native flag values accepted by begin_child.
+typedef enum @ABC_BRAND_PASCAL@UiChildFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_CHILD_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_CHILD_V1_AUTO_RESIZE_Y = 1u << 5u
+} @ABC_BRAND_PASCAL@UiChildFlagsV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiTabBarFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_REORDERABLE = 1u << 0u,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_AUTO_SELECT_NEW_TABS = 1u << 1u,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_NO_TAB_LIST_SCROLLING_BUTTONS = 1u << 2u,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_NO_TOOLTIP = 1u << 3u,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_FITTING_POLICY_RESIZE_DOWN = 1u << 4u,
+    @ABC_BRAND_UPPER@_UI_TAB_BAR_V1_FITTING_POLICY_SCROLL = 1u << 5u
+} @ABC_BRAND_PASCAL@UiTabBarFlagsV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiTabItemFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_UNSAVED_DOCUMENT = 1u << 0u,
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_SET_SELECTED = 1u << 1u,
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_NO_CLOSE_WITH_MIDDLE_MOUSE_BUTTON = 1u << 2u,
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_NO_PUSH_ID = 1u << 3u,
+    @ABC_BRAND_UPPER@_UI_TAB_ITEM_V1_NO_TOOLTIP = 1u << 4u
+} @ABC_BRAND_PASCAL@UiTabItemFlagsV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiGlassVariantV1 {
+    // Floating panels, toasts and menus: blurred, lightly tinted, refracting rim.
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_REGULAR = 0,
+    // Highly translucent and sharp.
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_CLEAR = 1,
+    // Thick frosted material without a lens.
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_MATERIAL = 2,
+    // Unblurred magnifying droplet for a selection; draw it before the label it carries.
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_THUMB = 3
+} @ABC_BRAND_PASCAL@UiGlassVariantV1;
+
+typedef enum @ABC_BRAND_PASCAL@UiGlassFlagsV1 {
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_NONE = 0,
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_NO_SHADOW = 1u << 0u,
+    // Drops the specular rim line and the contact hairline, leaving an edge drawn by
+    // refraction and shading alone.
+    @ABC_BRAND_UPPER@_UI_GLASS_V1_NO_RIM = 1u << 1u
+} @ABC_BRAND_PASCAL@UiGlassFlagsV1;
+
+// struct_size must be set. A tint_rgba alpha of zero keeps the variant's own tint.
+// Fields past `scale` are optional and read only when struct_size covers them.
+typedef struct @ABC_BRAND_PASCAL@UiGlassStyleV1 {
+    uint32_t struct_size;
+    uint32_t flags;      // @ABC_BRAND_PASCAL@UiGlassFlagsV1
+    uint32_t variant;    // @ABC_BRAND_PASCAL@UiGlassVariantV1
+    uint32_t tint_rgba;
+    float rounding;
+    float scale;         // <= 0 uses 1
+    float opacity;       // 0..1 fades the whole surface; absent means 1
+    float refraction_scale;  // multiplies how far the edge bends the backdrop; <= 0 or absent means 1
+} @ABC_BRAND_PASCAL@UiGlassStyleV1;
+
+// Stable C facade over the host UI implementation. Plugins never exchange C++ UI types.
+// Window and widget calls are valid only during on_draw. draw_screen_primitives
+// is also valid during on_overlay.
+typedef struct @ABC_BRAND_PASCAL@UiServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    void (@ABC_BRAND_UPPER@_CALL *set_next_window_size)(
+        void* user, float width, float height, uint32_t condition);
+    int (@ABC_BRAND_UPPER@_CALL *begin_window)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 title, int* open, uint32_t flags);
+    void (@ABC_BRAND_UPPER@_CALL *end_window)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *text)(void* user, @ABC_BRAND_PASCAL@StringViewV1 text);
+    int (@ABC_BRAND_UPPER@_CALL *button)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, float width, float height);
+    int (@ABC_BRAND_UPPER@_CALL *draw_entity_bbox)(
+        void* user, const @ABC_BRAND_PASCAL@EspCameraV1* camera,
+        const @ABC_BRAND_PASCAL@EspEntityBoundsV1* bounds, const @ABC_BRAND_PASCAL@EspBoxStyleV1* style);
+    int (@ABC_BRAND_UPPER@_CALL *checkbox)(void* user, @ABC_BRAND_PASCAL@StringViewV1 label, int* value);
+    int (@ABC_BRAND_UPPER@_CALL *slider_float)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, float* value,
+        float minimum, float maximum);
+    int (@ABC_BRAND_UPPER@_CALL *color_edit4)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, float rgba[4]);
+    int (@ABC_BRAND_UPPER@_CALL *draw_entity_box3d)(
+        void* user, const @ABC_BRAND_PASCAL@EspCameraV1* camera,
+        const @ABC_BRAND_PASCAL@EspEntityBoundsV1* bounds, const @ABC_BRAND_PASCAL@EspBoxStyleV1* style);
+    int (@ABC_BRAND_UPPER@_CALL *draw_entity_label)(
+        void* user, const @ABC_BRAND_PASCAL@EspCameraV1* camera,
+        const @ABC_BRAND_PASCAL@EspEntityBoundsV1* bounds, @ABC_BRAND_PASCAL@StringViewV1 text,
+        uint32_t color_rgba);
+    void (@ABC_BRAND_UPPER@_CALL *separator)(void* user);
+    int (@ABC_BRAND_UPPER@_CALL *begin_child)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 id,
+        float width, float height, uint32_t flags);
+    void (@ABC_BRAND_UPPER@_CALL *end_child)(void* user);
+    int (@ABC_BRAND_UPPER@_CALL *begin_table)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 id, int32_t columns,
+        uint32_t flags, float outer_width, float outer_height);
+    void (@ABC_BRAND_UPPER@_CALL *table_next_row)(void* user);
+    int (@ABC_BRAND_UPPER@_CALL *table_next_column)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *end_table)(void* user);
+    int (@ABC_BRAND_UPPER@_CALL *begin_menu)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, int enabled);
+    void (@ABC_BRAND_UPPER@_CALL *end_menu)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *open_popup)(void* user, @ABC_BRAND_PASCAL@StringViewV1 id);
+    int (@ABC_BRAND_UPPER@_CALL *begin_popup_modal)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 id, int* open, uint32_t flags);
+    void (@ABC_BRAND_UPPER@_CALL *end_popup)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *close_current_popup)(void* user);
+    int (@ABC_BRAND_UPPER@_CALL *filter_match)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 filter, @ABC_BRAND_PASCAL@StringViewV1 value);
+    uint32_t (@ABC_BRAND_UPPER@_CALL *frame_state)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *set_next_window_size_constraints)(
+        void* user, float minimum_width, float minimum_height,
+        float maximum_width, float maximum_height);
+    void (@ABC_BRAND_UPPER@_CALL *get_window_size)(void* user, float* width, float* height);
+    int (@ABC_BRAND_UPPER@_CALL *input_uint32)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, uint32_t* value,
+        uint32_t step, uint32_t step_fast);
+    int (@ABC_BRAND_UPPER@_CALL *input_double)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, double* value,
+        double step, double step_fast);
+    // Valid during on_draw and on_update.
+    int (@ABC_BRAND_UPPER@_CALL *developer_mode_enabled)(void* user);
+    // The buffer is plugin-owned, must have capacity for a trailing null, and is
+    // accessed only during the current on_draw callback.
+    int (@ABC_BRAND_UPPER@_CALL *input_text)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, char* buffer,
+        size_t buffer_capacity, uint32_t flags);
+    int (@ABC_BRAND_UPPER@_CALL *button_enabled)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label,
+        float width, float height, int enabled);
+    void (@ABC_BRAND_UPPER@_CALL *same_line)(
+        void* user, float offset_from_start_x, float spacing);
+    void (@ABC_BRAND_UPPER@_CALL *set_cursor_pos_x)(void* user, float local_x);
+    // Displays a text link and queues a host-owned browser launch when it is
+    // left-clicked. The URL must use the http:// or https:// scheme.
+    int (@ABC_BRAND_UPPER@_CALL *text_link)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, @ABC_BRAND_PASCAL@StringViewV1 url);
+    // Tab containers are scoped like begin_table/begin_menu. The matching
+    // end function is required only when the begin function returns non-zero.
+    int (@ABC_BRAND_UPPER@_CALL *begin_tab_bar)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 id, uint32_t flags);
+    int (@ABC_BRAND_UPPER@_CALL *begin_tab_item)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, int* open,
+        uint32_t flags, int enabled);
+    void (@ABC_BRAND_UPPER@_CALL *end_tab_item)(void* user);
+    void (@ABC_BRAND_UPPER@_CALL *end_tab_bar)(void* user);
+    // Uses the current @ABC_BRAND_PASCAL@ UI font and wraps text against the available content width.
+    void (@ABC_BRAND_UPPER@_CALL *text_wrapped)(void* user, @ABC_BRAND_PASCAL@StringViewV1 text);
+    // Fits the child height to its content, capped by the remaining parent area (or max_height).
+    // A max_height of zero uses the parent's available content height.
+    int (@ABC_BRAND_UPPER@_CALL *begin_child_auto_fit_y)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 id, float width, float max_height);
+    // Optional append-only API: renders the same slider but disables interaction when enabled == 0.
+    int (@ABC_BRAND_UPPER@_CALL *slider_float_enabled)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, float* value,
+        float minimum, float maximum, int enabled);
+    // Width for the next input/slider only; negative values reserve space at the right edge.
+    // A width of -1 fills the remaining content width, leaving one pixel.
+    void (@ABC_BRAND_UPPER@_CALL *set_next_item_width)(void* user, float width);
+    // Optional append-only overlay API. Overlay calls draw on the foreground of the main
+    // viewport, above every window, in viewport pixels with the origin at its top left.
+    // They are valid only during on_draw and need no window. Angles are radians, 0 points
+    // right and positive angles turn clockwise (screen Y grows downward).
+    void (@ABC_BRAND_UPPER@_CALL *overlay_viewport_size)(void* user, float* width, float* height);
+    // Draws the host liquid glass material and returns 1, or draws the host's solid fallback
+    // and returns 0 when the glass renderer is unavailable or Reduce Transparency is on.
+    // A rounding of half the shorter side makes a disc or capsule.
+    int (@ABC_BRAND_UPPER@_CALL *overlay_glass)(
+        void* user, float x, float y, float width, float height,
+        const @ABC_BRAND_PASCAL@UiGlassStyleV1* style);
+    void (@ABC_BRAND_UPPER@_CALL *overlay_rect_filled)(
+        void* user, float x, float y, float width, float height,
+        uint32_t color_rgba, float rounding);
+    void (@ABC_BRAND_UPPER@_CALL *overlay_line)(
+        void* user, float x0, float y0, float x1, float y1,
+        uint32_t color_rgba, float thickness);
+    void (@ABC_BRAND_UPPER@_CALL *overlay_circle)(
+        void* user, float center_x, float center_y, float radius,
+        uint32_t color_rgba, float thickness);
+    // Fills the band between inner_radius and outer_radius from angle_start to angle_end.
+    void (@ABC_BRAND_UPPER@_CALL *overlay_ring_sector)(
+        void* user, float center_x, float center_y, float inner_radius, float outer_radius,
+        float angle_start, float angle_end, uint32_t color_rgba);
+    // A font_size of zero uses the current @ABC_BRAND_PASCAL@ UI font size.
+    void (@ABC_BRAND_UPPER@_CALL *overlay_measure_text)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 text, float font_size, float* width, float* height);
+    void (@ABC_BRAND_UPPER@_CALL *overlay_text)(
+        void* user, float x, float y, @ABC_BRAND_PASCAL@StringViewV1 text,
+        uint32_t color_rgba, float font_size);
+    // Liquid glass shaped as a ring sector; returns like overlay_glass. The span
+    // angle_end - angle_start must be greater than 0 and less than pi. style->rounding
+    // rounds the four corners and is capped at half the band thickness.
+    int (@ABC_BRAND_UPPER@_CALL *overlay_glass_ring_sector)(
+        void* user, float center_x, float center_y, float inner_radius, float outer_radius,
+        float angle_start, float angle_end, const @ABC_BRAND_PASCAL@UiGlassStyleV1* style);
+    // Appends a batch below host plugin windows. Valid during plugin rendering callbacks.
+    int (@ABC_BRAND_UPPER@_CALL *draw_screen_primitives)(
+        void* user, const @ABC_BRAND_PASCAL@UiScreenPrimitiveV1* primitives,
+        size_t count);
+    // Optional on_draw widget. Draws a square check box and returns 1 when value changes.
+    int (@ABC_BRAND_UPPER@_CALL *checkbox_square)(void* user, @ABC_BRAND_PASCAL@StringViewV1 label, int* value);
+    // Optional on_draw button. Selection uses the host accent and contrasting
+    // text; labels wrap within the resolved width. Zero height fits the label.
+    int (@ABC_BRAND_UPPER@_CALL *button_selected)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label, float width, float height,
+        int selected, int enabled);
+#if @ABC_SDK_UI_HAS_LAYOUT@
+    // Optional append-only. Returns zero for an undersized output structure.
+    int (@ABC_BRAND_UPPER@_CALL *get_layout_metrics)(void* user, @ABC_BRAND_PASCAL@UiLayoutMetricsV1* metrics);
+    // Text on the same background layer as draw_screen_primitives, below plugin windows.
+    void (@ABC_BRAND_UPPER@_CALL *draw_screen_text)(
+        void* user, float x, float y, @ABC_BRAND_PASCAL@StringViewV1 text,
+        uint32_t color_rgba, float font_size);
+#endif
+#if @ABC_SDK_UI_HAS_BUTTON_OVER_LAST_ITEM@
+    // Optional on_draw opt-in for a non-interactive item (e.g. a texture).
+    // Claims its rectangle without drawing or advancing layout. The caller
+    // supplies a stable ID unique in the current window. Returns 1 on press.
+    int (@ABC_BRAND_UPPER@_CALL *button_over_last_item)(void* user, @ABC_BRAND_PASCAL@StringViewV1 id);
+#endif
+} @ABC_BRAND_PASCAL@UiServiceV1;
+
+#ifdef __cplusplus
+}
+#endif
