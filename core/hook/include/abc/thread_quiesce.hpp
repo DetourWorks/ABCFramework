@@ -4,6 +4,16 @@
 #include <cstddef>
 #include <cstdint>
 ABC_NAMESPACE_BEGIN
+// Serialize native thread suspension across the hook engines. Acquire after
+// taking any engine lock and release before unwinding or reclaiming code.
+class ThreadFreezeGuard final {
+public:
+    ThreadFreezeGuard() noexcept;
+    ~ThreadFreezeGuard();
+    ThreadFreezeGuard(const ThreadFreezeGuard&) = delete;
+    ThreadFreezeGuard& operator=(const ThreadFreezeGuard&) = delete;
+};
+
 enum class ThreadQuiesceStrategy : std::uint8_t {
     MinHookTrampoline,
     FarInlineTrampoline,

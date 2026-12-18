@@ -74,7 +74,7 @@ ABC_NAMESPACE_END
     ([] {                                                                    \
         constexpr auto abc_encoded_literal =                                 \
             ::abc::literal::Make<ABC_LITERAL_KEY,                            \
-                (static_cast<std::uint64_t>(__LINE__) << 32) ^ __COUNTER__>(text, __FILE__); \
+                (static_cast<std::uint64_t>(__LINE__) << 32)>(text, __FILE__); \
         return abc_encoded_literal.Decode();                                 \
     }())
 #else

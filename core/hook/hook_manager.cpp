@@ -36,8 +36,27 @@ struct ActiveHook {
     void* node{};
     std::uint64_t callback_lease{};
 };
-struct ActiveHooks { std::array<ActiveHook, 256> frames{}; std::size_t depth{}; };
-ThreadLocalObject<ActiveHooks> g_active_hooks;
+}
+
+struct HookCallbackFrames {
+    SRWLOCK mutex = SRWLOCK_INIT;
+    std::array<ActiveHook, 256> frames{};
+    std::size_t depth{};
+};
+
+namespace {
+class CallbackFramesLock final {
+public:
+    explicit CallbackFramesLock(HookCallbackFrames& frames) noexcept : mutex_(frames.mutex) {
+        AcquireSRWLockExclusive(&mutex_);
+    }
+    ~CallbackFramesLock() { ReleaseSRWLockExclusive(&mutex_); }
+private:
+    SRWLOCK& mutex_;
+};
+
+// A transferable C++ lease keeps its origin's frames alive through thread exit.
+ThreadLocalObject<std::shared_ptr<HookCallbackFrames>> g_active_hooks;
 
 struct PreserveLastError final {
     DWORD value{GetLastError()};
@@ -126,6 +145,7 @@ public:
         StubSlot next;
         std::shared_ptr<Anchor> anchor;
         bool removed{};
+        bool managed_scope{};
     };
     struct Anchor final {
         enum class Retirement { Active, Stopping, Detached, Reclaiming };
@@ -151,6 +171,8 @@ public:
     ShadowVTableRegistry shadows;
     std::uint64_t next_id{};
     std::atomic<std::uint64_t> next_callback_lease{};
+    std::atomic<std::uintptr_t> min_hooked_addr{UINTPTR_MAX};
+    std::atomic<std::uintptr_t> max_hooked_addr{};
     bool initialized{};
     std::function<void(const HookBackendError&)> reporter;
 
@@ -206,10 +228,19 @@ public:
         }
     }
     static void LeaveNode(Node& node) noexcept {
-        const auto after = node.gate.fetch_sub(1, std::memory_order_release) - 1;
-        if ((after & kStopping) && !(after & kCount)) {
-            std::scoped_lock lock(node.drain_mutex);
-            node.drain_cv.notify_all();
+        auto state = node.gate.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((state & kStopping) && (state & kCount) == 1) {
+                // Publish the last departure under the waiter's lock. Once
+                // drained, the manager can destroy the node and its notifier.
+                std::scoped_lock lock(node.drain_mutex);
+                node.gate.fetch_sub(1, std::memory_order_release);
+                node.drain_cv.notify_all();
+                return;
+            }
+            if (node.gate.compare_exchange_weak(
+                    state, state - 1, std::memory_order_release, std::memory_order_relaxed))
+                return;
         }
     }
     HookRecordView View(const Node& node) const {
@@ -233,6 +264,23 @@ public:
         }
         return view;
     }
+    // Widen before patching. Keep the bounds conservative across detach and
+    // reattach so a concurrent reader cannot miss a live patch.
+    void IncludeHookAddress(std::uintptr_t entry) noexcept {
+        const auto first = entry - (std::min)(entry, std::uintptr_t{Unhooker::kHotPatchPrefix});
+        const auto last = entry + (std::min)(UINTPTR_MAX - entry,
+                                            std::uintptr_t{Unhooker::kMaximumEntryBytes - 1});
+        if (first < min_hooked_addr.load()) min_hooked_addr.store(first);
+        if (last > max_hooked_addr.load()) max_hooked_addr.store(last);
+    }
+
+    bool MayOverlapHook(std::uintptr_t first, std::size_t size) const noexcept {
+        const auto lowest = min_hooked_addr.load();
+        const auto highest = max_hooked_addr.load();
+        return size && lowest <= highest && first <= highest &&
+            (first >= lowest || size > lowest - first);
+    }
+
     std::uint64_t FindOwner(std::string_view owner, std::uint64_t generation, void* target = nullptr,
                             bool include_stopping = false) const noexcept {
         for (const auto& node : storage) {
@@ -244,7 +292,7 @@ public:
         return 0;
     }
     HookRemoveResult Remove(const std::vector<Node*>& nodes, std::chrono::milliseconds timeout,
-                            HookManager& manager, bool stop_scopes = false) {
+                            HookManager& manager, bool stop_scopes = false, bool only_managed_scopes = false) {
         std::vector<HookBackendError> diagnostics;
         diagnostics.reserve(nodes.size()*2);
         std::vector<std::uint64_t> tokens;
@@ -258,7 +306,7 @@ public:
         {
             std::scoped_lock lock(mutex);
             for (auto* node : nodes) {
-                if (stop_scopes && node->scope &&
+                if (stop_scopes && node->scope && (!only_managed_scopes || node->managed_scope) &&
                     std::find(scopes.begin(), scopes.end(), node->scope) == scopes.end())
                     scopes.push_back(node->scope);
                 node->gate.fetch_or(kStopping, std::memory_order_acq_rel);
@@ -348,7 +396,7 @@ HookManager::~HookManager() {
         for (auto& node : impl_->storage) if (!node->removed || node->anchor) nodes.push_back(node.get());
     }
     // A timed-out generation must retain host gates/trampolines as well as its DLL.
-    if (impl_->Remove(nodes, std::chrono::milliseconds(5000), *this) != HookRemoveResult::Removed) {
+    if (impl_->Remove(nodes, std::chrono::milliseconds(5000), *this, true, true) != HookRemoveResult::Removed) {
         static_cast<void>(impl_.release());
         return;
     }
@@ -439,6 +487,7 @@ bool HookManager::CreateManagedHook(std::string owner, std::uint64_t generation,
             // Host compatibility callers share one barrier for their owner,
             // just as explicit plugin generations share their supplied scope.
             const auto* sibling = impl_->Find(impl_->FindOwner(node->owner, generation));
+            node->managed_scope = !sibling || sibling->managed_scope;
             node->scope = sibling ? sibling->scope
                 : std::make_shared<PluginScope>(impl_->ledger, node->owner, generation);
         }
@@ -461,13 +510,14 @@ bool HookManager::CreateManagedHook(std::string owner, std::uint64_t generation,
         std::sort(anchor->nodes.begin(), anchor->nodes.end(), [](const auto* left, const auto* right) {
             return left->priority != right->priority ? left->priority > right->priority : left->sequence < right->sequence;
         });
+        if (fresh && key.kind == HookTargetKind::CodeAddress) impl_->IncludeHookAddress(key.primary);
         if (fresh && !anchor->strategy->Attach(anchor->entry.code_address, *anchor->entry.target_slot, &anchor->raw, error)) {
             throw std::runtime_error("physical hook attach failed");
         }
         Impl::Rebuild(*anchor);
+        // Creation leaves the hook disabled. Only enabled hooks have a chain index.
+        *info = {node->id, reinterpret_cast<std::uintptr_t>(node->next.code_address), key.primary, UINT32_MAX};
         impl_->Publish(*node);
-        const auto view = impl_->View(*node);
-        *info = {node->id, reinterpret_cast<std::uintptr_t>(node->next.code_address), key.primary, view.chain_index};
         return true;
     } catch (...) {
         if (error && error->code == HookBackendError::Code::None) error->code = HookBackendError::Code::BadAllocation;
@@ -587,7 +637,10 @@ bool HookManager::TryEnterCallback(std::uint64_t id, const PluginScope* scope,
     auto* node = impl_->Find(id);
     if (!node || (scope && (node->scope_identity != scope || node->generation != generation))) return false;
     try {
-        auto& active = g_active_hooks.Get();
+        auto& frames = g_active_hooks.Get();
+        if (!frames) frames = std::make_shared<HookCallbackFrames>();
+        auto& active = *frames;
+        const CallbackFramesLock lock(active);
         if (active.depth == active.frames.size()) return false;
         auto state = node->gate.load(std::memory_order_relaxed);
         for (;;) {
@@ -605,67 +658,107 @@ bool HookManager::TryEnterCallback(std::uint64_t id, const PluginScope* scope,
 bool HookManager::LeaveCallback(std::uint64_t id, const PluginScope* scope) noexcept {
     const PreserveLastError preserve_error;
     auto* current = g_active_hooks.TryGet();
-    if (!current) return false;
-    auto& active = *current;
-    if (!active.depth) return false;
-    const auto& top = active.frames[active.depth - 1];
-    if (top.manager != this || top.id != id || (scope && top.scope != scope)) return false;
-    auto* node = static_cast<Impl::Node*>(top.node);
-    --active.depth;
+    if (!current || !*current) return false;
+    auto& active = **current;
+    Impl::Node* node{};
+    {
+        const CallbackFramesLock lock(active);
+        if (!active.depth) return false;
+        const auto& top = active.frames[active.depth - 1];
+        if (top.manager != this || top.id != id || (scope && top.scope != scope)) return false;
+        node = static_cast<Impl::Node*>(top.node);
+        --active.depth;
+    }
     node->scope->LeaveCallbackFast();
     Impl::LeaveNode(*node);
     return true;
 }
-bool HookManager::LeaveCallbackLease(std::uint64_t callback_lease, const PluginScope* scope) noexcept {
+
+bool HookManager::LeaveCallbackLease(std::uint64_t ticket, const PluginScope* scope) noexcept {
     const PreserveLastError preserve_error;
-    auto* active = g_active_hooks.TryGet();
-    if (!active || !callback_lease) return false;
-    for (std::size_t index = active->depth; index; --index) {
-        const auto& frame = active->frames[index - 1];
-        if (frame.manager != this || frame.callback_lease != callback_lease || frame.scope != scope) continue;
-        auto* node = static_cast<Impl::Node*>(frame.node);
-        std::move(active->frames.begin() + index, active->frames.begin() + active->depth,
-            active->frames.begin() + index - 1);
-        --active->depth;
-        node->scope->LeaveCallbackFast();
-        Impl::LeaveNode(*node);
-        return true;
-    }
-    return false;
+    auto* frames = g_active_hooks.TryGet();
+    return frames && *frames && LeaveCallbackLease(**frames, this, ticket, scope);
 }
 
-bool HookManager::IsCurrentThreadInCallbackLease(std::uint64_t callback_lease, const PluginScope* scope) const noexcept {
+bool HookManager::LeaveCallbackLease(HookCallbackFrames& active, const HookManager* manager,
+                                    std::uint64_t ticket, const PluginScope* scope) noexcept {
     const PreserveLastError preserve_error;
-    const auto* active = g_active_hooks.TryGet();
-    if (!active || !callback_lease) return false;
-    for (std::size_t index = active->depth; index; --index) {
-        const auto& frame = active->frames[index - 1];
-        if (frame.manager == this && frame.callback_lease == callback_lease && frame.scope == scope) return true;
+    if (!ticket) return false;
+    Impl::Node* node{};
+    {
+        const CallbackFramesLock lock(active);
+        for (std::size_t index = active.depth; index; --index) {
+            const auto& frame = active.frames[index - 1];
+            if (frame.manager != manager || frame.callback_lease != ticket ||
+                (scope && frame.scope != scope)) continue;
+            node = static_cast<Impl::Node*>(frame.node);
+            std::move(active.frames.begin() + index, active.frames.begin() + active.depth,
+                      active.frames.begin() + index - 1);
+            --active.depth;
+            break;
+        }
+    }
+    if (!node) return false;
+    node->scope->LeaveCallbackFast();
+    Impl::LeaveNode(*node);
+    return true;
+}
+
+bool HookManager::IsCurrentThreadInCallbackLease(std::uint64_t ticket, const PluginScope* scope) const noexcept {
+    const PreserveLastError preserve_error;
+    const auto* frames = g_active_hooks.TryGet();
+    if (!frames || !*frames || !ticket) return false;
+    auto& active = **frames;
+    const CallbackFramesLock lock(active);
+    for (std::size_t index = active.depth; index; --index) {
+        const auto& frame = active.frames[index - 1];
+        if (frame.manager == this && frame.callback_lease == ticket && frame.scope == scope) return true;
     }
     return false;
 }
 
 bool HookManager::IsCurrentThreadInHook(std::uint64_t id, const PluginScope* scope) const noexcept {
     const PreserveLastError preserve_error;
-    const auto* current = g_active_hooks.TryGet();
-    if (!current) return false;
-    const auto& active = *current;
+    const auto* frames = g_active_hooks.TryGet();
+    if (!frames || !*frames) return false;
+    auto& active = **frames;
+    const CallbackFramesLock lock(active);
     for (std::size_t i = active.depth; i; --i) {
         const auto& frame = active.frames[i - 1];
         if (frame.manager == this && frame.id == id && (!scope || frame.scope == scope)) return true;
     }
     return false;
 }
+
 HookManager::CallbackLease HookManager::AcquireCallback(std::uint64_t id) noexcept {
-    return TryEnterCallback(id) ? CallbackLease(this, id) : CallbackLease{};
+    const PreserveLastError preserve_error;
+    std::uint64_t ticket{};
+    return TryEnterCallback(id, nullptr, 0, &ticket)
+        ? CallbackLease(this, ticket, *g_active_hooks.TryGet()) : CallbackLease{};
 }
-HookManager::CallbackLease::~CallbackLease() { if (manager_) manager_->LeaveCallback(id_); }
-HookManager::CallbackLease::CallbackLease(CallbackLease&& other) noexcept
-    : manager_(std::exchange(other.manager_, nullptr)), id_(other.id_) {}
+
+HookManager::CallbackLease::CallbackLease(const HookManager* manager, std::uint64_t ticket,
+                                          std::shared_ptr<HookCallbackFrames> frames) noexcept
+    : manager_(manager), ticket_(ticket), frames_(std::move(frames)) {}
+HookManager::CallbackLease::CallbackLease(PluginScope::CallbackLease lease) noexcept
+    : scope_lease_(std::move(lease)) {}
+
+void HookManager::CallbackLease::Reset() noexcept {
+    if (frames_) {
+        HookManager::LeaveCallbackLease(*frames_, manager_, ticket_, nullptr);
+        frames_.reset();
+    }
+    scope_lease_ = {};
+}
+HookManager::CallbackLease::~CallbackLease() { Reset(); }
+HookManager::CallbackLease::CallbackLease(CallbackLease&& other) noexcept = default;
 HookManager::CallbackLease& HookManager::CallbackLease::operator=(CallbackLease&& other) noexcept {
     if (this != &other) {
-        if (manager_) manager_->LeaveCallback(id_);
-        manager_ = std::exchange(other.manager_, nullptr); id_ = other.id_;
+        Reset();
+        manager_ = other.manager_;
+        ticket_ = other.ticket_;
+        frames_ = std::move(other.frames_);
+        scope_lease_ = std::move(other.scope_lease_);
     }
     return *this;
 }
@@ -700,6 +793,11 @@ bool HookManager::OwnsStubAddress(std::uintptr_t address) const noexcept {
     return impl_->pool.OwnsCodeAddress(reinterpret_cast<void*>(address));
 }
 bool HookManager::ReadOriginalBytes(std::uintptr_t address, void* out, std::size_t size) const noexcept {
+    if (!impl_->MayOverlapHook(address, size)) {
+        if (!ReadHookMemory(address, out, size)) return false;
+        // An attach can widen the interval while the unmodified read is in flight.
+        if (!impl_->MayOverlapHook(address, size)) return true;
+    }
     std::scoped_lock lock(impl_->mutex);
     if (!ReadHookMemory(address, out, size)) return false;
     for (const auto& [key, anchor] : impl_->anchors) {
@@ -820,9 +918,12 @@ bool HookManager::Remove(std::string_view owner, std::uint64_t generation, void*
     return RemoveHook(id, timeout) == HookRemoveResult::Removed;
 }
 HookManager::CallbackLease HookManager::AcquireCallback(std::string_view owner, std::uint64_t generation) noexcept {
-    return AcquireCallback(owner, generation, nullptr);
+    const PreserveLastError preserve_error;
+    const auto scope = FindOwnerScope(owner, generation);
+    return scope ? CallbackLease(scope->AcquireCallback(generation)) : CallbackLease{};
 }
 HookManager::CallbackLease HookManager::AcquireCallback(std::string_view owner, std::uint64_t generation, void* target) noexcept {
+    if (!target) return AcquireCallback(owner, generation);
     const PreserveLastError preserve_error;
     std::uint64_t id;
     { std::scoped_lock lock(impl_->mutex); id = impl_->FindOwner(owner, generation, target); }

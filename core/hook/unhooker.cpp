@@ -8,13 +8,16 @@ ABC_NAMESPACE_BEGIN
 Unhooker::Unhooker(std::uintptr_t target) noexcept : target_(target) {
     MEMORY_BASIC_INFORMATION info{};
     if (!VirtualQuery(reinterpret_cast<void*>(target), &info, sizeof(info))) return;
-    const auto available = (std::min)(std::size_t{32}, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize - target);
-    if (target >= 5 && ReadHookMemory(target - 5, saved_.data(), 5)) { prefix_ = 5; target_ -= 5; }
+    const auto available = (std::min)(kMaximumEntryBytes, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize - target);
+    if (target >= kHotPatchPrefix && ReadHookMemory(target - kHotPatchPrefix, saved_.data(), kHotPatchPrefix)) {
+        prefix_ = kHotPatchPrefix;
+        target_ -= prefix_;
+    }
     size_ = prefix_ + available;
     if (!ReadHookMemory(target, saved_.data() + prefix_, available)) size_ = 0;
 }
 void Unhooker::TrimAfterHook() noexcept {
-    std::array<std::uint8_t, 37> current{};
+    decltype(saved_) current{};
     if (!ReadHookMemory(target_, current.data(), size_)) return;
     patch_begin_ = 0;
     while (patch_begin_ < size_ && current[patch_begin_] == saved_[patch_begin_]) ++patch_begin_;

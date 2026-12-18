@@ -23,7 +23,6 @@ function(abc_configure_ui)
         ABC_UI_FORCE_MANAGEMENT_VISIBLE_WHEN_SUPPRESSED 0
         ABC_UI_REQUIRE_FULL_SERVICE_TABLE 0
         ABC_UI_WINDOW_MATERIAL_POLICY 0
-        ABC_UI_GLASS_EXTERNAL_IMPLEMENTATION 0
         ABC_UI_GLASS_RETAIN_SURFACE_ALPHA 0
         ABC_UI_GLASS_FLOAT_VALUE_COLUMN_MINIMUM 0
         ABC_UI_GLASS_EXPOSE_TAB_TRAILING_HEIGHT 1
@@ -63,7 +62,7 @@ function(abc_configure_ui)
     target_include_directories(abc_ui_core PUBLIC "${_abc_ui_root}/include")
     target_link_libraries(abc_ui_core PUBLIC abc_plugin_ui_contracts PRIVATE windowscodecs ole32)
     set(_abc_palette_source "${_abc_ui_root}/platform_ui_palette.cpp")
-    if(ABC_UI_BUILD_SHELL AND NOT ABC_UI_GLASS_EXTERNAL_IMPLEMENTATION)
+    if(ABC_UI_BUILD_SHELL)
         set(_abc_palette_source)
     endif()
     abc_static_library(abc_ui
@@ -81,9 +80,7 @@ function(abc_configure_ui)
     endif()
     if(ABC_UI_BUILD_SHELL)
         include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ABCFrameworkUiShaders.cmake")
-        if(NOT ABC_UI_GLASS_EXTERNAL_IMPLEMENTATION)
-            abc_configure_ui_shaders(abc_ui)
-        endif()
+        abc_configure_ui_shaders(abc_ui)
         if(ABC_UI_IMGUI_TARGET)
             add_library(abc_imgui INTERFACE)
             target_link_libraries(abc_imgui INTERFACE ${ABC_UI_IMGUI_TARGET})
@@ -113,37 +110,33 @@ function(abc_configure_ui)
             "${_abc_ui_root}/host_ui_service.cpp" "${_abc_ui_root}/embedded_ui.cpp"
             "${_abc_ui_root}/ui_service_registry.cpp" "${_abc_ui_root}/platform_host.cpp"
             "${_abc_ui_root}/standalone_ui_resource_render_backend.cpp")
-        if(NOT ABC_UI_GLASS_EXTERNAL_IMPLEMENTATION)
-            set(_abc_engines "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines")
-            # Vendor shader and Win32 shims have no host-shell link dependency.
-            # Both material backends share the same bytecode/callback owner.
-            abc_static_library(abc_render_shader_bytecode
-                "${_abc_engines}/render_common/liquid_glass_internal.cpp"
-                "${_abc_engines}/render_common/imgui_shader_shim.cpp"
-                "${_abc_engines}/render_common/imgui_win32_loader.cpp")
-            set(_abc_imgui_headers_target abc_imgui)
-            if(ABC_UI_IMGUI_TARGET)
-                set(_abc_imgui_headers_target "${ABC_UI_IMGUI_TARGET}")
-            endif()
-            target_include_directories(abc_render_shader_bytecode PUBLIC
-                "${_abc_engines}/render_common/include" "${_abc_ui_root}/include"
-                PRIVATE "$<TARGET_PROPERTY:${_abc_imgui_headers_target},INTERFACE_INCLUDE_DIRECTORIES>")
-            abc_configure_render_shaders(abc_render_shader_bytecode)
-            target_link_libraries(abc_imgui INTERFACE abc_render_shader_bytecode)
-            abc_static_library(abc_ui_materials
-                "${_abc_ui_root}/liquid_glass.cpp"
-                "${_abc_ui_root}/platform_ui_theme.cpp"
-                "${_abc_ui_root}/platform_ui_palette.cpp"
-                "${_abc_engines}/render_dx11/liquid_glass.cpp")
-            target_include_directories(abc_ui_materials PUBLIC "${_abc_ui_root}/include"
-                "${_abc_engines}/render_common/include")
-            target_link_libraries(abc_ui_materials PUBLIC abc_render_shader_bytecode abc_imgui
-                PRIVATE d3d11 dxgi dxguid)
-            abc_configure_render_shaders(abc_ui_materials)
-            target_link_libraries(abc_ui PUBLIC abc_ui_materials)
-        else()
-            target_sources(abc_ui PRIVATE "${_abc_ui_root}/platform_ui_theme.cpp")
+        set(_abc_engines "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines")
+        # Vendor shader and Win32 shims have no host-shell link dependency.
+        # Both material backends share the same bytecode/callback owner.
+        abc_static_library(abc_render_shader_bytecode
+            "${_abc_engines}/render_common/liquid_glass_internal.cpp"
+            "${_abc_engines}/render_common/imgui_shader_shim.cpp"
+            "${_abc_engines}/render_common/imgui_win32_loader.cpp")
+        set(_abc_imgui_headers_target abc_imgui)
+        if(ABC_UI_IMGUI_TARGET)
+            set(_abc_imgui_headers_target "${ABC_UI_IMGUI_TARGET}")
         endif()
+        target_include_directories(abc_render_shader_bytecode PUBLIC
+            "${_abc_engines}/render_common/include" "${_abc_ui_root}/include"
+            PRIVATE "$<TARGET_PROPERTY:${_abc_imgui_headers_target},INTERFACE_INCLUDE_DIRECTORIES>")
+        abc_configure_render_shaders(abc_render_shader_bytecode)
+        target_link_libraries(abc_imgui INTERFACE abc_render_shader_bytecode)
+        abc_static_library(abc_ui_materials
+            "${_abc_ui_root}/liquid_glass.cpp"
+            "${_abc_ui_root}/platform_ui_theme.cpp"
+            "${_abc_ui_root}/platform_ui_palette.cpp"
+            "${_abc_engines}/render_dx11/liquid_glass.cpp")
+        target_include_directories(abc_ui_materials PUBLIC "${_abc_ui_root}/include"
+            "${_abc_engines}/render_common/include")
+        target_link_libraries(abc_ui_materials PUBLIC abc_render_shader_bytecode abc_imgui
+            PRIVATE d3d11 dxgi dxguid)
+        abc_configure_render_shaders(abc_ui_materials)
+        target_link_libraries(abc_ui PUBLIC abc_ui_materials)
         target_link_libraries(abc_ui PUBLIC abc_imgui PRIVATE
             d3d11 dxgi dwmapi.lib shell32 ole32 oleaut32)
     endif()

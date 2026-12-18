@@ -69,7 +69,7 @@ struct PlatformHostFeatures {
     bool reserve_floating_controls_space{};
     bool card_shadows{true};
     bool defer_hidden_snapshots{};
-    bool plugin_window_occlusion{true};
+    bool plugin_window_occlusion{false};
     bool draw_persistent_plugins_when_hidden{};
     bool standalone_plugin_resources{};
 };
@@ -135,6 +135,7 @@ struct PlatformDiagnostics {
     // Called by the validated game tick anchor before plugin Update callbacks.
     // This binds and drains the RuntimeDispatchers Game domain on that thread.
     std::function<std::size_t()> game_pump;
+    std::function<std::size_t()> render_pump;
     // Mutation work is routed to the lifecycle domain once the production
     // composition root publishes an invoker. Standalone fixtures may leave
     // this empty and use the local fallback executor.

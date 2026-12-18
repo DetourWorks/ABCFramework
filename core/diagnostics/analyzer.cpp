@@ -575,8 +575,9 @@ std::string Analyzer::HeapScan(
                 window.end() - (std::min)(overlap, window.size()), window.end());
             offset += count;
         }
-        scanned += region_size;
+        scanned += offset;
         ++regions_scanned;
+        if (hits.size() >= limit) break;
     }
     std::string result = "\"encoding\":" + json::Quote(encoding) +
         ",\"needle\":" + json::Quote(needle) +
@@ -628,7 +629,16 @@ std::string Analyzer::Execute(std::string_view command_line) const {
     const auto [command, arguments] = Shift(command_line);
     if (command == "ping") return Ok("\"pid\":" + std::to_string(GetCurrentProcessId()));
     if (command == "help") {
-        return nlohmann::json{{"ok", true}, {"commands", options_.help_commands}}.dump();
+        if (!options_.help_commands.empty())
+            return nlohmann::json{{"ok", true}, {"commands", options_.help_commands}}.dump();
+        return nlohmann::json{{"ok", true}, {"commands", {
+            "ping", "status", "modules", "sections <module|.>", "regions <module|.>",
+            "scan <module|.> <section> <pattern>", "xrefs <module|.> <target>",
+            "read <address> <size<=1048576>", "write <address> <hex bytes>", "patch <address> <hex bytes>",
+            "protect <address> <size> <r|rw|x|rx|rwx>", "alloc <size> [protection]", "free <address>",
+            "chain <base> [offset ...]", "rip <instruction> <disp_offset> <instruction_size>",
+            "ptr <address>", "f32 <address> [count]", "f64 <address> [count]", "snapshot [filename]"
+        }}}.dump();
     }
     for (const auto& extension : options_.commands) {
         if (command == extension.name && extension.execute) {

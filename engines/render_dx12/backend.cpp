@@ -138,6 +138,10 @@ public:
         }
     }
     void ReleaseHookResources(EmbeddedState&)noexcept override{
+        {
+            std::scoped_lock lock(native_.queue_mutex);
+            native_.queue_capture.Clear();
+        }
         execute_original=nullptr;barrier_original=nullptr;reset_original=nullptr;create_original=nullptr;create_hwnd_original=nullptr;create_core_original=nullptr;
         native_.execute_target=nullptr;
 #ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
@@ -175,7 +179,8 @@ public:
             if(!BeginFrame(state,chain,static_cast<ID3D12CommandQueue*>(submission),presented_buffer,frame,setup,sampled))return;
             const auto ui=DrawHostFrame(state,sampled,frame.capture_generation,frame.probing);
             ImDrawData* draw_data=ui.draw_data;
-            if(!ui.completed||!ui.draw_data){
+            const bool replaying = !ui.completed || !ui.draw_data;
+            if (replaying) {
                 // Resource preparation invalidates completed_ui_frame before
                 // changing its textures. A contended plugin gate can still
                 // replay that generation, provided it fits the current buffer.
@@ -191,6 +196,10 @@ public:
                 }
             }
             if(!Submit(state,frame,submission_present,sampled))return;
+            if (replaying) {
+                native_.last_ui_replay_fence =
+                    (std::max)(native_.last_ui_replay_fence, frame.context->fence_value);
+            }
             state.last_ui_vertices.store(draw_data->TotalVtxCount,std::memory_order_relaxed);
             state.submitted_frames.fetch_add(1,std::memory_order_relaxed);
         }
@@ -207,8 +216,15 @@ public:
         if(SUCCEEDED(result))UpdateOutputArea(state);else state.renderer=native_.renderer_before_resize;
     }
     void FinishResizeEvidenceHandoff(EmbeddedState& state,IDXGISwapChain*,bool success)noexcept override{
-        if(!success)return;std::scoped_lock lock(state.render_mutex);if(state.renderer.load()!=RendererLifecycle::ResizePending)return;
-        RearmSmokeProbeAfterResize(native_.pixel_probe.policy);state.renderer=native_.renderer_before_resize;
+        if (!success) return;
+        try {
+            std::scoped_lock lock(state.render_mutex);
+            if (state.renderer.load() != RendererLifecycle::ResizePending) return;
+            RearmSmokeProbeAfterResize(native_.pixel_probe.policy);
+            state.renderer = native_.renderer_before_resize;
+        } catch (...) {
+            state.renderer = RendererLifecycle::DeviceLost;
+        }
     }
     void HandlePresentResult(EmbeddedState& state,IDXGISwapChain* chain,HRESULT result)override{
         if(result!=DXGI_ERROR_DEVICE_REMOVED&&result!=DXGI_ERROR_DEVICE_RESET)return;

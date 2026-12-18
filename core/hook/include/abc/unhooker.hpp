@@ -7,6 +7,8 @@
 ABC_NAMESPACE_BEGIN
 class Unhooker final {
 public:
+    static constexpr std::size_t kHotPatchPrefix = 5;
+    static constexpr std::size_t kMaximumEntryBytes = 32;
     explicit Unhooker(std::uintptr_t target) noexcept;
     bool Valid() const noexcept { return size_ >= prefix_ + 5; }
     void TrimAfterHook() noexcept;
@@ -17,7 +19,7 @@ public:
 private:
     std::uintptr_t target_{};
     // MinHook can use the five hot-patch bytes immediately before a short entry.
-    std::array<std::uint8_t, 37> saved_{};
+    std::array<std::uint8_t, kHotPatchPrefix + kMaximumEntryBytes> saved_{};
     std::size_t size_{};
     std::size_t prefix_{};
     std::size_t patch_begin_{};

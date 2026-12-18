@@ -64,7 +64,8 @@ std::vector<AvailablePluginVersion> PluginCatalogSnapshot::AvailablePlugins() co
 
 PluginCatalogSnapshot DiscoverPluginCatalog(
     const std::filesystem::path& plugin_root,
-    const std::optional<PluginCompatibilityContext>& compatibility) {
+    const std::optional<PluginCompatibilityContext>& compatibility,
+    const PluginLoadPolicy& load_policy) {
     std::vector<std::filesystem::path> packages;
     std::error_code error;
     for (std::filesystem::directory_iterator iterator(plugin_root, error), end;
@@ -122,6 +123,13 @@ PluginCatalogSnapshot DiscoverPluginCatalog(
                             std::to_string(static_cast<std::uint16_t>(issue.code)),
                         issue.path, issue.subject + " does not satisfy " + issue.expected});
                 }
+            }
+        }
+        if (load_policy && (!compatibility || !compatibility->load_policy)) {
+            auto policy_error = load_policy(entry.manifest->id, entry.manifest->version.ToString());
+            if (!policy_error.empty()) {
+                entry.status = PluginCatalogStatus::Incompatible;
+                entry.issues.push_back({"host-policy", "/version", std::move(policy_error)});
             }
         }
         entries.push_back(std::move(entry));

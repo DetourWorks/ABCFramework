@@ -336,9 +336,10 @@ bool PlaceAttachedWindow(HostWindow& host) {
     const int top = full_client ? origin.y : origin.y + (client_height - height) / 2;
     const HWND above = GetWindow(host.target, GW_HWNDPREV);
     const UINT z_order = above == host.window ? SWP_NOZORDER : 0;
+    const UINT visibility = host.visible && !IsIconic(host.target) ? SWP_SHOWWINDOW : 0;
     return SetWindowPos(
                host.window, above != nullptr ? above : HWND_TOP, left, top, width, height,
-               SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | z_order) != FALSE;
+               SWP_NOOWNERZORDER | SWP_NOACTIVATE | visibility | z_order) != FALSE;
 }
 
 void ReleaseRenderTarget(HostWindow& host) {
@@ -2575,7 +2576,6 @@ private:
         std::optional<abc::PlatformSettingsApplyResult> result;
     };
 
-    struct NoticeAcceptMailbox final { std::mutex mutex; std::optional<bool> result; };
 
     struct RepositoryConfigureResult final {
         abc::PluginRepositoryConfig config;
@@ -11244,9 +11244,13 @@ private:
     }
 
     void DrawHooks() {
-#if ABC_UI_FLAT_CONTENT_STYLE
-
+        ImGui::TextUnformatted(Text(abc::MessageId::DeveloperHooksTitle));
         const auto hooks = diagnostics_.hooks ? diagnostics_.hooks() : std::vector<abc::HookRecordView>{};
+        if (hooks.empty()) {
+            ImGui::TextDisabled("%s", Text(abc::MessageId::DeveloperHooksNone));
+            return;
+        }
+#if ABC_UI_FLAT_CONTENT_STYLE
         if (ImGui::BeginTable("DeveloperHooks", 9,
                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
             ImGui::TableSetupColumn(Text(abc::MessageId::CommonOwner));
@@ -11279,12 +11283,6 @@ private:
 
 #else
 
-        ImGui::TextUnformatted(Text(abc::MessageId::DeveloperHooksTitle));
-        const auto hooks = diagnostics_.hooks ? diagnostics_.hooks() : std::vector<abc::HookRecordView>{};
-        if (hooks.empty()) {
-            ImGui::TextDisabled("%s", Text(abc::MessageId::DeveloperHooksNone));
-            return;
-        }
 #if ABC_UI_HOOK_HAS_KIND_COLUMN
         constexpr int columns = 10;
 #else
@@ -11924,18 +11922,13 @@ private:
                     *repository_configure, std::move(submission)};
             }
         }
-        if (notice_version) {
-            const auto mailbox = notice_accept_mailbox_;
+        if (notice_version && diagnostics_.settings_record_notice) {
             const auto provider = diagnostics_.settings_record_notice;
-            const auto operation = [mailbox, provider, version = *notice_version] {
-                const bool stored = provider ? provider(version) : false;
-                std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = stored;
+            const auto operation = [provider, version = *notice_version] {
+                static_cast<void>(provider(version));
             };
-            std::uint32_t error = ERROR_SUCCESS;
-            if (submit) error = submit(operation);
+            if (submit) static_cast<void>(submit(operation));
             else operation();
-            if (error != ERROR_SUCCESS) { std::scoped_lock lock(mailbox->mutex); mailbox->result = false; }
         }
         if (notice_scroll_version && diagnostics_.settings_record_notice_scroll) {
             const auto provider = diagnostics_.settings_record_notice_scroll;
@@ -12722,7 +12715,6 @@ private:
     bool notice_agreed_{};
     bool notice_popup_opened_{};
     std::optional<std::uint32_t> notice_accept_pending_;
-    std::shared_ptr<NoticeAcceptMailbox> notice_accept_mailbox_{std::make_shared<NoticeAcceptMailbox>()};
     bool notice_revealed_{};
     bool notice_body_layout_ready_{};
     bool notice_scrolled_to_bottom_{};
@@ -13441,7 +13433,7 @@ void RunPlatform(
     // Insert collapses the management and plugin surfaces into their chrome.
     abc::SetHostUiMenusCollapsed(!config.platform_visible);
     if (host.attached) PlaceAttachedWindow(host);
-    ShowWindow(host.window, host.visible && (!host.attached || host.target != nullptr)
+    ShowWindow(host.window, host.visible && (!host.attached || (host.target != nullptr && !IsIconic(host.target)))
         ? (host.attached ? SW_SHOWNOACTIVATE : SW_SHOWDEFAULT) : SW_HIDE);
     UpdateWindow(host.window);
 
@@ -13490,8 +13482,11 @@ void RunPlatform(
             abc::SetHostUiAllHidden(!abc::HostUiAllHidden());
         }
         if (host.menu_hotkey.Consume(
-                recording_hotkey, menu_focus, toggle_state, host_window_focused) &&
-            !abc::HostUiPluginDrawSuppressed()) {
+                recording_hotkey, menu_focus, toggle_state, host_window_focused)
+#if ABC_UI_FORCE_MANAGEMENT_VISIBLE_WHEN_SUPPRESSED
+            && !abc::HostUiPluginDrawSuppressed()
+#endif
+        ) {
             if (!host.attached && host.appearance.minimize_on_menu_toggle) {
                 abc::SetHostUiMenusCollapsed(false);
                 ShowWindow(host.window, SW_MINIMIZE);

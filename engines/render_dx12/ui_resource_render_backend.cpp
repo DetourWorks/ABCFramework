@@ -750,7 +750,8 @@ private:
     [[nodiscard]] bool IsFenceComplete(const TextureEntry& entry) const noexcept {
         if (ImmediateMode()) return true;
         return entry.dx12.release_fence == 0 ||
-            (GetState(state_).fence != nullptr && GetState(state_).fence->GetCompletedValue() >= entry.dx12.release_fence);
+            (GetState(state_).fence != nullptr && GetState(state_).fence->GetCompletedValue() >=
+                (std::max)(entry.dx12.release_fence, GetState(state_).last_ui_replay_fence));
     }
 
     [[nodiscard]] bool IsUploadFenceComplete(const TextureEntry& entry) const noexcept {

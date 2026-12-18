@@ -2027,7 +2027,10 @@ bool ScopedPlatformServices::RevokeScope(
                 owner.scope->Owner(), owner.scope->Generation(), RemainingUntil(deadline));
             if (hooks_revoked) {
                 for (const auto& state : hooks) {
-                    state->installed = false;
+                    {
+                        std::scoped_lock lock(state->removal_mutex);
+                        state->installed = false;
+                    }
                     state->active.store(false, std::memory_order_release);
                     static_cast<void>(owner.scope->Release(state->token));
                 }

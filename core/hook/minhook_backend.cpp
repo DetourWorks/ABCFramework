@@ -245,7 +245,10 @@ public:
         if (remaining == 0) {
             SoftenAllBlocksLocked();
             if (g_owns_minhook_init) {
-                static_cast<void>(MH_Uninitialize());
+                {
+                    ThreadFreezeGuard freeze;
+                    static_cast<void>(MH_Uninitialize());
+                }
                 g_block_count = 0;
                 g_target_count = 0;
             } else HardenAllBlocksLocked();
@@ -296,14 +299,20 @@ public:
 
     bool Enable(void* target, HookBackendError* error) noexcept override {
         AcquireSRWLockExclusive(&g_minhook_lock);
-        const auto status = MH_EnableHook(target);
+        const auto status = [&] {
+            ThreadFreezeGuard freeze;
+            return MH_EnableHook(target);
+        }();
         ReleaseSRWLockExclusive(&g_minhook_lock);
         return status == MH_ERROR_ENABLED || Result(status, target, error);
     }
 
     bool Disable(void* target, HookBackendError* error) noexcept override {
         AcquireSRWLockExclusive(&g_minhook_lock);
-        const MH_STATUS status = MH_DisableHook(target);
+        const auto status = [&] {
+            ThreadFreezeGuard freeze;
+            return MH_DisableHook(target);
+        }();
         ReleaseSRWLockExclusive(&g_minhook_lock);
         return status == MH_ERROR_DISABLED || Result(status, target, error);
     }
@@ -327,7 +336,10 @@ public:
         }
         AcquireSRWLockExclusive(&g_minhook_lock);
         SoftenAllBlocksLocked();
-        const auto status = MH_RemoveHook(target);
+        const auto status = [&] {
+            ThreadFreezeGuard freeze;
+            return MH_RemoveHook(target);
+        }();
         const bool removed = status == MH_OK;
         if (removed) UntrackGlobalHookLocked(target);
         HardenAllBlocksLocked();
@@ -351,7 +363,10 @@ public:
 
     bool ApplyQueued() noexcept override {
         AcquireSRWLockExclusive(&g_minhook_lock);
-        const auto status = MH_ApplyQueued();
+        const auto status = [&] {
+            ThreadFreezeGuard freeze;
+            return MH_ApplyQueued();
+        }();
         ReleaseSRWLockExclusive(&g_minhook_lock);
         return status == MH_OK;
     }

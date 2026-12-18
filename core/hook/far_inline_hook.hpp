@@ -14,7 +14,6 @@
 
 ABC_NAMESPACE_BEGIN
 namespace detail {
-inline SRWLOCK g_far_inline_patch_lock = SRWLOCK_INIT;
 
 // The fallback never relocates calls or branches: no suspended or deeply nested
 // caller can retain a return address into its trampoline. Unsupported entries
@@ -131,6 +130,8 @@ public:
             const auto length = hde64_disasm(saved_.data() + prefix_, &instruction);
             if (!length || instruction.flags & F_ERROR || prefix_ + length > kMaximumPrefix ||
                 instruction.flags & F_RELATIVE || instruction.opcode == 0xE8 ||
+                instruction.opcode == 0xC4 || instruction.opcode == 0xC5 || instruction.opcode == 0x62 ||
+                (instruction.opcode == 0x0F && (instruction.opcode2 == 0x38 || instruction.opcode2 == 0x3A)) ||
                 instruction.opcode == 0xC2 || instruction.opcode == 0xC3 ||
                 instruction.opcode == 0xCA || instruction.opcode == 0xCB ||
                 instruction.opcode == 0xCF || instruction.opcode == 0xCC ||
@@ -226,6 +227,7 @@ public:
                     "far trampoline return contexts did not quiesce");
             bool safe{};
             {
+                ThreadFreezeGuard freeze;
                 FrozenThreads frozen;
                 safe = frozen.Acquire(reinterpret_cast<std::uintptr_t>(memory_), prefix_ + kContinuationSize);
             }
@@ -258,10 +260,7 @@ private:
     }
     bool Patch(const std::uint8_t* expected, const std::uint8_t* replacement,
                std::size_t busy_range) noexcept {
-        struct PatchLock final {
-            PatchLock() { AcquireSRWLockExclusive(&g_far_inline_patch_lock); }
-            ~PatchLock() { ReleaseSRWLockExclusive(&g_far_inline_patch_lock); }
-        } patch_lock;
+        ThreadFreezeGuard freeze;
         FrozenThreads frozen;
         std::array<std::uint8_t, kJumpSize> current{};
         if (!frozen.Acquire(target_, busy_range) ||

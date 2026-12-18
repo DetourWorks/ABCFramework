@@ -15,6 +15,8 @@
 
 ABC_NAMESPACE_BEGIN
 
+struct HookCallbackFrames;
+
 struct HookBackendError final {
     enum class Code : std::uint32_t {
         None, InvalidArgument, NotExecutable, BadAllocation, DecodeFailed,
@@ -110,12 +112,18 @@ public:
         CallbackLease& operator=(CallbackLease&& other) noexcept;
         CallbackLease(const CallbackLease&) = delete;
         CallbackLease& operator=(const CallbackLease&) = delete;
-        explicit operator bool() const noexcept { return manager_ != nullptr; }
+        explicit operator bool() const noexcept { return frames_ || static_cast<bool>(scope_lease_); }
     private:
         friend class HookManager;
-        CallbackLease(HookManager* manager, std::uint64_t id) : manager_(manager), id_(id) {}
-        HookManager* manager_{};
-        std::uint64_t id_{};
+        CallbackLease(const HookManager* manager, std::uint64_t ticket,
+                      std::shared_ptr<HookCallbackFrames> frames) noexcept;
+        explicit CallbackLease(PluginScope::CallbackLease lease) noexcept;
+        void Reset() noexcept;
+
+        const HookManager* manager_{};
+        std::uint64_t ticket_{};
+        std::shared_ptr<HookCallbackFrames> frames_;
+        PluginScope::CallbackLease scope_lease_;
     };
 
     HookManager(std::unique_ptr<HookBackend> backend,
@@ -181,6 +189,8 @@ public:
     CallbackLease AcquireCallback(std::string_view owner, std::uint64_t generation, void* target) noexcept;
     std::shared_ptr<PluginScope> FindOwnerScope(std::string_view owner, std::uint64_t generation) const noexcept;
 private:
+    static bool LeaveCallbackLease(HookCallbackFrames& frames, const HookManager* manager,
+                                   std::uint64_t ticket, const PluginScope* scope) noexcept;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

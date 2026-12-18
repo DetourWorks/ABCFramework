@@ -62,6 +62,7 @@ private:
 
 [[nodiscard]] PluginCatalogSnapshot DiscoverPluginCatalog(
     const std::filesystem::path& plugin_root,
-    const std::optional<PluginCompatibilityContext>& compatibility = std::nullopt);
+    const std::optional<PluginCompatibilityContext>& compatibility = std::nullopt,
+    const PluginLoadPolicy& load_policy = {});
 
 ABC_NAMESPACE_END

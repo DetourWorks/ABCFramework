@@ -310,8 +310,8 @@ public:
     void BindToCurrentThread() noexcept {
         const auto current = std::this_thread::get_id();
         const std::size_t current_hash = std::hash<std::thread::id>{}(current);
-        if (bound_thread_hash_.load(std::memory_order_acquire) == current_hash &&
-            bound_thread_set_.load(std::memory_order_acquire)) {
+        if (bound_thread_set_.load(std::memory_order_acquire) &&
+            bound_thread_hash_.load(std::memory_order_acquire) == current_hash) {
             return;
         }
         std::scoped_lock lock(mutex_);

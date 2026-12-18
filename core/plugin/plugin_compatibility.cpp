@@ -159,6 +159,15 @@ PluginCompatibilityResult EvaluatePluginCompatibility(
     PluginCompatibilityResult result;
     if (!ValidateContext(context, result)) return result;
 
+    if (context.load_policy) {
+        const auto version = manifest.version.ToString();
+        const auto error = context.load_policy(manifest.id, version);
+        if (!error.empty()) {
+            AddIssue(result, PluginCompatibilityIssueCode::HostPolicyDenied, true,
+                "/version", manifest.id, error, version);
+        }
+    }
+
     if (context.api_major != manifest.api.major) {
         AddIssue(
             result, PluginCompatibilityIssueCode::ApiMajorMismatch, true,

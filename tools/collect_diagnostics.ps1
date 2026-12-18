@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9_-]*$')][string]$BrandPrefix,
-    [Parameter(Mandatory)][string]$ProductRoot,
     [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9_-]*$')][string]$GameId,
     [Parameter(Mandatory)][string]$RuntimeDirectory,
     [Parameter(Mandatory)][string]$Output,

@@ -127,6 +127,9 @@ public:
         return AcquireNativeD3D12Interface<ID3D12CommandQueue>(
             found != threads_.end() ? found->second.Get() : latest_.Get());
     }
+    [[nodiscard]] ID3D12CommandQueue* AcquireLatest() const noexcept {
+        return AcquireNativeD3D12Interface<ID3D12CommandQueue>(latest_.Get());
+    }
     void Clear() noexcept {
         threads_.clear();
         latest_.Reset();

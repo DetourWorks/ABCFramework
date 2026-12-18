@@ -1340,18 +1340,10 @@ void ABC_CALL ProxySetNextItemWidth(void* user, const float width) {
     }
 }
 
-// The overlay tail is published only when the host table carries all of it.
-const abi::UiServiceV1* OverlayService(const PluginUiProxyContext* context) noexcept {
-    const abi::UiServiceV1* const service =
-        context != nullptr ? context->service : nullptr;
-    return HasUiField<decltype(abi::UiServiceV1::overlay_text)>(
-               service, offsetof(abi::UiServiceV1, overlay_text)) &&
-            service->overlay_viewport_size != nullptr && service->overlay_glass != nullptr &&
-            service->overlay_rect_filled != nullptr && service->overlay_line != nullptr &&
-            service->overlay_circle != nullptr && service->overlay_ring_sector != nullptr &&
-            service->overlay_measure_text != nullptr && service->overlay_text != nullptr
-        ? service
-        : nullptr;
+template <typename Field>
+bool HasUiOperation(const abi::UiServiceV1* service, std::size_t offset,
+                    Field abi::UiServiceV1::* operation) noexcept {
+    return HasUiField<Field>(service, offset) && (service->*operation) != nullptr;
 }
 
 void ABC_CALL ProxyOverlayViewportSize(void* user, float* width, float* height) {
@@ -1359,8 +1351,10 @@ void ABC_CALL ProxyOverlayViewportSize(void* user, float* width, float* height) 
     if (width != nullptr) *width = 0.0F;
     if (height != nullptr) *height = 0.0F;
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_viewport_size == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_viewport_size),
+                        &abi::UiServiceV1::overlay_viewport_size)) return;
     service->overlay_viewport_size(service->user, width, height);
 }
 
@@ -1368,8 +1362,10 @@ int ABC_CALL ProxyOverlayGlass(void* user, float x, float y, float width, float 
     const abi::UiGlassStyleV1* style) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_glass == nullptr) return 0;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_glass),
+                        &abi::UiServiceV1::overlay_glass)) return 0;
     return service->overlay_glass(service->user, x, y, width, height, style);
 }
 
@@ -1377,8 +1373,10 @@ void ABC_CALL ProxyOverlayRectFilled(void* user, float x, float y, float width,
     float height, std::uint32_t color, float rounding) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_rect_filled == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_rect_filled),
+                        &abi::UiServiceV1::overlay_rect_filled)) return;
     service->overlay_rect_filled(service->user, x, y, width, height, color, rounding);
 }
 
@@ -1386,8 +1384,10 @@ void ABC_CALL ProxyOverlayLine(void* user, float x0, float y0, float x1, float y
     std::uint32_t color, float thickness) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_line == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_line),
+                        &abi::UiServiceV1::overlay_line)) return;
     service->overlay_line(service->user, x0, y0, x1, y1, color, thickness);
 }
 
@@ -1395,8 +1395,10 @@ void ABC_CALL ProxyOverlayCircle(void* user, float center_x, float center_y,
     float radius, std::uint32_t color, float thickness) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_circle == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_circle),
+                        &abi::UiServiceV1::overlay_circle)) return;
     service->overlay_circle(service->user, center_x, center_y, radius, color, thickness);
 }
 
@@ -1405,8 +1407,10 @@ void ABC_CALL ProxyOverlayRingSector(void* user, float center_x, float center_y,
     std::uint32_t color) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_ring_sector == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_ring_sector),
+                        &abi::UiServiceV1::overlay_ring_sector)) return;
     service->overlay_ring_sector(service->user, center_x, center_y, inner_radius,
         outer_radius, angle_start, angle_end, color);
 }
@@ -1417,8 +1421,10 @@ void ABC_CALL ProxyOverlayMeasureText(
     if (width != nullptr) *width = 0.0F;
     if (height != nullptr) *height = 0.0F;
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_measure_text == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_measure_text),
+                        &abi::UiServiceV1::overlay_measure_text)) return;
     service->overlay_measure_text(service->user, text, font_size, width, height);
 }
 
@@ -1426,8 +1432,10 @@ void ABC_CALL ProxyOverlayText(void* user, float x, float y, abi::StringViewV1 t
     std::uint32_t color, float font_size) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) || service->overlay_text == nullptr) return;
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_text),
+                        &abi::UiServiceV1::overlay_text)) return;
     service->overlay_text(service->user, x, y, text, color, font_size);
 }
 
@@ -1437,13 +1445,10 @@ int ABC_CALL ProxyOverlayGlassRingSector(void* user, float center_x, float cente
     const abi::UiGlassStyleV1* style) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
-    const auto* service = OverlayService(context);
-    if (service == nullptr || (context->scope != nullptr && !callback) ||
-        !HasUiField<decltype(abi::UiServiceV1::overlay_glass_ring_sector)>(
-            service, offsetof(abi::UiServiceV1, overlay_glass_ring_sector)) ||
-        service->overlay_glass_ring_sector == nullptr) {
-        return 0;
-    }
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, overlay_glass_ring_sector),
+                        &abi::UiServiceV1::overlay_glass_ring_sector)) return 0;
     return service->overlay_glass_ring_sector(service->user, center_x, center_y,
         inner_radius, outer_radius, angle_start, angle_end, style);
 }
@@ -1493,6 +1498,19 @@ void ABC_CALL ProxyDrawScreenText(void* user, float x, float y, abi::StringViewV
 #endif
 
 
+#if ABC_SDK_UI_HAS_COMBO
+int ABC_CALL ProxyCombo(void* user, abi::StringViewV1 label,
+    const abi::StringViewV1* items, std::size_t item_count, std::size_t* selected_index) {
+    const auto* context = UiProxyContext(user);
+    auto callback = AcquireUiCallback(context);
+    const auto* service = context != nullptr ? context->service : nullptr;
+    if ((context != nullptr && context->scope != nullptr && !callback) ||
+        !HasUiOperation(service, offsetof(abi::UiServiceV1, combo), &abi::UiServiceV1::combo))
+        return 0;
+    return service->combo(service->user, label, items, item_count, selected_index);
+}
+#endif
+
 abi::UiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
     abi::UiServiceV1 proxy{
         sizeof(abi::UiServiceV1), abi::kUI_SERVICE_V1_VERSION,
@@ -1509,67 +1527,34 @@ abi::UiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
         ProxySameLine, ProxySetCursorPosX, ProxyTextLink,
         ProxyBeginTabBar, ProxyBeginTabItem, ProxyEndTabItem, ProxyEndTabBar,
         nullptr, nullptr, nullptr};
-    proxy.set_next_item_width = ProxySetNextItemWidth;
-    proxy.overlay_viewport_size = ProxyOverlayViewportSize;
-    proxy.overlay_glass = ProxyOverlayGlass;
-    proxy.overlay_rect_filled = ProxyOverlayRectFilled;
-    proxy.overlay_line = ProxyOverlayLine;
-    proxy.overlay_circle = ProxyOverlayCircle;
-    proxy.overlay_ring_sector = ProxyOverlayRingSector;
-    proxy.overlay_measure_text = ProxyOverlayMeasureText;
-    proxy.overlay_text = ProxyOverlayText;
-    proxy.overlay_glass_ring_sector = ProxyOverlayGlassRingSector;
-    proxy.draw_screen_primitives = ProxyDrawScreenPrimitives;
     if (context == nullptr || context->service == nullptr) {
         proxy.struct_size = offsetof(abi::UiServiceV1, user) + sizeof(proxy.user);
         return proxy;
     }
 
-    std::size_t advertised_size = (std::min)(
+    const std::size_t advertised_size = (std::min)(
         static_cast<std::size_t>(context->service->struct_size), sizeof(proxy));
-    if (!HasUiField<decltype(abi::UiServiceV1::same_line)>(
-            context->service, offsetof(abi::UiServiceV1, same_line)) ||
-        context->service->same_line == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, same_line));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::set_cursor_pos_x)>(
-            context->service, offsetof(abi::UiServiceV1, set_cursor_pos_x)) ||
-        context->service->set_cursor_pos_x == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, set_cursor_pos_x));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::text_link)>(
-            context->service, offsetof(abi::UiServiceV1, text_link)) ||
-        context->service->text_link == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, text_link));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::begin_tab_bar)>(
-            context->service, offsetof(abi::UiServiceV1, begin_tab_bar)) ||
-        context->service->begin_tab_bar == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, begin_tab_bar));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::begin_tab_item)>(
-            context->service, offsetof(abi::UiServiceV1, begin_tab_item)) ||
-        context->service->begin_tab_item == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, begin_tab_item));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::end_tab_item)>(
-            context->service, offsetof(abi::UiServiceV1, end_tab_item)) ||
-        context->service->end_tab_item == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, end_tab_item));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::end_tab_bar)>(
-            context->service, offsetof(abi::UiServiceV1, end_tab_bar)) ||
-        context->service->end_tab_bar == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, end_tab_bar));
-    }
-    // A missing optional callback must not hide independent fields after it.
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, same_line),
+                        &abi::UiServiceV1::same_line))
+        proxy.same_line = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, set_cursor_pos_x),
+                        &abi::UiServiceV1::set_cursor_pos_x))
+        proxy.set_cursor_pos_x = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, text_link),
+                        &abi::UiServiceV1::text_link))
+        proxy.text_link = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, begin_tab_bar),
+                        &abi::UiServiceV1::begin_tab_bar))
+        proxy.begin_tab_bar = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, begin_tab_item),
+                        &abi::UiServiceV1::begin_tab_item))
+        proxy.begin_tab_item = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, end_tab_item),
+                        &abi::UiServiceV1::end_tab_item))
+        proxy.end_tab_item = nullptr;
+    if (!HasUiOperation(context->service, offsetof(abi::UiServiceV1, end_tab_bar),
+                        &abi::UiServiceV1::end_tab_bar))
+        proxy.end_tab_bar = nullptr;
     if (HasUiField<decltype(abi::UiServiceV1::text_wrapped)>(
             context->service, offsetof(abi::UiServiceV1, text_wrapped)) &&
         context->service->text_wrapped != nullptr) {
@@ -1585,29 +1570,39 @@ abi::UiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
         context->service->slider_float_enabled != nullptr) {
         proxy.slider_float_enabled = ProxySliderFloatEnabled;
     }
-    if (!HasUiField<decltype(abi::UiServiceV1::set_next_item_width)>(
-            context->service, offsetof(abi::UiServiceV1, set_next_item_width)) ||
-        context->service->set_next_item_width == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, set_next_item_width));
-    }
-    if (OverlayService(context) == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, overlay_viewport_size));
-    } else if (!HasUiField<decltype(abi::UiServiceV1::overlay_glass_ring_sector)>(
-                   context->service, offsetof(abi::UiServiceV1, overlay_glass_ring_sector)) ||
-               context->service->overlay_glass_ring_sector == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size, offsetof(abi::UiServiceV1, overlay_glass_ring_sector));
-    }
-    if (!HasUiField<decltype(abi::UiServiceV1::draw_screen_primitives)>(
-            context->service,
-            offsetof(abi::UiServiceV1, draw_screen_primitives)) ||
-        context->service->draw_screen_primitives == nullptr) {
-        advertised_size = (std::min)(
-            advertised_size,
-            offsetof(abi::UiServiceV1, draw_screen_primitives));
-    }
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, set_next_item_width),
+                       &abi::UiServiceV1::set_next_item_width))
+        proxy.set_next_item_width = ProxySetNextItemWidth;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_viewport_size),
+                       &abi::UiServiceV1::overlay_viewport_size))
+        proxy.overlay_viewport_size = ProxyOverlayViewportSize;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_glass),
+                       &abi::UiServiceV1::overlay_glass))
+        proxy.overlay_glass = ProxyOverlayGlass;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_rect_filled),
+                       &abi::UiServiceV1::overlay_rect_filled))
+        proxy.overlay_rect_filled = ProxyOverlayRectFilled;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_line),
+                       &abi::UiServiceV1::overlay_line))
+        proxy.overlay_line = ProxyOverlayLine;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_circle),
+                       &abi::UiServiceV1::overlay_circle))
+        proxy.overlay_circle = ProxyOverlayCircle;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_ring_sector),
+                       &abi::UiServiceV1::overlay_ring_sector))
+        proxy.overlay_ring_sector = ProxyOverlayRingSector;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_measure_text),
+                       &abi::UiServiceV1::overlay_measure_text))
+        proxy.overlay_measure_text = ProxyOverlayMeasureText;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_text),
+                       &abi::UiServiceV1::overlay_text))
+        proxy.overlay_text = ProxyOverlayText;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, overlay_glass_ring_sector),
+                       &abi::UiServiceV1::overlay_glass_ring_sector))
+        proxy.overlay_glass_ring_sector = ProxyOverlayGlassRingSector;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, draw_screen_primitives),
+                       &abi::UiServiceV1::draw_screen_primitives))
+        proxy.draw_screen_primitives = ProxyDrawScreenPrimitives;
     if (HasUiField<decltype(abi::UiServiceV1::checkbox_square)>(
             context->service, offsetof(abi::UiServiceV1, checkbox_square)) &&
         context->service->checkbox_square != nullptr) {
@@ -1636,6 +1631,10 @@ abi::UiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
         context->service->button_over_last_item != nullptr) {
         proxy.button_over_last_item = ProxyButtonOverLastItem;
     }
+#endif
+#if ABC_SDK_UI_HAS_COMBO
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, combo), &abi::UiServiceV1::combo))
+        proxy.combo = ProxyCombo;
 #endif
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;
@@ -1788,6 +1787,7 @@ struct PluginServiceContext {
     abi::IpcServiceV1 ipc_service{};
     abi::CommandsServiceV1 commands{};
     abi::WebServiceV1 web{};
+    abi::WebSocketServiceV1 websocket{};
     abi::NotificationsServiceV1 notifications{};
     abi::SignatureServiceV1 signature{};
     abi::SignatureServiceV2 signature_v2{};
@@ -2562,6 +2562,42 @@ abi::StatusV1 ABC_CALL PublishIpcV1(
     });
 }
 
+const abi::WebSocketServiceV1* QueryWebSocketProvider(const PluginManager& manager) noexcept {
+    constexpr auto required = offsetof(abi::WebSocketServiceV1, server_info) +
+        sizeof(abi::WebSocketServiceV1::server_info);
+    const auto* provider = static_cast<const abi::WebSocketServiceV1*>(
+        manager.RawProvider(abi::kWEBSOCKET_SERVICE_V1_ID, abi::kWEBSOCKET_SERVICE_V1_VERSION));
+    return provider != nullptr && provider->struct_size >= required &&
+        provider->service_version >= abi::kWEBSOCKET_SERVICE_V1_VERSION &&
+        provider->publish_text && provider->server_info ? provider : nullptr;
+}
+
+abi::StatusV1 ABC_CALL PublishWebSocketTextV1(void* user, abi::StringViewV1 message) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        const auto* provider = QueryWebSocketProvider(*context.manager);
+        return provider ? provider->publish_text(provider->user, message)
+                        : StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
+    });
+}
+
+abi::StatusV1 ABC_CALL WebSocketInfoV1(void* user, abi::WebSocketServerInfoV1* info) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        const auto* provider = QueryWebSocketProvider(*context.manager);
+        return provider ? provider->server_info(provider->user, info)
+                        : StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
+    });
+}
+
+abi::StatusV1 ABC_CALL SetWebSocketPortV1(void* user, std::uint16_t port) {
+    return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        constexpr auto required = offsetof(abi::WebSocketServiceV1, set_port) +
+            sizeof(abi::WebSocketServiceV1::set_port);
+        const auto* provider = QueryWebSocketProvider(*context.manager);
+        return provider && provider->struct_size >= required && provider->set_port
+            ? provider->set_port(provider->user, port) : StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
+    });
+}
+
 abc::WebServer* QueryWebProvider() noexcept {
     const auto* provider = static_cast<const abc::WebProviderV1*>(
         g_manager ? g_manager->RawProvider(abc::kWebProviderId, 1) : nullptr);
@@ -2769,6 +2805,8 @@ abi::StatusV1 ABC_CALL HookStateV2(
 abi::StatusV1 ABC_CALL ReadHookOriginalBytesV2(
     void* user, uintptr_t address, abi::MutableByteSpanV1 destination) {
     return InvokeScopedPlatform(user, [&](PluginServiceContext& context) {
+        const auto granted = RequireRawMemoryCapability(&context, "memory-read");
+        if (granted.code != abi::kSTATUS_V1_OK) return granted;
         return context.platform->ReadOriginalBytes(address, destination);
     });
 }
@@ -3230,7 +3268,7 @@ abi::StatusV1 ABC_CALL ReadGpuTextureV1(void* user,
         if (!ValidGenerationHandle(context,handle)) return StatusV1(abi::kSTATUS_V1_NOT_FOUND);
         const auto texture = context.ui_resources->ResourceState(context.scope,UiHandle(handle));
         if (!texture || texture->kind != abc::UiResourceKind::Texture || !texture->texture_width || !texture->texture_height ||
-            texture->texture_width > 2048 || texture->texture_height > 2048) return StatusV1(abi::kSTATUS_V1_INVALID_ARGUMENT);
+            texture->texture_width > 4096 || texture->texture_height > 4096) return StatusV1(abi::kSTATUS_V1_INVALID_ARGUMENT);
         *width = texture->texture_width; *height = texture->texture_height;
         const auto size = static_cast<std::size_t>(*width)* *height*4;
         if (!destination.data || destination.size < size) return StatusV1(abi::kSTATUS_V1_BUFFER_TOO_SMALL);
@@ -3888,6 +3926,14 @@ abi::StatusV1 ABC_CALL QueryServiceV1(
         *service = &context->commands;
         return StatusV1(abi::kSTATUS_V1_OK);
     }
+    if (id == abi::kWEBSOCKET_SERVICE_V1_ID) {
+        if (minimum_version <= context->websocket.service_version &&
+            QueryWebSocketProvider(*context->manager)) {
+            *service = &context->websocket;
+            return StatusV1(abi::kSTATUS_V1_OK);
+        }
+        return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "websocket service is not ready");
+    }
     if (id == abi::kWEB_SERVICE_V1_ID &&
         minimum_version <= context->web.service_version && QueryWebProvider() != nullptr) {
         *service = &context->web;
@@ -4380,7 +4426,10 @@ PluginManager::~PluginManager() {
     } else {
         cache_owner_.reset();
         error.clear();
-        std::filesystem::remove_all(cache_directory_, error);
+        if (host_options_.atomic_shadow_publish)
+            std::filesystem::remove_all(cache_directory_, error);
+        else
+            RemovePluginCacheTree(cache_directory_, error);
         RemoveEmptyPluginCacheRoot(plugin_directory_ / L".cache");
     }
     if (g_manager == this) g_manager = nullptr;
@@ -4730,6 +4779,9 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
     plugin.service_context.commands = {
         sizeof(abi::CommandsServiceV1), abi::kCOMMANDS_SERVICE_V1_VERSION,
         &plugin.service_context, RegisterCommandV1, UnregisterCommandV1, InvokeCommandV1};
+    plugin.service_context.websocket = {
+        sizeof(abi::WebSocketServiceV1), abi::kWEBSOCKET_SERVICE_V1_VERSION,
+        &plugin.service_context, PublishWebSocketTextV1, WebSocketInfoV1, SetWebSocketPortV1};
     plugin.service_context.web = {
         sizeof(abi::WebServiceV1), abi::kWEB_SERVICE_V1_VERSION,
         &plugin.service_context, RegisterWebV1, UnregisterWebV1, WebUrlV1};
@@ -4772,7 +4824,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
 #if ABC_SDK_HAS_GPU_TEXTURE
     plugin.service_context.gpu_texture = {
         sizeof(abi::GpuTextureServiceV1), abi::kGPU_TEXTURE_SERVICE_V1_VERSION,
-        &plugin.service_context, RequestSharedGpuTextureV1, ReadGpuTextureV1};
+        &plugin.service_context, RequestSharedGpuTextureV1, ReadGpuTextureV1, 4096, 4096};
 #endif
     plugin.service_context.input_service = {
         sizeof(abi::InputServiceV1), abi::kINPUT_SERVICE_V1_VERSION,
@@ -5070,6 +5122,15 @@ bool PluginManager::LoadBinary(
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR, std::move(message));
     };
 
+    const auto manifest_version = shadow_generation.manifest.version.ToString();
+    if (host_options_.load_policy) {
+        auto error = host_options_.load_policy(shadow_generation.manifest.id, manifest_version);
+        if (!error.empty()) {
+            reject(std::move(error));
+            discard_shadow();
+            return false;
+        }
+    }
     const abc::PluginCapabilityGrant grant =
         abc::ResolvePluginCapabilityGrant(&shadow_generation.manifest, capability_policy_);
     if (!grant.IsEnforceable()) {
@@ -5225,6 +5286,19 @@ bool PluginManager::LoadBinary(
             unload_module();
             return false;
         }
+        if (host_options_.load_policy) {
+            auto error = host_options_.load_policy(plugin->view.id, plugin->view.version);
+            if (!error.empty()) {
+                reject(std::move(error));
+                unload_module();
+                return false;
+            }
+        }
+        if (plugin->view.version != manifest_version) {
+            reject("plugin version mismatch between manifest and DLL descriptor");
+            unload_module();
+            return false;
+        }
         plugin->module = std::move(module);
         plugin->scope = std::make_shared<abc::PluginScope>(
             lifecycle_ledger_, plugin->view.id, plugin->view.generation);
@@ -5285,7 +5359,7 @@ void PluginManager::LoadAll() {
     RunPluginLoadStep([&] {
         std::error_code error;
         std::filesystem::create_directories(plugin_directory_, error);
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_);
+        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
         plan = abc::ResolvePluginDependencies(catalog);
         enablement = enablement_store_.Resolve(catalog);
     });
@@ -5396,7 +5470,7 @@ bool PluginManager::SetEnabled(std::string_view plugin_id, bool enabled) {
     std::string error;
     bool updated{};
     RunPluginLoadStep([&] {
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_);
+        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
         updated = enablement_store_.SetPluginEnabled(
             catalog, plugin_id, enabled, &error);
     });
@@ -6218,7 +6292,7 @@ bool PluginManager::ReloadPackages(const std::vector<std::string>& package_names
 
     abc::PluginCatalogSnapshot catalog;
     RunPluginLoadStep([&] {
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_);
+        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
     });
     for (const abc::PluginCatalogEntry& entry : catalog.Entries()) {
         if (entry.manifest && changed.contains(Utf8(entry.package_root.filename()))) {
@@ -6384,7 +6458,7 @@ void PluginManager::ApplyQueuedEnablementReload() {
         return;
     }
     const abc::PluginCatalogSnapshot catalog =
-        abc::DiscoverPluginCatalog(plugin_directory_);
+        abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
     const bool reconciled = ReconcileEnablement(catalog);
     Log(reconciled ? abi::kCORE_LOG_LEVEL_V1_INFO : abi::kCORE_LOG_LEVEL_V1_WARNING,
         std::string("plugin enablement config applied: reconciliation=") +
@@ -6515,8 +6589,14 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
 bool PluginManager::HasHiddenRenderWork() const noexcept {
     for (const auto& plugin : plugins_) {
         if (!plugin || plugin->faulted || !plugin->started || !ui_service_) continue;
+        if (!plugin->service_context.capabilities.HasCapability("ui-overlay-persistent")) continue;
+#if ABC_SDK_HAS_PLUGIN_OVERLAY
+        constexpr auto overlay_size = offsetof(abi::PluginDescriptorV1, on_overlay) +
+            sizeof(abi::PluginDescriptorV1::on_overlay);
+        if (plugin->descriptor_v1.struct_size >= overlay_size && plugin->descriptor_v1.on_overlay)
+            return true;
+#endif
         if (plugin->descriptor_v1.on_draw &&
-            plugin->service_context.capabilities.HasCapability("ui-overlay-persistent") &&
             plugin->service_context.capabilities.HasCapability("ui-overlay")) return true;
     }
     return false;
@@ -7089,6 +7169,8 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     plugin.service_context.ipc_service.service_version, true},
                 ServiceCandidate{abi::kCOMMANDS_SERVICE_V1_ID,
                     plugin.service_context.commands.service_version, true},
+                ServiceCandidate{abi::kWEBSOCKET_SERVICE_V1_ID,
+                    plugin.service_context.websocket.service_version, QueryWebSocketProvider(*this) != nullptr},
                 ServiceCandidate{abi::kWEB_SERVICE_V1_ID,
                     plugin.service_context.web.service_version, QueryWebProvider() != nullptr},
                 ServiceCandidate{abi::kNOTIFICATIONS_SERVICE_V1_ID,
@@ -7120,6 +7202,8 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
             };
             for (const ServiceCandidate candidate : platform_services) add_service(candidate);
             for (const auto& service : adapter_services_snapshot) {
+                // The scoped proxy is authoritative for provider readiness.
+                if (service.id == abi::kWEBSOCKET_SERVICE_V1_ID) continue;
                 add_service({service.id, service.version, service.published});
             }
             std::sort(

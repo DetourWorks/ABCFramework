@@ -66,6 +66,7 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
     }
     void Render(EmbeddedState &state, IDXGISwapChain *chain, UINT flags, void *submission,
                 std::uintptr_t buffer) override {
+        if ((flags & DXGI_PRESENT_TEST) != 0) return;
         const auto api = submission ? EmbeddedRenderApi::D3D12 : Detect(chain);
         auto *next = Backend(api);
         if (!next || api == EmbeddedRenderApi::None)
@@ -75,7 +76,18 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
             if (!lock.owns_lock() ||
                 state.graphics_retirement_requested.load(std::memory_order_acquire))
                 return;
+            const auto lifecycle = state.renderer.load();
+            if (lifecycle == RendererLifecycle::ResizePending ||
+                lifecycle == RendererLifecycle::Stopping || lifecycle == RendererLifecycle::Stopped)
+                return;
             if (state.render_api != EmbeddedRenderApi::None && state.render_api != api) {
+                DXGI_SWAP_CHAIN_DESC description{};
+                if (!chain || FAILED(chain->GetDesc(&description))) return;
+                const auto candidate_area = ValidateOutputWindow(state, description.OutputWindow);
+                if (!candidate_area ||
+                    (state.window && IsWindow(state.window) && IsWindowVisible(state.window) &&
+                     candidate_area <= state.selected_area + state.selected_area / 4))
+                    return;
                 auto *old = Backend(state.render_api);
                 if (old && !old->ReleaseGraphics(state, RendererLifecycle::Cold))
                     return;

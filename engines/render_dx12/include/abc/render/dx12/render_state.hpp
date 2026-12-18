@@ -65,6 +65,7 @@ struct RenderState {
     std::optional<UINT> last_present_count;
     std::optional<UINT> submitted_present_count;
     UINT64 next_fence_value{1};
+    UINT64 last_ui_replay_fence{};
     bool submission_unfenced{};
     PixelProbeState pixel_probe;
     bool initialized{};

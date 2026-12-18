@@ -195,7 +195,7 @@ struct EmbeddedState {
     std::unique_ptr<EmbeddedImeContext> ime;
     unsigned long input_install_error{};
     bool input_installed{};
-    std::array<bool, kInputKeyCount> consumed_game_keys{};
+    std::array<std::atomic_bool, kInputKeyCount> consumed_game_keys{};
     HWND previous_capture{};
     RECT previous_cursor_clip{};
     bool cursor_clip_saved{}, menu_cursor_active{}, win32_initialized{};

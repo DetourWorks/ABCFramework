@@ -1,4 +1,5 @@
 #pragma once
+#include "abc/plugin_compatibility.hpp"
 
 #include <abc/brand_abi_aliases.hpp>
 #include <abc/hook_manager.hpp>
@@ -74,6 +75,7 @@ struct PluginHostOptions final {
     std::shared_ptr<IPluginModuleLoader> module_loader;
     bool manual_mapping{};
     bool atomic_shadow_publish{true};
+    PluginLoadPolicy load_policy;
 };
 
 ABC_NAMESPACE_END

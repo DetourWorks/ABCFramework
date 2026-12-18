@@ -635,21 +635,25 @@ LRESULT ForwardToGameWindowProc(EmbeddedState *state, HWND window, UINT message,
                : DefWindowProcW(window, message, wparam, lparam);
 }
 
+void ClearConsumedGameKeys(EmbeddedState& state) noexcept {
+    for (auto& key : state.consumed_game_keys) key.store(false, std::memory_order_relaxed);
+}
+
 LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto *state = g_state.load(std::memory_order_acquire);
-    if (state != nullptr && state->policy.use_ime && window == state->window) {
+    const bool host_window = state != nullptr && window == state->window;
+    const bool focus_lost = host_window && IsFocusLossMessage(message, wparam);
+    if (focus_lost) ClearConsumedGameKeys(*state);
+    if (host_window && state->policy.use_ime) {
         // Restoration also runs while Render is stopping, before this subclass
         // and the ImGui context are released.
         if (state->ime->Message() != 0 && message == state->ime->Message()) {
             const bool ready =
                 wparam != kSuspendInput && state->renderer.load() == RendererLifecycle::Ready;
-            if (!ready)
-                state->consumed_game_keys.fill(false);
             return state->ime->Apply(ready && HostUiMenusCaptureMouse()) ? TRUE : FALSE;
         }
-        if (IsFocusLossMessage(message, wparam)) {
+        if (focus_lost) {
             state->ime->Reset(false);
-            state->consumed_game_keys.fill(false);
         } else if (message == WM_SETFOCUS)
             state->ime->RequestApply();
     }
@@ -683,7 +687,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
         bool consume_game_key{};
         if (keyboard_message && wparam > 0 && wparam < kInputKeyCount) {
             const auto key = static_cast<InputKey>(wparam);
-            consume_game_key = state->consumed_game_keys[key];
+            consume_game_key = state->consumed_game_keys[key].load(std::memory_order_relaxed);
             if (!IsKeyboardReleaseMessage(message) && (lparam & (LPARAM{1} << 30)) == 0 &&
                 menus_expanded && state->plugins) {
                 InputModifierMask modifiers{};
@@ -701,7 +705,8 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
                 consume_game_key =
                     consume_game_key || state->plugins->ConsumesGameKey(key, modifiers, capture);
             }
-            state->consumed_game_keys[key] = consume_game_key && !IsKeyboardReleaseMessage(message);
+            state->consumed_game_keys[key].store(
+                consume_game_key && !IsKeyboardReleaseMessage(message), std::memory_order_relaxed);
         }
 
         if (ShouldForwardCollapsedClientCursorToGame(capture_mouse, message,
@@ -758,6 +763,7 @@ LRESULT CALLBACK EmbeddedWindowProc(HWND window, UINT message, WPARAM wparam, LP
 } // namespace
 
 void SuspendEmbeddedInput(EmbeddedState &state) {
+    ClearConsumedGameKeys(state);
     // No input frames are published while suspended. Reset the service now
     // and force a physical key scan on the first frame back.
     {
@@ -895,6 +901,7 @@ bool InstallEmbeddedInput(EmbeddedState &state) noexcept {
 }
 
 bool RestoreEmbeddedInput(EmbeddedState &state) noexcept {
+    ClearConsumedGameKeys(state);
     try {
         std::scoped_lock lock(state.input_mailbox.mutex);
         ClearInputMailbox(state.input_mailbox, InputResetReason::FocusLost);

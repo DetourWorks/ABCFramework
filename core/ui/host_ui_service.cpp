@@ -1620,6 +1620,49 @@ void ABC_CALL DrawScreenText(void*, float x, float y, abi::StringViewV1 text,
 
 #endif
 
+#if ABC_SDK_UI_HAS_COMBO
+int ABC_CALL Combo(void*, abi::StringViewV1 label,
+    const abi::StringViewV1* items, const std::size_t item_count,
+    std::size_t* selected_index) {
+    try {
+        if (items == nullptr || selected_index == nullptr || item_count == 0U ||
+            item_count > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
+            *selected_index >= item_count) return 0;
+        const std::string label_text = Copy(label);
+        const std::string preview = Copy(items[*selected_index]);
+        bool changed{};
+        if (ImGui::BeginCombo(label_text.c_str(), preview.c_str())) {
+            struct EndCombo {
+                ~EndCombo() { ImGui::EndCombo(); }
+            } end_combo;
+            if (ImGui::IsWindowAppearing()) {
+                ImGui::SetScrollY(static_cast<float>(*selected_index) * ImGui::GetTextLineHeightWithSpacing());
+            }
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(item_count));
+            clipper.IncludeItemByIndex(static_cast<int>(*selected_index));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto index = static_cast<std::size_t>(i);
+                    const std::string text = Copy(items[index]);
+                    const bool selected = index == *selected_index;
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(text.c_str(), selected) && !selected) {
+                        *selected_index = index;
+                        changed = true;
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                }
+            }
+        }
+        return changed ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
+
 const abi::UiServiceV1 kUiService{
     sizeof(abi::UiServiceV1), abi::kUI_SERVICE_V1_VERSION, nullptr,
     SetNextWindowSize, BeginWindow, EndWindow, Text, Button, DrawEntityBbox,
@@ -1639,6 +1682,9 @@ const abi::UiServiceV1 kUiService{
 #endif
 #if ABC_SDK_UI_HAS_BUTTON_OVER_LAST_ITEM
     , ButtonOverLastItem
+#endif
+#if ABC_SDK_UI_HAS_COMBO
+    , Combo
 #endif
 };
 

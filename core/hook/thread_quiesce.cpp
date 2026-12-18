@@ -6,6 +6,13 @@
 
 ABC_NAMESPACE_BEGIN
 namespace {
+SRWLOCK g_thread_freeze_lock = SRWLOCK_INIT;
+}
+
+ThreadFreezeGuard::ThreadFreezeGuard() noexcept { AcquireSRWLockExclusive(&g_thread_freeze_lock); }
+ThreadFreezeGuard::~ThreadFreezeGuard() { ReleaseSRWLockExclusive(&g_thread_freeze_lock); }
+
+namespace {
 bool IgnorableThreadError(DWORD error) noexcept {
     return error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND;
 }
@@ -72,8 +79,9 @@ bool StackTouchesImage(CONTEXT context, std::uintptr_t base, std::size_t size,
                        ThreadQuiesceStrategy strategy, const CapturedStack* stack=nullptr) noexcept {
     __try {
         if (stack) stack->RebaseContext(context);
-        const unsigned depth = strategy == ThreadQuiesceStrategy::MinHookTrampoline ? 2u : 32u;
-        const unsigned max_hops = strategy == ThreadQuiesceStrategy::MinHookTrampoline ? 4u : depth;
+        const bool shallow = stack && strategy == ThreadQuiesceStrategy::MinHookTrampoline;
+        const unsigned depth = shallow ? 2u : 32u;
+        const unsigned max_hops = shallow ? 4u : depth;
         unsigned frame{};
         for (unsigned hop = 0; context.Rip; ++hop) {
             if (InImage(context.Rip,base,size)) return true;
@@ -95,7 +103,8 @@ bool StackTouchesImage(CONTEXT context, std::uintptr_t base, std::size_t size,
                     // RET epilogues have already restored the caller's frame
                     // register; their unwind uses RSP rather than that value.
                     if (frame_register && !AtLeafReturn(context.Rip) &&
-                        !stack->Contains(registers[frame_register],sizeof(DWORD64))) return false;
+                        !stack->Contains(registers[frame_register],sizeof(DWORD64)))
+                        return strategy != ThreadQuiesceStrategy::PluginImage;
                 }
                 void* handler{}; DWORD64 establisher{};
                 RtlVirtualUnwind(UNW_FLAG_NHANDLER,image_base,context.Rip,function,&context,&handler,&establisher,nullptr);
@@ -110,7 +119,7 @@ bool StackTouchesImage(CONTEXT context, std::uintptr_t base, std::size_t size,
             // A verified NTDLL RET is a transparent syscall continuation, not
             // one of the two metadata-backed caller frames in the shallow
             // policy. The independent hop bound still limits total work.
-            if (strategy != ThreadQuiesceStrategy::MinHookTrampoline || !AtSystemLeafReturn(previous_ip)) ++frame;
+            if (!shallow || !AtSystemLeafReturn(previous_ip)) ++frame;
             if (context.Rsp <= previous_rsp) return false;
         }
         return false;
@@ -124,33 +133,39 @@ bool InspectThread(HANDLE thread, std::uintptr_t base, std::size_t size,
         CapturedStack stack;
         constexpr unsigned kMaximumCaptureAttempts = 4;
         for (unsigned attempt = 0; attempt < kMaximumCaptureAttempts; ++attempt) {
-            if (SuspendThread(thread)==DWORD(-1)) {
-                const auto error = GetLastError();
-                DWORD exit_code{};
-                return IgnorableThreadError(error) ||
-                    (GetExitCodeThread(thread,&exit_code) && exit_code!=STILL_ACTIVE);
+            CONTEXT context{};
+            DWORD context_error{};
+            bool captured{}, in_image{}, fits{}, copied{}, resumed{};
+            std::uintptr_t available{};
+            {
+                ThreadFreezeGuard freeze;
+                if (SuspendThread(thread)==DWORD(-1)) {
+                    const auto error = GetLastError();
+                    DWORD exit_code{};
+                    return IgnorableThreadError(error) ||
+                        (GetExitCodeThread(thread,&exit_code) && exit_code!=STILL_ACTIVE);
+                }
+                context.ContextFlags=CONTEXT_FULL;
+                MEMORY_BASIC_INFORMATION region{};
+                captured=GetThreadContext(thread,&context)!=FALSE;
+                context_error = captured ? ERROR_SUCCESS : GetLastError();
+                in_image = captured && InImage(context.Rip,base,size);
+                const bool queried=captured && VirtualQuery(reinterpret_cast<void*>(context.Rsp),&region,sizeof(region)) &&
+                    region.State==MEM_COMMIT && !(region.Protect&(PAGE_GUARD|PAGE_NOACCESS)) && !(context.Rsp%sizeof(DWORD64));
+                available=queried ? reinterpret_cast<std::uintptr_t>(region.BaseAddress)+region.RegionSize-context.Rsp : 0;
+                fits=available && available<=SIZE_MAX-31 && available+31<=stack.storage.size();
+                SIZE_T read{};
+                if (fits && !in_image) {
+                    stack.source=context.Rsp; stack.size=available;
+                    // Preserve the stack's alignment for frame-pointer unwinding.
+                    stack.copy=((reinterpret_cast<std::uintptr_t>(stack.storage.data())+15)&~std::uintptr_t{15})+(context.Rsp&15);
+                    copied=ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(stack.source),
+                        reinterpret_cast<void*>(stack.copy),available,&read) && read==available;
+                }
+                // No heap allocation, function-table lookup or host lock occurs
+                // while suspended: the thread may own one of those OS/CRT locks.
+                resumed=ResumeThread(thread)!=DWORD(-1);
             }
-            CONTEXT context{}; context.ContextFlags=CONTEXT_FULL;
-            MEMORY_BASIC_INFORMATION region{};
-            const bool captured=GetThreadContext(thread,&context)!=FALSE;
-            const auto context_error = captured ? ERROR_SUCCESS : GetLastError();
-            const bool in_image = captured && InImage(context.Rip,base,size);
-            const bool queried=captured && VirtualQuery(reinterpret_cast<void*>(context.Rsp),&region,sizeof(region)) &&
-                region.State==MEM_COMMIT && !(region.Protect&(PAGE_GUARD|PAGE_NOACCESS)) && !(context.Rsp%sizeof(DWORD64));
-            const auto available=queried ? reinterpret_cast<std::uintptr_t>(region.BaseAddress)+region.RegionSize-context.Rsp : 0;
-            const bool fits=available && available<=SIZE_MAX-31 && available+31<=stack.storage.size();
-            SIZE_T read{};
-            bool copied{};
-            if (fits && !in_image) {
-                stack.source=context.Rsp; stack.size=available;
-                // Preserve the stack's alignment for frame-pointer unwinding.
-                stack.copy=((reinterpret_cast<std::uintptr_t>(stack.storage.data())+15)&~std::uintptr_t{15})+(context.Rsp&15);
-                copied=ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(stack.source),
-                    reinterpret_cast<void*>(stack.copy),available,&read) && read==available;
-            }
-            // No heap allocation, function-table lookup or host lock occurs
-            // while suspended: the thread may own one of those OS/CRT locks.
-            const bool resumed=ResumeThread(thread)!=DWORD(-1);
             if (!resumed) return false;
             if (!captured) {
                 DWORD exit_code{};
@@ -160,7 +175,7 @@ bool InspectThread(HANDLE thread, std::uintptr_t base, std::size_t size,
             if (in_image) { busy = true; return true; }
             // An unreadable/guarded/unaligned unrelated stack gives no reliable
             // return frames. Its captured RIP is still authoritative.
-            if (!queried || !available || available>SIZE_MAX-31) {
+            if (!available || available>SIZE_MAX-31) {
                 if (strategy == ThreadQuiesceStrategy::FarInlineTrampoline) busy = true;
                 return true;
             }

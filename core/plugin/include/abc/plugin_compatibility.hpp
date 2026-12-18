@@ -5,6 +5,8 @@
 #include "abc/plugin_manifest.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <string_view>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,6 +23,8 @@ struct AvailableServiceVersion {
     std::uint32_t version{};
 };
 
+using PluginLoadPolicy = std::function<std::string(std::string_view id, std::string_view version)>;
+
 struct PluginCompatibilityContext {
     std::uint32_t api_major{};
     std::uint32_t api_minor{};
@@ -31,6 +35,7 @@ struct PluginCompatibilityContext {
     std::vector<AvailablePluginVersion> plugins;
     // Must contain unique Ready/Degraded services exposed by the service view.
     std::vector<AvailableServiceVersion> services;
+    PluginLoadPolicy load_policy;
 };
 
 enum class PluginCompatibilityIssueCode : std::uint16_t {
@@ -38,6 +43,7 @@ enum class PluginCompatibilityIssueCode : std::uint16_t {
     ApiMajorMismatch = 0x1001,
     ApiMinorBelowMinimum = 0x1002,
     ApiMinorAboveMaximum = 0x1003,
+    HostPolicyDenied = 0x1004,
     CurrentGameUnknown = 0x1101,
     GameMismatch = 0x1102,
     CurrentBuildUnknown = 0x1103,

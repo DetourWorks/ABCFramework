@@ -328,6 +328,11 @@ typedef struct @ABC_BRAND_PASCAL@UiServiceV1 {
     // supplies a stable ID unique in the current window. Returns 1 on press.
     int (@ABC_BRAND_UPPER@_CALL *button_over_last_item)(void* user, @ABC_BRAND_PASCAL@StringViewV1 id);
 #endif
+#if @ABC_SDK_UI_HAS_COMBO@
+    int (@ABC_BRAND_UPPER@_CALL *combo)(
+        void* user, @ABC_BRAND_PASCAL@StringViewV1 label,
+        const @ABC_BRAND_PASCAL@StringViewV1* items, size_t item_count, size_t* selected_index);
+#endif
 } @ABC_BRAND_PASCAL@UiServiceV1;
 
 #ifdef __cplusplus

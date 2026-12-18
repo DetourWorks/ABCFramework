@@ -255,6 +255,8 @@ typedef struct @ABC_BRAND_PASCAL@GpuTextureServiceV1 {
     @ABC_BRAND_PASCAL@StatusV1 (@ABC_BRAND_UPPER@_CALL *read_rgba8)(
         void* user, @ABC_BRAND_PASCAL@GenerationHandleV1 handle, @ABC_BRAND_PASCAL@MutableByteSpanV1 destination,
         uint32_t* width, uint32_t* height);
+    uint32_t maximum_readback_width;
+    uint32_t maximum_readback_height;
 } @ABC_BRAND_PASCAL@GpuTextureServiceV1;
 typedef enum @ABC_BRAND_PASCAL@GpuTextureFlagsV1 {
     @ABC_BRAND_UPPER@_GPU_TEXTURE_V1_NONE = 0,

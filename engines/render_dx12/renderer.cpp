@@ -333,6 +333,7 @@ bool DrainFramesForResize(EmbeddedState& state) {
     static_cast<void>(CompletePixelProbe(state, capture_generation));
     ReleasePixelProbeResources(GetState(state).pixel_probe);
     for (auto& frame : GetState(state).frames) frame.fence_value = 0;
+    GetState(state).last_ui_replay_fence = 0;
     return true;
 }
 
@@ -586,7 +587,11 @@ bool Initialize(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         if (queue == nullptr) {
             std::scoped_lock lock(GetState(state).queue_mutex);
             queue = GetState(state).queue_capture.Acquire(GetCurrentThreadId());
-            if (!QueueUsesDevice(queue, device)) Release(queue);
+            if (!QueueUsesDevice(queue, device)) {
+                Release(queue);
+                queue = GetState(state).queue_capture.AcquireLatest();
+                if (!QueueUsesDevice(queue, device)) Release(queue);
+            }
         }
         bind_initial_queue = queue != nullptr;
     }
@@ -990,6 +995,7 @@ bool DrainForShutdown(EmbeddedState& state) {
 }
 
 void ReleaseDevice(RenderState& device) {
+    device.last_ui_replay_fence = 0;
     if (device.fence_event != nullptr) {
         CloseHandle(device.fence_event);
         device.fence_event = nullptr;
@@ -1004,6 +1010,10 @@ void ReleaseDevice(RenderState& device) {
 }
 
 void ReleaseSwapChain(EmbeddedState& state) {
+    {
+        std::scoped_lock lock(GetState(state).queue_mutex);
+        GetState(state).queue_capture.Clear();
+    }
     GetState(state).initial_swap_chain_attach = true;
     GetState(state).back_buffers_pending = false;
     GetState(state).present_thread = 0;

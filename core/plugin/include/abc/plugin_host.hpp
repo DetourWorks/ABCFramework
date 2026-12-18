@@ -3,6 +3,7 @@
 #include <abc/brand_config.hpp>
 #include <abc/plugin_module_loader.hpp>
 
+#include "abc/plugin_compatibility.hpp"
 #include "abc/plugin_scope.hpp"
 #include <abc/brand_abi_aliases.hpp>
 
@@ -49,7 +50,8 @@ struct PluginStopReport {
  */
 class PluginHost {
 public:
-    explicit PluginHost(std::shared_ptr<IPluginModuleLoader> module_loader = {});
+    explicit PluginHost(std::shared_ptr<IPluginModuleLoader> module_loader = {},
+                        PluginLoadPolicy load_policy = {});
     virtual ~PluginHost();
 
     PluginHost(const PluginHost&) = delete;
@@ -93,6 +95,7 @@ private:
 
     std::shared_ptr<ResourceLedger> ledger_;
     std::shared_ptr<IPluginModuleLoader> module_loader_;
+    PluginLoadPolicy load_policy_;
     abi::HostApiV1 api_{};
     std::vector<std::unique_ptr<Loaded>> plugins_;
     std::string last_error_;

@@ -75,9 +75,10 @@ struct PluginHost::Loaded {
     bool unload_callback_failed{};
 };
 
-PluginHost::PluginHost(std::shared_ptr<IPluginModuleLoader> module_loader)
+PluginHost::PluginHost(std::shared_ptr<IPluginModuleLoader> module_loader, PluginLoadPolicy load_policy)
     : ledger_(std::make_shared<ResourceLedger>()),
-      module_loader_(module_loader ? std::move(module_loader) : std::make_shared<Win32LoadLibraryPluginModuleLoader>()) {}
+      module_loader_(module_loader ? std::move(module_loader) : std::make_shared<Win32LoadLibraryPluginModuleLoader>()),
+      load_policy_(std::move(load_policy)) {}
 PluginHost::~PluginHost() {
     // Best effort: a plugin that will not stop is left loaded rather than forced out.
     // Unmapping with a live callback is a crash; leaking a module at process exit is
@@ -226,6 +227,14 @@ std::string PluginHost::Load(const std::filesystem::path& dll_path) {
                                      loaded->descriptor.author.size);
     }
 
+    if (load_policy_) {
+        auto error = load_policy_(loaded->record.id, loaded->record.version);
+        if (!error.empty()) {
+            last_error_ = std::move(error);
+            reject();
+            return {};
+        }
+    }
     if (Get(loaded->record.id) != nullptr) {
         last_error_ = "duplicate plugin id: " + loaded->record.id;
         reject();

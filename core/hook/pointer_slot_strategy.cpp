@@ -7,6 +7,14 @@
 
 ABC_NAMESPACE_BEGIN
 namespace {
+SRWLOCK g_pointer_protection_lock = SRWLOCK_INIT;
+
+class PointerProtectionGuard final {
+public:
+    PointerProtectionGuard() noexcept { AcquireSRWLockExclusive(&g_pointer_protection_lock); }
+    ~PointerProtectionGuard() { ReleaseSRWLockExclusive(&g_pointer_protection_lock); }
+};
+
 void Error(HookBackendError* error, HookBackendError::Code code, std::uintptr_t ip) noexcept {
     if (error) {
         error->code = code; error->ip = ip;
@@ -20,7 +28,7 @@ void Error(HookBackendError* error, HookBackendError::Code code, std::uintptr_t 
         } catch (...) {}
     }
 }
-bool RestoreProtection(void** slot,std::uint32_t& pending,HookBackendError* error) noexcept {
+bool RestoreProtectionLocked(void** slot,std::uint32_t& pending,HookBackendError* error) noexcept {
     if (!pending) return true;
     DWORD ignored{};
     if (!VirtualProtect(slot,sizeof(void*),pending,&ignored)) {
@@ -29,11 +37,19 @@ bool RestoreProtection(void** slot,std::uint32_t& pending,HookBackendError* erro
     pending=0;
     return true;
 }
+
+bool RestoreProtection(void** slot, std::uint32_t& pending, HookBackendError* error) noexcept {
+    PointerProtectionGuard guard;
+    return RestoreProtectionLocked(slot, pending, error);
+}
 }
 bool ExchangeHookPointer(void** slot, void* expected, void* desired, HookBackendError* error,
                          std::uint32_t* pending_protection) noexcept {
     const auto address = reinterpret_cast<std::uintptr_t>(slot);
-    if (!RestoreProtection(slot,*pending_protection,error)) return false;
+    std::uint32_t local_protection{};
+    if (!pending_protection) pending_protection = &local_protection;
+    PointerProtectionGuard guard;
+    if (!RestoreProtectionLocked(slot,*pending_protection,error)) return false;
     MEMORY_BASIC_INFORMATION info{};
     if (address % alignof(void*) || !VirtualQuery(slot, &info, sizeof(info)) ||
         info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||

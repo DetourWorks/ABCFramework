@@ -524,6 +524,8 @@ void ShutdownHostImGui(EmbeddedState &state) noexcept {
 EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
                                     std::uint64_t capture_generation, bool probing,
                                     bool plugin_gate_held) {
+    if (state.diagnostics.render_pump)
+        static_cast<void>(state.diagnostics.render_pump());
     EmbeddedUiFrameResult result;
     if (!state.plugins || !state.imgui_context ||
         state.graphics_retirement_requested.load(std::memory_order_acquire))
@@ -549,11 +551,11 @@ EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
         SetHostUiMenusCollapsed(!expanding);
         if (expanding)
             static_cast<void>(RevealPlatformUi());
-        if (state.policy.use_ime)
-            state.ime->RequestApply();
     }
     const bool expanded = ApplyHostUiManagementExpansionRequest();
     if (hotkeys.toggle_menu || hotkeys.toggle_hide_all || expanded) {
+        if (state.policy.use_ime && state.input_installed)
+            state.ime->RequestApply();
         ReportRenderEvent(state, "render.visibility", expanded ? "Management window requested" :
             hotkeys.toggle_menu ? "Menu toggled" : "All overlays toggled");
     }
