@@ -49,7 +49,7 @@ std::string SymbolDeclarationContract(const ProfileSymbol &symbol) {
 
 using namespace validation_detail;
 SymbolValidationResult ValidateObjectRegistry(const BuildProfile &, std::uintptr_t,
-                                              const SymbolMemory &);
+                                              const SymbolMemory &, bool *initializing = nullptr);
 
 FeatureValidationResult ValidateUe5StreamingSource(const BuildProfile &profile,
                                                    const ProfileResolutionSnapshot &snapshot,
@@ -285,59 +285,16 @@ FeatureValidationResult ValidateUe5FunctionsReflection(const BuildProfile &profi
     if (objects == nullptr || !objects->Available()) {
         return {false, "ue5.GObjects is unavailable"};
     }
-    const auto registry = ValidateObjectRegistry(profile, objects->address, memory);
+    bool initializing{};
+    const auto registry = ValidateObjectRegistry(profile, objects->address, memory, &initializing);
     if (!registry.valid) {
         return {false, "object registry validation failed: " + registry.message};
     }
 
-    std::uint64_t items_offset{};
-    std::uint64_t count_offset{};
-    std::uint64_t max_count_offset{};
-    std::uint64_t max_chunks_offset{};
-    std::uint64_t num_chunks_offset{};
-    std::uint64_t chunk_count_size{};
-    if (!SemanticLayoutValue(profile, "objects.itemsOffset", items_offset, error) ||
-        !SemanticLayoutValue(profile, "objects.countOffset", count_offset, error) ||
-        !SemanticLayoutValue(profile, "objects.maxCountOffset", max_count_offset, error) ||
-        !SemanticLayoutValue(profile, "objects.maxChunksOffset", max_chunks_offset, error) ||
-        !SemanticLayoutValue(profile, "objects.numChunksOffset", num_chunks_offset, error) ||
-        !SemanticLayoutValue(profile, "objects.chunkCountSize", chunk_count_size, error)) {
-        return {false, std::move(error)};
-    }
-    std::uintptr_t items{};
-    std::uint32_t count{};
-    std::uint32_t max_count{};
-    std::uint32_t max_chunks{};
-    std::uint32_t num_chunks{};
-    if (!ReadAt(memory, objects->address, items_offset, items, "objects.items", error) ||
-        !ReadAt(memory, objects->address, count_offset, count, "objects.count", error) ||
-        !ReadAt(memory, objects->address, max_count_offset, max_count, "objects.maxCount", error)) {
-        return {false, std::move(error)};
-    }
-    if (chunk_count_size == sizeof(std::uint16_t)) {
-        std::uint16_t packed_max_chunks{};
-        std::uint16_t packed_num_chunks{};
-        if (!ReadAt(memory, objects->address, max_chunks_offset, packed_max_chunks,
-                    "objects.maxChunks", error) ||
-            !ReadAt(memory, objects->address, num_chunks_offset, packed_num_chunks,
-                    "objects.numChunks", error)) {
-            return {false, std::move(error)};
-        }
-        max_chunks = packed_max_chunks;
-        num_chunks = packed_num_chunks;
-    } else if (chunk_count_size == sizeof(std::uint32_t)) {
-        if (!ReadAt(memory, objects->address, max_chunks_offset, max_chunks, "objects.maxChunks",
-                    error) ||
-            !ReadAt(memory, objects->address, num_chunks_offset, num_chunks, "objects.numChunks",
-                    error)) {
-            return {false, std::move(error)};
-        }
-    } else {
-        return {false, "objects.chunkCountSize must be 2 or 4"};
-    }
-    if (items == 0 && count == 0 && max_count == 0 && max_chunks == 0 && num_chunks == 0) {
-        return {false, "object registry is not initialized"};
-    }
+    // Use the header we just validated. A second read can observe another
+    // publication and contradict the result of validating the registry.
+    if (initializing)
+        return FeatureFailure("object registry is not initialized");
     return {true, {}};
 }
 
@@ -373,7 +330,7 @@ FeatureValidationResult ValidateUe5AhudReflection(const BuildProfile &profile,
 }
 
 SymbolValidationResult ValidateObjectRegistry(const BuildProfile &profile, std::uintptr_t address,
-                                              const SymbolMemory &memory) {
+                                              const SymbolMemory &memory, bool *initializing) {
     std::uint64_t items_offset{};
     std::uint64_t count_offset{};
     std::uint64_t max_count_offset{};
@@ -469,9 +426,9 @@ SymbolValidationResult ValidateObjectRegistry(const BuildProfile &profile, std::
     // FObjectArray is zero-initialized before the engine starts publishing
     // objects. The symbol remains valid; the optional reflection feature
     // reports itself unavailable until a later game-thread revalidation.
-    if (items == 0 && count == 0 && max_count == 0 && max_chunks == 0 && num_chunks == 0) {
-        return {true, {}};
-    }
+    const bool empty = items == 0 && count == 0 && max_count == 0 && max_chunks == 0 && num_chunks == 0;
+    if (initializing) *initializing = empty;
+    if (empty) return {true, {}};
     if (items == 0 || (items & (alignof(std::uintptr_t) - 1U)) != 0) {
         return {false, "objects.items is null or misaligned"};
     }

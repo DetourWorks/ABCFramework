@@ -76,7 +76,8 @@ public:
                                &required);
             if (status.code == @ABC_BRAND_UPPER@_STATUS_V1_OK && required >= 1U &&
                 required <= sized.size() && sized[required - 1U] == '\0') {
-                return std::string(sized.data(), required - 1U);
+                sized.resize(required - 1U);
+                return sized;
             }
             return FormatFallback(english_fallback, arguments);
         }

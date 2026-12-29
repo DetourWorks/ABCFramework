@@ -28,6 +28,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -79,6 +80,9 @@ struct PluginResourceCountsView {
     std::size_t fonts{};
     std::size_t textures{};
     std::size_t hotkeys{};
+#ifdef ABC_MENU_COUNT_FIELD
+    std::size_t ABC_MENU_COUNT_FIELD{};
+#endif
     std::size_t extension_resources{};
     std::vector<std::pair<std::string, std::size_t>> extension_counts;
 };
@@ -118,11 +122,17 @@ struct PluginView {
     CallbackMetricsView draw_metrics;
     CallbackMetricsView overlay_metrics;
     PluginPlatformDiagnosticsView platform_diagnostics;
+    // A previous package may have been reactivated under a fresh callback generation.
+    bool restored_after_failed_reload{};
 };
+
+enum class PluginSummaryChange { None, Visibility, Rows };
 
 struct PluginRuntimeDiagnosticsSnapshot {
     std::uint32_t schema_version{1};
     std::vector<PluginView> plugins;
+    std::vector<PluginExtensionServiceView> extension_services;
+    bool extension_services_complete{true};
 };
 
 struct PluginCallbackBudgets {
@@ -237,7 +247,9 @@ public:
     void Draw(void* imgui_context, bool persistent_overlays_only = false);
     [[nodiscard]] bool HasHiddenRenderWork() const noexcept;
     void SetImGuiContext(void* imgui_context) noexcept;
-    void SetUiService(const abi::UiServiceV1* service);
+    // Render and native window owners publish the table without running plugin code.
+    enum class UiActivation { Immediate, OnMaintenance };
+    void SetUiService(const abi::UiServiceV1* service, UiActivation activation = UiActivation::Immediate);
     // Must be set before LoadAll; locale and plugin catalogs are frozen per generation.
     void SetTranslator(std::shared_ptr<const abc::Translator> translator) noexcept;
     // Render ingress publishes host-normalized state. Persistent input state is
@@ -283,13 +295,22 @@ public:
 
     [[nodiscard]] const void* RawProvider(std::string_view id, std::uint32_t version) const noexcept;
     [[nodiscard]] std::uint64_t ExtensionsRevision() const noexcept;
-    [[nodiscard]] std::vector<PluginExtensionServiceView> ExtensionServices() const;
+    [[nodiscard]] std::vector<PluginExtensionServiceView> ExtensionServices(bool* complete = nullptr) const;
     [[nodiscard]] std::vector<PluginView> Plugins() const;
     // Lightweight plugin list omitting per-plugin diagnostics/service/ledger
     // enumeration and callback percentile computation (for non-diagnostic UI).
     [[nodiscard]] std::vector<PluginView> PluginsSummary() const;
+    // Pass the last summary from this manager. Visibility-only changes
+    // preserve its row storage and do not affect sorting or filtering.
+    [[nodiscard]] PluginSummaryChange RefreshPluginsSummary(std::vector<PluginView>& previous) const;
     [[nodiscard]] std::uint64_t PluginsGeneration() const noexcept {
         return plugins_generation_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::uint64_t WindowVisibilityGeneration() const noexcept {
+        // Registered windows and plugins using begin_window directly have independent
+        // monotonic counters. A change to either invalidates the management view.
+        return ui_resources_->WindowVisibilityGeneration() +
+            plugin_window_visibility_epoch_.load(std::memory_order_acquire);
     }
     [[nodiscard]] PluginRuntimeDiagnosticsSnapshot DiagnosticsSnapshot() const;
     [[nodiscard]] std::string DiagnosticsJson() const;
@@ -298,6 +319,7 @@ public:
         return events_revision_.load(std::memory_order_acquire);
     }
     [[nodiscard]] const std::filesystem::path& Directory() const noexcept { return plugin_directory_; }
+    [[nodiscard]] const PluginLoadPolicy& LoadPolicy() const noexcept { return host_options_.load_policy; }
     [[nodiscard]] const abc::CoreMemoryServices& MemoryServices() const noexcept {
         return memory_services_;
     }
@@ -323,10 +345,18 @@ public:
 private:
     struct LoadedPlugin;
     bool RevokeExtensions(LoadedPlugin&, std::chrono::steady_clock::time_point, PluginExtensionRevokePhase) noexcept;
-    bool LoadCatalogEntry(const abc::PluginCatalogEntry& entry, std::string* failure = nullptr);
+    struct ActivationFailure {
+        std::string message;
+        bool dependency_blocked{};
+    };
+    void RefreshCatalog(bool reload);
+    bool LoadInitialCatalog(const abc::PluginCatalogSnapshot& catalog);
+    bool LoadCandidates(const std::vector<const abc::PluginCatalogEntry*>& candidates,
+        const std::unordered_map<std::string, std::filesystem::path>& restored_sources = {});
+    bool LoadCatalogEntry(const abc::PluginCatalogEntry& entry, ActivationFailure* failure = nullptr);
     bool LoadStagedCatalogEntry(
         const abc::PluginCatalogEntry& entry, abc::PluginShadowResult staged,
-        std::string* failure = nullptr);
+        ActivationFailure* failure = nullptr);
     void LogImpl(
         abi::CoreLogLevelV1 level,
         std::string message,
@@ -337,14 +367,21 @@ private:
         const std::filesystem::path& source,
         const std::filesystem::path& binary,
         const std::filesystem::path& package_directory,
-        abc::PluginShadowGeneration shadow_generation, std::string* failure = nullptr);
+        abc::PluginShadowGeneration shadow_generation, ActivationFailure* failure = nullptr);
     void RunPluginLoadStep(std::function<void()> operation);
+    bool CheckProviders(const abc::PluginManifest& manifest, std::string& reason) const;
     bool Activate(LoadedPlugin& plugin);
     bool RollbackActivation(LoadedPlugin& plugin);
     void QuarantineActivation(std::unique_ptr<LoadedPlugin> plugin, std::string reason);
-    void RetryWaitingForAdapterServices();
-    void RetryWaitingPlugins();
-    bool ReconcileEnablement(const abc::PluginCatalogSnapshot& catalog);
+    bool BindUiService(const abi::UiServiceV1* service) noexcept;
+    void RetryWaitingForAdapterServices(std::uint64_t first_new_generation);
+    void RetryWaitingPlugins(std::uint64_t first_new_generation);
+    void PublishInactive(const abc::PluginCatalogEntry& entry, std::string state, std::string reason);
+    std::optional<abc::PluginCatalogSnapshot> RunningCatalog(
+        const abc::PluginCatalogSnapshot& catalog,
+        const std::unordered_set<std::string>* changed_packages = nullptr) const;
+    std::optional<abc::PluginEnablementStore> ReadEnablementChange();
+    bool ReconcileEnablement(const abc::PluginCatalogSnapshot& catalog, std::string_view requested = {});
     void ReconcileWindowVisibility(LoadedPlugin& plugin) noexcept;
     void SetPersistentPluginWindowVisibility(
         std::string_view plugin_id, bool visible) noexcept;
@@ -355,8 +392,9 @@ private:
         bool retire_shadow_generations,
         std::chrono::milliseconds timeout);
     [[nodiscard]] bool ReloadPackages(const std::vector<std::string>& package_names);
+    bool ApplyPackageChanges(const abc::PluginCatalogSnapshot& catalog,
+        const std::vector<std::string>& package_names, bool apply_enablement = false);
     void PollForChanges();
-    void QueuePackageChanges(std::vector<std::string> package_names) noexcept;
     void QueueEnablementReload() noexcept;
     void ApplyQueuedEnablementReload();
     void LoadPersistentUiWindowState();
@@ -366,7 +404,6 @@ private:
     std::shared_ptr<const PluginCapabilityPolicy> capability_policy_;
     std::filesystem::path root_;
     std::filesystem::path plugin_directory_;
-    std::filesystem::path cache_directory_;
     std::unique_ptr<PluginCacheOwnerLease> cache_owner_;
     abc::CoreMemoryServices memory_services_;
     PluginCallbackBudgets callback_budgets_;
@@ -392,22 +429,24 @@ private:
     std::unordered_map<std::string, PluginView> disabled_plugins_;
     void* imgui_context_{};
     const abi::UiServiceV1* ui_service_{};
-    std::uint64_t observed_adapter_service_revision_{};
+    std::atomic<const abi::UiServiceV1*> pending_ui_service_{};
+    std::uint64_t first_generation_with_ui_{};
+    std::atomic<std::uint64_t> observed_adapter_service_revision_{};
     // Services can publish late without changing the adapter revision again (a Profile that
     // becomes ready, or a game tick hook that only starts on a later frame). Waiting plugins
     // therefore also retry on a slow timer instead of only on a revision change.
     std::chrono::steady_clock::time_point last_waiting_service_retry_{};
-    abc::PluginShadowStore shadow_store_;
+    std::optional<abc::PluginShadowStore> shadow_store_;
+    // Rollback can reuse a staged package, but never its old callback identity.
+    std::uint64_t next_plugin_generation_{1};
     abc::PluginFileWatcher file_watcher_;
     abc::PluginConfigFileWatcher enablement_file_watcher_;
     std::atomic_bool pending_enablement_reload_{};
-    std::atomic_bool pending_package_changes_nonempty_{};
-    std::atomic<std::uint64_t> observed_adapter_service_revision_atomic_{};
     std::atomic<std::uint64_t> next_periodic_maintenance_ms_{};
     std::atomic_bool performance_diagnostics_enabled_{};
     std::atomic_bool plugin_load_step_in_progress_{};
-    mutable std::mutex pending_package_changes_mutex_;
-    std::vector<std::string> pending_package_changes_;
+    std::vector<std::string> deferred_package_changes_;
+    abc::PluginCatalogReader catalog_reader_;
     abc::PluginEnablementStore enablement_store_;
     std::filesystem::path ui_window_state_file_;
     mutable std::mutex ui_window_state_mutex_;
@@ -435,5 +474,9 @@ private:
     mutable std::mutex stop_diagnostics_mutex_;
     std::vector<PluginStopDiagnostic> stop_diagnostics_;
 };
+
+class RuntimeSession;
+// Install the runtime's matching activation and retirement callbacks before LoadAll.
+void BindPluginDispatchers(PluginManager& plugins, std::weak_ptr<RuntimeSession> session);
 
 ABC_NAMESPACE_END

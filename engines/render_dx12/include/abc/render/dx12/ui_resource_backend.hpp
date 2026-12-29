@@ -20,9 +20,14 @@ struct Texture {
 };
 
 bool EstimateUploadBytes(const abc::UiTextureRequest& request, std::uint64_t& upload_bytes) noexcept;
+bool RecordRgbaUpload(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+    Texture& entry, const void* data, UINT width, UINT height,
+    std::uint64_t maximum_upload_bytes) noexcept;
+bool UploadFontTexture(ID3D12Device* device, Texture& entry,
+    const unsigned char* alpha, UINT width, UINT height) noexcept;
 bool CreateTexture(RenderState& state, Texture& entry, const abc::UiTextureRequest& request,
     std::uint64_t maximum_upload_bytes, std::size_t& pending_upload_count) noexcept;
-bool CanRebuildFontAtlas(const RenderState& state) noexcept;
+bool CanReleaseFontAtlas(const RenderState& state, Texture& entry) noexcept;
 
 }  // namespace render::dx12
 ABC_NAMESPACE_END

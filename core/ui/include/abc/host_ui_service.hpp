@@ -20,6 +20,7 @@ void SetHostUiMenusCollapsed(bool collapsed) noexcept;
 // without changing window visibility, locks, or the saved menu state.
 void SetHostUiAllHidden(bool hidden) noexcept;
 [[nodiscard]] bool HostUiAllHidden() noexcept;
+[[nodiscard]] bool HostUiHasPresentedWindow() noexcept;
 void RequestHostUiManagementExpansion() noexcept;
 [[nodiscard]] bool ConsumeHostUiManagementExpansionRequest() noexcept;
 [[nodiscard]] bool HostUiMenusCaptureMouse() noexcept;

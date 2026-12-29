@@ -58,7 +58,16 @@ CapturePlan PlanCapture(const Command& command, const Extent full, const Extent 
     CapturePlan plan;
     const Extent sizes[LevelCount]{full, half, half, quarter, quarter};
     plan.count = command.blur ? (command.deep ? std::size(kBlurPasses) : 8) : 0;
-    if (!command.bounded_copy) {
+    // A sharp capture needs only its own source rectangle. For a full-screen
+    // blur all intermediate levels already cover their complete targets.
+    if (command.bounded_copy && !command.blur) {
+        plan.copy = PixelBounds(command.sampled_region, full, full);
+        return plan;
+    }
+    if (command.bounded_copy && command.light_blur_only) plan.count = 3;
+    const auto& blur = command.blurred_region;
+    if (!command.bounded_copy || (blur.Min.x <= 0 && blur.Min.y <= 0 &&
+        blur.Max.x >= full.width && blur.Max.y >= full.height)) {
         plan.copy = {0, 0, static_cast<LONG>(full.width), static_cast<LONG>(full.height)};
         for (std::size_t i = 0; i < plan.count; ++i) {
             const Extent target = sizes[kBlurPasses[i].target];
@@ -68,11 +77,9 @@ CapturePlan PlanCapture(const Command& command, const Extent full, const Extent 
     }
     RECT needed[LevelCount]{};
     needed[Sharp] = PixelBounds(command.sampled_region, full, full);
-    if (plan.count) {
-        // The surface shader samples each level with a bilinear sampler.
-        needed[Half] = PixelBounds(command.blurred_region, full, half, 1, 1);
-        needed[Quarter] = PixelBounds(command.blurred_region, full, quarter, 1, 1);
-    }
+    // The surface shader samples each level with a bilinear sampler.
+    needed[Half] = PixelBounds(blur, full, half, 1, 1);
+    if (!command.light_blur_only) needed[Quarter] = PixelBounds(blur, full, quarter, 1, 1);
     for (std::size_t i = plan.count; i-- > 0;) {
         const BlurPass& pass = kBlurPasses[i];
         const RECT region = needed[pass.target];
@@ -91,6 +98,52 @@ CapturePlan PlanCapture(const Command& command, const Extent full, const Extent 
     }
     plan.copy = needed[Sharp];
     return plan;
+}
+
+bool DrawCallbackScope::Prepare(ImDrawData& data, bool replay) noexcept {
+    const auto backend = RendererBackendCallbacks();
+    try {
+        for (ImDrawList* list : data.CmdLists) {
+            for (ImDrawCmd& command : list->CmdBuffer) {
+                const auto fn = command.UserCallback;
+                if (!fn || fn == ImDrawCallback_ResetRenderState) continue;
+                if (fn == backend.capture || fn == backend.surface) {
+                    has_materials_ = true;
+                    continue;
+                }
+                entries_.push_back({&command, fn, command.UserCallbackData});
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    // Install only after the vector has stopped growing. Each callback
+    // receives the original command, including its original data pointer.
+    for (auto& entry : entries_) {
+        // An automatic replay can outlive the submitting extension and its
+        // per-frame data. Only built-in material commands have frame ownership.
+        if (replay) {
+            entry.command->UserCallback = ImDrawCallback_ResetRenderState;
+            entry.command->UserCallbackData = nullptr;
+            continue;
+        }
+        entry.command->UserCallbackData = &entry;
+        entry.command->UserCallback = [](const ImDrawList* list, const ImDrawCmd* command) noexcept {
+            const auto& original = *static_cast<const Entry*>(command->UserCallbackData);
+            original.Restore();
+            try {
+                original.callback(list, command);
+            } catch (...) {
+                // Let the backend process reset commands and finish this frame.
+            }
+        };
+    }
+    return true;
+}
+
+DrawCallbackScope::~DrawCallbackScope() {
+    // The backend can return early, or skip a clipped command.
+    for (const auto& entry : entries_) entry.Restore();
 }
 
 } // namespace glass::detail

@@ -73,7 +73,11 @@ ExtractedModArchive ExtractModArchive(const std::filesystem::path& source, const
                 detail ? detail : "cannot decode archive");
         };
         if (archive_read_open_filename_w(reader.get(), source.c_str(), 128 * 1024) != ARCHIVE_OK) {
-            read_failure(std::filesystem::is_regular_file(source) ? ModArchiveError::Unsupported : ModArchiveError::Io);
+            // No format reader is guaranteed to exist on open failure. Query
+            // encryption status only after a reader has been selected.
+            const char* detail = archive_error_string(reader.get());
+            fail(std::filesystem::is_regular_file(source) ? ModArchiveError::Unsupported : ModArchiveError::Io,
+                detail ? detail : "cannot open archive");
             return result;
         }
 

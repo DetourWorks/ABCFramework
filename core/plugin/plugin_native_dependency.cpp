@@ -679,7 +679,7 @@ private:
                     PluginNativeDependencyDiagnosticCode::ModuleNameConflict,
                     image_path,
                     *module_name,
-                    {},
+                    private_candidate,
                     loaded->path,
                     "the import has no package-private copy and would bind an existing module");
                 return;

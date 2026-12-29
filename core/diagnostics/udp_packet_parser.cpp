@@ -277,16 +277,17 @@ void ParseIpv6(
     }
 
     while (true) {
+        // A non-initial fragment starts partway through the fragmentable data.
+        // Its Next Header describes the first fragment, even when it names an extension.
+        if (metadata.fragment_offset != 0 || next_header == kIpv6NoNextHeader) {
+            metadata.transport_protocol = next_header;
+            metadata.ip_header_length = cursor - ip_offset;
+            return;
+        }
         if (next_header == kIpProtocolUdp) {
             metadata.transport_protocol = next_header;
             metadata.ip_header_length = cursor - ip_offset;
-            if (metadata.fragment_offset != 0) return;
             static_cast<void>(ParseUdp(frame, cursor, ip_packet_end, result));
-            return;
-        }
-        if (next_header == kIpv6NoNextHeader) {
-            metadata.transport_protocol = next_header;
-            metadata.ip_header_length = cursor - ip_offset;
             return;
         }
         if (next_header == kIpv6Esp) {

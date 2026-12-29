@@ -28,6 +28,7 @@ std::string DescribeEmbeddedSubmissionTarget();
 struct Frame {
     Microsoft::WRL::ComPtr<ID3D12Resource> back_buffer;
     FrameContext* context{};
+    D3D12_CPU_DESCRIPTOR_HANDLE render_target{};
     std::uint64_t capture_generation{};
     bool probing{};
 };
@@ -38,7 +39,7 @@ bool BeginFrame(EmbeddedState& state, IDXGISwapChain* swap_chain, ID3D12CommandQ
 std::optional<UINT> TryLockSubmission(EmbeddedState& state, std::unique_lock<std::mutex>& render_lock,
     std::uintptr_t presented_buffer);
 bool Submit(EmbeddedState& state, const Frame& frame,
-    std::optional<UINT> submission_present, bool sampled);
+    std::optional<UINT> submission_present, bool sampled, bool replay = false);
 void CancelFrame(EmbeddedState& state, const Frame& frame) noexcept;
 bool ResolvePendingSubmission(EmbeddedState& state);
 bool DrainForShutdown(EmbeddedState& state);

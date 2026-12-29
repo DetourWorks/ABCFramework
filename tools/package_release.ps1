@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z][A-Za-z0-9_]*$')][string]$BrandPascal,
     [switch]$PublishSymbols,
     [switch]$CleanAuditDirectory,
-    [string]$ReleaseVersionCacheVariable
+    [string]$ReleaseVersionCacheVariable,
+    [scriptblock]$PostRuntimeStageCheck
 )
 
 if ($PSVersionTable.PSVersion.Major -lt 7) {
@@ -168,6 +169,9 @@ foreach ($package in $packages) {
     & $cmake --install $build --config $Configuration --prefix $stage `
         --component $package.InstallComponent
     if ($LASTEXITCODE -ne 0) { throw "install failed for $($package.InstallComponent)" }
+    if ($package.InstallComponent -eq 'GameRuntime' -and $PostRuntimeStageCheck) {
+        & $PostRuntimeStageCheck $stage
+    }
 
     $stages[$package.Component] = $stage
 }

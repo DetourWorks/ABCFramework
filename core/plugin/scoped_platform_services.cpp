@@ -1,4 +1,7 @@
 #include <abc/scoped_platform_services.hpp>
+#if ABC_SDK_HAS_UE5
+#include "camera_control.hpp"
+#endif
 
 #include <abc/hook_manager.hpp>
 #include <abc/reliable_storage.hpp>
@@ -299,9 +302,7 @@ public:
     struct WorkItem final {
         std::chrono::steady_clock::time_point due;
         std::uint64_t sequence{};
-        std::string owner_key;
-        std::uint64_t resource_token{};
-        std::function<void()> callback;
+        std::shared_ptr<TaskState> task;
     };
 
     Impl(CoreMemoryServices memory_services, std::shared_ptr<ResourceLedger> ledger,
@@ -319,39 +320,27 @@ public:
         RevokeAllResources();
     }
 
-    void Enqueue(
-        std::chrono::milliseconds delay,
-        std::string owner_key,
-        const std::uint64_t resource_token,
-        std::function<void()> callback) {
+    void Enqueue(std::chrono::milliseconds delay, const std::shared_ptr<TaskState>& task) {
         std::scoped_lock lock(work_mutex_);
-        work_.push_back({
-            std::chrono::steady_clock::now() + delay,
-            ++next_work_sequence_,
-            std::move(owner_key),
-            resource_token,
-            std::move(callback)});
+        work_.push_back({std::chrono::steady_clock::now() + delay, ++next_work_sequence_, task});
         work_condition_.notify_all();
     }
 
-    void CancelQueuedWork(
-        const ScopedPluginServiceOwner& owner, const std::uint64_t resource_token) noexcept {
-        if (owner.scope == nullptr || resource_token == 0) return;
+    void CancelQueuedWork(const std::shared_ptr<TaskState>& task) noexcept {
         std::scoped_lock lock(work_mutex_);
-        const std::string key = OwnerKey(owner);
-        std::erase_if(work_, [&](const WorkItem& item) {
-            return item.owner_key == key && item.resource_token == resource_token;
-        });
+        std::erase_if(work_, [&](const WorkItem& item) { return item.task == task; });
         work_condition_.notify_all();
     }
 
     void RecordCallback(const ScopedPluginServiceOwner& owner, bool fault,
-                        std::chrono::steady_clock::duration elapsed) {
+                        std::chrono::steady_clock::duration elapsed) noexcept try {
         std::scoped_lock lock(stats_mutex_);
         CallbackStats& stats = callback_stats_[OwnerKey(owner)];
         ++stats.calls;
         if (fault) ++stats.faults;
         if (elapsed >= std::chrono::milliseconds(2)) ++stats.slow_calls;
+    } catch (...) {
+        // A missed sample must not discard a command result or skip task cleanup.
     }
 
     CallbackStats StatsFor(const ScopedPluginServiceOwner& owner) const {
@@ -382,10 +371,9 @@ public:
             }
             {
                 std::scoped_lock lock(work_mutex_);
-                const std::string key = OwnerKey(owner);
                 result.queued_tasks = static_cast<std::size_t>(std::count_if(
                     work_.begin(), work_.end(), [&](const WorkItem& item) {
-                        return item.owner_key == key;
+                        return SameOwner(item.task->owner, owner);
                     }));
             }
             const CallbackStats statistics = StatsFor(owner);
@@ -418,6 +406,9 @@ public:
     std::unordered_map<std::uint64_t, std::shared_ptr<ConfigState>> configs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<SelfTestState>> self_tests_;
     std::unordered_map<std::uint64_t, std::shared_ptr<TaskState>> tasks_;
+#if ABC_SDK_HAS_UE5
+    CameraControlRegistry cameras_;
+#endif
     std::unordered_map<std::uint64_t, std::shared_ptr<GameStopCleanupState>> game_stop_cleanups_;
     std::unordered_map<std::uint64_t, std::shared_ptr<CommandState>> commands_;
     std::unordered_map<std::uint64_t, std::shared_ptr<NotificationState>> notifications_;
@@ -446,42 +437,53 @@ private:
                 // New work can have an earlier deadline than the item selected above.
                 // Re-evaluate the queue after every notification instead of sleeping until
                 // the stale deadline.
-                work_condition_.wait_until(lock, next->due);
+                const auto due = next->due;
+                work_condition_.wait_until(lock, due);
                 continue;
             }
-            std::function<void()> callback = std::move(next->callback);
+            auto state = std::move(next->task);
             work_.erase(next);
             lock.unlock();
-            try {
-                if (callback) callback();
-            } catch (...) {
+            if (state->active.exchange(false, std::memory_order_acq_rel)) {
+                const abi::GenerationHandleV1 task{state->token, state->owner.scope->Generation()};
+                const auto started = std::chrono::steady_clock::now();
+                bool fault{};
+                auto lease = state->owner.scope->AcquireCallback(task.generation);
+                if (lease) {
+                    try { state->callback(state->callback_user, task); } catch (...) { fault = true; }
+                }
+                RecordCallback(state->owner, fault, std::chrono::steady_clock::now() - started);
+                static_cast<void>(state->owner.scope->Release(task.id));
             }
+            state.reset();
             lock.lock();
         }
         work_.clear();
     }
 
     void RevokeAllResources() noexcept {
-        std::vector<std::pair<std::shared_ptr<PluginScope>, std::uint64_t>> resources;
-        {
-            std::scoped_lock lock(mutex_);
-            const auto collect = [&resources](const auto& map) {
-                for (const auto& [token, state] : map) {
-                    if (state && state->owner.scope) resources.emplace_back(state->owner.scope, token);
+        // The worker is joined. Detach one record at a time without allocating a
+        // shutdown snapshot. Release re-enters the service through its revoker.
+        const auto drain = [this](auto& entries) {
+            for (;;) {
+                std::unique_lock lock(mutex_);
+                if (entries.empty()) break;
+                auto entry = entries.extract(entries.begin());
+                lock.unlock();
+                const auto& state = entry.mapped();
+                if (state && state->owner.scope) {
+                    static_cast<void>(state->owner.scope->Release(state->token));
                 }
-            };
-            collect(configs_);
-            collect(self_tests_);
-            collect(tasks_);
-            collect(game_stop_cleanups_);
-            collect(commands_);
-            collect(notifications_);
-            collect(hooks_by_id_);
-            collect(patches_);
-        }
-        for (const auto& [scope, token] : resources) {
-            if (scope) static_cast<void>(scope->Release(token));
-        }
+            }
+        };
+        drain(configs_);
+        drain(self_tests_);
+        drain(tasks_);
+        drain(game_stop_cleanups_);
+        drain(commands_);
+        drain(notifications_);
+        drain(hooks_by_id_);
+        drain(patches_);
     }
 
     mutable std::mutex work_mutex_;
@@ -633,8 +635,8 @@ void RemoveSelfTest(ScopedPlatformServices::Impl& impl,
 
 void RemoveTask(ScopedPlatformServices::Impl& impl,
                 const std::shared_ptr<ScopedPlatformServices::Impl::TaskState>& state) noexcept {
-    if (state) impl.CancelQueuedWork(state->owner, state->token);
     std::scoped_lock lock(impl.mutex_);
+    impl.CancelQueuedWork(state);
     RemoveState(impl.tasks_, state);
 }
 
@@ -982,19 +984,20 @@ abi::StatusV1 ScopedPlatformServices::RegisterSelfTest(
     if (owner.scope == nullptr || handle == nullptr || callback == nullptr || !IsSafeToken(id)) {
         return InvalidArgument();
     }
+    std::shared_ptr<Impl::SelfTestState> state;
     try {
-        auto state = std::make_shared<Impl::SelfTestState>();
+        state = std::make_shared<Impl::SelfTestState>();
         state->owner = owner;
         state->id = std::string(id);
         state->callback = callback;
         state->callback_user = callback_user;
-        state->token = owner.scope->Register(
-            PluginResourceKind::Diagnostics, "diagnostics.self-test:" + state->id,
-            [this, state] { RemoveSelfTest(*impl_, state); });
-        if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
         bool duplicate{};
         {
             std::scoped_lock lock(impl_->mutex_);
+            state->token = owner.scope->Register(
+                PluginResourceKind::Diagnostics, "diagnostics.self-test:" + state->id,
+                [this, state] { RemoveSelfTest(*impl_, state); });
+            if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
             duplicate = std::any_of(
                 impl_->self_tests_.begin(), impl_->self_tests_.end(), [&](const auto& entry) {
                     return entry.second && entry.second->active.load(std::memory_order_acquire) &&
@@ -1009,6 +1012,7 @@ abi::StatusV1 ScopedPlatformServices::RegisterSelfTest(
         *handle = {state->token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (state && state->token) static_cast<void>(owner.scope->Release(state->token));
         return Status(abi::kSTATUS_V1_FAILED, "self-test registration failed");
     }
 }
@@ -1099,36 +1103,25 @@ abi::StatusV1 ScopedPlatformServices::Schedule(
     void* callback_user,
     abi::GenerationHandleV1* handle) noexcept {
     if (owner.scope == nullptr || callback == nullptr || handle == nullptr) return InvalidArgument();
+    std::shared_ptr<Impl::TaskState> state;
     try {
-        auto state = std::make_shared<Impl::TaskState>();
+        state = std::make_shared<Impl::TaskState>();
         state->owner = owner;
         state->callback = callback;
         state->callback_user = callback_user;
-        state->token = owner.scope->Register(
-            PluginResourceKind::Task, "scheduler.task",
-            [this, state] { RemoveTask(*impl_, state); });
-        if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
         {
             std::scoped_lock lock(impl_->mutex_);
+            state->token = owner.scope->Register(
+                PluginResourceKind::Task, "scheduler.task",
+                [this, state] { RemoveTask(*impl_, state); });
+            if (!state->token) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
             impl_->tasks_.emplace(state->token, state);
+            impl_->Enqueue(std::chrono::milliseconds(delay_milliseconds), state);
         }
-        const abi::GenerationHandleV1 task{state->token, owner.scope->Generation()};
-        impl_->Enqueue(
-            std::chrono::milliseconds(delay_milliseconds), OwnerKey(owner), task.id,
-            [this, state, task] {
-            if (!state->active.exchange(false, std::memory_order_acq_rel)) return;
-            const auto started = std::chrono::steady_clock::now();
-            bool fault{};
-            auto lease = state->owner.scope->AcquireCallback(task.generation);
-            if (lease) {
-                try { state->callback(state->callback_user, task); } catch (...) { fault = true; }
-            }
-            impl_->RecordCallback(state->owner, fault, std::chrono::steady_clock::now() - started);
-            static_cast<void>(state->owner.scope->Release(task.id));
-        });
-        *handle = task;
+        *handle = {state->token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (state && state->token) static_cast<void>(owner.scope->Release(state->token));
         return Status(abi::kSTATUS_V1_FAILED, "task scheduling failed");
     }
 }
@@ -1146,6 +1139,12 @@ abi::StatusV1 ScopedPlatformServices::CancelTask(
         ? Status(abi::kSTATUS_V1_CANCELLED)
         : Status(abi::kSTATUS_V1_NOT_FOUND, "task handle is stale");
 }
+
+#if ABC_SDK_HAS_UE5
+abi::StatusV1 ScopedPlatformServices::RequestCameraControl(PluginScope& scope, std::uint32_t priority) {
+    return Status(impl_->cameras_.Request(scope, priority));
+}
+#endif
 
 abi::StatusV1 ScopedPlatformServices::RegisterGameStopCleanup(
     const ScopedPluginServiceOwner& owner, abi::GameStopCleanupV1 callback,
@@ -1217,33 +1216,36 @@ abi::StatusV1 ScopedPlatformServices::RegisterCommand(
         description.size() > 512 || description.find('\0') != std::string_view::npos) {
         return InvalidArgument();
     }
+    std::shared_ptr<Impl::CommandState> state;
     try {
-        {
-            std::scoped_lock lock(impl_->mutex_);
-            const bool duplicate = std::any_of(
-                impl_->commands_.begin(), impl_->commands_.end(), [&](const auto& entry) {
-                    return entry.second && entry.second->active.load(std::memory_order_acquire) &&
-                        entry.second->name == name;
-                });
-            if (duplicate) return Status(abi::kSTATUS_V1_CONFLICT, "command name is already registered");
-        }
-        auto state = std::make_shared<Impl::CommandState>();
+        state = std::make_shared<Impl::CommandState>();
         state->owner = owner;
         state->name = std::string(name);
         state->description = std::string(description);
         state->callback = callback;
         state->callback_user = callback_user;
-        state->token = owner.scope->Register(
-            PluginResourceKind::Command, "command:" + state->name,
-            [this, state] { RemoveCommand(*impl_, state); });
-        if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
+        bool duplicate{};
         {
             std::scoped_lock lock(impl_->mutex_);
-            impl_->commands_.emplace(state->token, state);
+            state->token = owner.scope->Register(
+                PluginResourceKind::Command, "command:" + state->name,
+                [this, state] { RemoveCommand(*impl_, state); });
+            if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
+            duplicate = std::any_of(
+                impl_->commands_.begin(), impl_->commands_.end(), [&](const auto& entry) {
+                    return entry.second && entry.second->active.load(std::memory_order_acquire) &&
+                        entry.second->name == name;
+                });
+            if (!duplicate) impl_->commands_.emplace(state->token, state);
+        }
+        if (duplicate) {
+            static_cast<void>(owner.scope->Release(state->token));
+            return Status(abi::kSTATUS_V1_CONFLICT, "command name is already registered");
         }
         *handle = {state->token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (state && state->token) static_cast<void>(owner.scope->Release(state->token));
         return Status(abi::kSTATUS_V1_FAILED, "command registration failed");
     }
 }
@@ -1309,24 +1311,26 @@ abi::StatusV1 ScopedPlatformServices::PostNotification(
         title.size() > 256 || body.size() > 4096 || severity > abi::kNOTIFICATION_V1_ERROR) {
         return InvalidArgument();
     }
+    std::shared_ptr<Impl::NotificationState> state;
     try {
-        auto state = std::make_shared<Impl::NotificationState>();
+        state = std::make_shared<Impl::NotificationState>();
         state->owner = owner;
         state->severity = severity;
         state->title = std::string(title);
         state->body = std::string(body);
         state->timeout_milliseconds = timeout_milliseconds;
-        state->token = owner.scope->Register(
-            PluginResourceKind::Notification, "notification:" + state->title,
-            [this, state] { RemoveNotification(*impl_, state); });
-        if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
         {
             std::scoped_lock lock(impl_->mutex_);
+            state->token = owner.scope->Register(
+                PluginResourceKind::Notification, "notification:" + state->title,
+                [this, state] { RemoveNotification(*impl_, state); });
+            if (state->token == 0) return Status(abi::kSTATUS_V1_UNAVAILABLE, "plugin scope is stopping");
             impl_->notifications_.emplace(state->token, state);
         }
         *handle = {state->token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (state && state->token) static_cast<void>(owner.scope->Release(state->token));
         return Status(abi::kSTATUS_V1_FAILED, "notification post failed");
     }
 }
@@ -1992,7 +1996,7 @@ bool ScopedPlatformServices::RevokeScope(
     if (owner.scope == nullptr) return true;
     std::vector<std::shared_ptr<Impl::HookState>> hooks;
     std::vector<std::uint64_t> other_tokens;
-    {
+    try {
         std::scoped_lock lock(impl_->mutex_);
         const auto collect = [&](const auto& map) {
             for (const auto& [token, state] : map) {
@@ -2011,6 +2015,9 @@ bool ScopedPlatformServices::RevokeScope(
         for (const auto& [token, state] : impl_->hooks_by_id_) {
             if (state && SameOwner(state->owner, owner)) hooks.push_back(state);
         }
+    } catch (const std::bad_alloc&) {
+        // Nothing has been detached yet. Keep the generation intact for the caller.
+        return false;
     }
     std::sort(hooks.begin(), hooks.end(), [](const auto& left, const auto& right) {
         return left->token > right->token;

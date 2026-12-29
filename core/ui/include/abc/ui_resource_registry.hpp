@@ -71,6 +71,8 @@ public:
     [[nodiscard]] UiResourceHandle RequestTexture(
         const std::shared_ptr<PluginScope>& scope, UiTextureRequest request,
         UiResourceStagingReservation reservation = {});
+    [[nodiscard]] UiResourceHandle RequestPreparedTexture(
+        const std::shared_ptr<PluginScope>& scope, PreparedUiTexture texture);
     [[nodiscard]] std::optional<UiFontSnapshot> FontState(
         const std::shared_ptr<PluginScope>& scope, UiResourceHandle handle) const;
     [[nodiscard]] std::optional<UiTextureSnapshot> TextureState(

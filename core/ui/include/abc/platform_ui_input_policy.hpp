@@ -1,12 +1,11 @@
 #pragma once
 
 #include <abc/brand_config.hpp>
-#include <abc/ui_config.hpp>
 
 ABC_NAMESPACE_BEGIN
 
-// Window messages retain short taps between frames. A configured physical-edge
-// policy also covers hosts whose window hooks suppress legacy key messages.
+// Messages retain short taps. Physical edges cover missing messages, and the
+// shared down state prevents a late key-down from repeating an observed press.
 class PlatformMenuHotkey final {
 public:
     void Configure(unsigned virtual_key, int asynchronous_key_state) noexcept {
@@ -18,19 +17,19 @@ public:
 
     void RecordKeyDown(unsigned virtual_key, bool repeated) noexcept {
         if (virtual_key != virtual_key_) return;
-        if constexpr (ABC_UI_PHYSICAL_HOTKEY_EDGES != 0) {
-            if (!repeated && !down_) pending_toggle_ = !pending_toggle_;
-            down_ = true;
-        } else {
-            if (!repeated) pending_toggle_ = !pending_toggle_;
-        }
+        if (!repeated && !down_) pending_toggle_ = !pending_toggle_;
+        down_ = true;
     }
 
     void RecordKeyUp(unsigned virtual_key) noexcept {
         if (virtual_key == virtual_key_) down_ = false;
     }
 
-    void Reset() noexcept { pending_toggle_ = false; }
+    void Reset() noexcept {
+        pending_toggle_ = false;
+        down_ = false;
+        resume_ = true;
+    }
 
     [[nodiscard]] bool Consume(
         bool recording_menu_key, bool focused, int asynchronous_key_state) noexcept {
@@ -40,21 +39,25 @@ public:
     [[nodiscard]] bool Consume(
         bool recording_menu_key, bool focused, int asynchronous_key_state,
         bool use_window_messages) noexcept {
+        if (!focused) {
+            Reset();
+            return false;
+        }
+        // On return, baseline held keys but preserve taps delivered by the
+        // focused window before this frame's first physical sample.
         const bool down = (asynchronous_key_state & 0x8000) != 0;
-        const bool pressed = ABC_UI_PHYSICAL_HOTKEY_EDGES != 0
-            ? pending_toggle_ || (down && !down_)
-            : use_window_messages ? pending_toggle_ : down && !down_;
+        const bool pressed = (use_window_messages && pending_toggle_) || (!resume_ && down && !down_);
         pending_toggle_ = false;
-        // Sampling across focus and recording gates prevents a held control
-        // from becoming a fresh press when either gate opens again.
+        resume_ = false;
         down_ = down;
-        return !recording_menu_key && focused && pressed;
+        return !recording_menu_key && pressed;
     }
 
 private:
     unsigned virtual_key_{};
     bool pending_toggle_{};
     bool down_{};
+    bool resume_{};
 };
 
 // Retained for existing callers of the legacy polling helper.

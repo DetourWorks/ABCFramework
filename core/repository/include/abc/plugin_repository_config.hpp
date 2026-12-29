@@ -2,12 +2,15 @@
 
 #include <abc/brand_config.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
 
 ABC_NAMESPACE_BEGIN
+
+inline constexpr std::size_t kMaximumPluginRepositoryConfigBytes = 256ULL * 1024ULL;
 
 // One third-party plugin channel: a URL serving a flat pluginmaster.json list,
 // plus a per-channel enable toggle (Dalamud-style). A disabled channel is kept

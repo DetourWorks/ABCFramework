@@ -14,6 +14,9 @@ struct Texture final {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
 };
 
+[[nodiscard]] bool CreateRgbaTexture(ID3D11Device* device, Texture& entry,
+    std::uint32_t width, std::uint32_t height, const void* rgba) noexcept;
+
 [[nodiscard]] bool CreateTexture(ID3D11Device* device, Texture& entry,
     const UiTextureRequest& request) noexcept;
 

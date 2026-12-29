@@ -152,8 +152,9 @@ bool ReadDailyState(HANDLE file, const std::string& day, DailyState& state) {
     if (!value.is_object() || !value.contains("day") || !value["day"].is_string()) return false;
     if (value["day"].get<std::string>() != day) return true;
     if (!value.contains("attempts") || !value["attempts"].is_number_unsigned() ||
-        value["attempts"].get<unsigned>() > 2 ||
-        !value.contains("followup") || !value["followup"].is_number_integer() ||
+        value["attempts"].get<std::uint64_t>() > 2 ||
+        !value.contains("followup") || !value["followup"].is_number_unsigned() ||
+        value["followup"].get<std::uint64_t>() > INT64_MAX ||
         !value.contains("active") || !value["active"].is_boolean() ||
         !value.contains("sent") || !value["sent"].is_array() || value["sent"].size() > 128) return false;
     state.attempts = value["attempts"].get<unsigned>();
@@ -433,7 +434,8 @@ public:
                 const auto wall_now = std::chrono::system_clock::now();
                 const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(wall_now.time_since_epoch()).count();
                 if (attempts == 1 && now_ms < state.followup_ms) {
-                    next_send = now + std::chrono::milliseconds(state.followup_ms - now_ms);
+                    next_send = now + std::min(std::chrono::milliseconds(state.followup_ms - now_ms),
+                                               std::chrono::milliseconds(30000));
                     continue;
                 }
                 if (attempts == 0) state.followup_ms = now_ms + 600000;

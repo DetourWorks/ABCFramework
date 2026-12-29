@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,14 @@ struct PakModEntrySnapshot {
     bool native_fault{};
     std::uint32_t mount_order{};
     bool checked_peers{};
+    std::vector<std::filesystem::path> parent_sources;
+};
+
+struct PakModInspectionContext {
+    const std::filesystem::path &mod_directory;
+    // Outgoing mods are not eligible parents, but must still be excluded from
+    // the game baseline, including external files from a manual manifest.
+    std::span<const PakModEntrySnapshot> outgoing;
 };
 
 // The engine's mount verdict and transferred strong reference.
@@ -85,6 +94,8 @@ struct PakModRuntimeOptions {
     std::function<bool()> startup_open;
     // Default engine mod directory. Hot mode can replace it through settings.modsDirectory.
     std::filesystem::path mod_directory;
+    // Saved startup selections are valid only for the same game module.
+    std::filesystem::path game_module_file;
     // UE resolves relative mounted filenames against the executable directory.
     std::filesystem::path engine_base_directory;
     std::uint32_t base_order{100000};
@@ -95,23 +106,17 @@ struct PakModRuntimeOptions {
     // caching the failure, because the platform file chain only exists after engine start-up.
     std::function<std::uintptr_t()> resolve_pak_platform_file;
     std::function<PakModMountOutcome(std::uintptr_t, const Ue5PakMountRequest &)> mount_pak;
-    // Inspects candidate cooked schemas before any engine mount can expose them.
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path &,
-                                          const std::filesystem::path &mod_directory)>
-        prepare_compatibility;
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path &,
-                                          const std::vector<std::filesystem::path> &sources,
-                                          const std::filesystem::path &mod_directory)>
-        prepare_hot_compatibility;
+    // Worker only. Inspect the original container before any mount can expose it.
+    std::function<Ue5ModInspection(const std::filesystem::path &,
+                                   const std::vector<std::filesystem::path> &sources,
+                                   const PakModInspectionContext &context,
+                                   Ue5ModCompatibilityPolicy)>
+        inspect_mod;
     // Worker only. Preserve names and ids before releasing the last view of an old mod.
     std::function<void(const std::filesystem::path &)> remember_world_packages;
     std::function<std::vector<std::string>(const std::vector<std::filesystem::path> &,
                                            const std::filesystem::path &mod_directory)>
         prepare_world_reload;
-    std::function<Ue5ModCompatibilityPlan(const std::filesystem::path &,
-                                          const std::vector<std::filesystem::path> &sources,
-                                          const std::filesystem::path &mod_directory)>
-        prepare_world_compatibility;
     std::function<bool()> is_game_thread;
     // The engine adapter must drain async package loads on its required thread before unmounting.
     std::function<bool(std::uintptr_t, const std::wstring &)> unmount_pak;

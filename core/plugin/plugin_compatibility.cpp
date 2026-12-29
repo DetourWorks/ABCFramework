@@ -1,5 +1,5 @@
 #include <abc/brand_config.hpp>
-#include "abc/plugin_compatibility.hpp"
+#include "abc/plugin_compatibility_view.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -40,7 +40,7 @@ std::string JoinBuildPatternsForGame(
 }
 
 const AvailablePluginVersion* FindPlugin(
-    const PluginCompatibilityContext& context, std::string_view id) noexcept {
+    const detail::PluginCompatibilityView& context, std::string_view id) noexcept {
     const auto found = std::find_if(
         context.plugins.begin(), context.plugins.end(),
         [&](const AvailablePluginVersion& plugin) { return plugin.id == id; });
@@ -48,7 +48,7 @@ const AvailablePluginVersion* FindPlugin(
 }
 
 const AvailableServiceVersion* FindService(
-    const PluginCompatibilityContext& context, std::string_view id) noexcept {
+    const detail::PluginCompatibilityView& context, std::string_view id) noexcept {
     const auto found = std::find_if(
         context.services.begin(), context.services.end(),
         [&](const AvailableServiceVersion& service) { return service.id == id; });
@@ -70,7 +70,7 @@ void AddIssue(
 }
 
 bool ValidateContext(
-    const PluginCompatibilityContext& context, PluginCompatibilityResult& result) {
+    const detail::PluginCompatibilityView& context, PluginCompatibilityResult& result) {
     std::unordered_set<std::string_view> plugin_ids;
     plugin_ids.reserve(context.plugins.size());
     for (std::size_t index = 0; index < context.plugins.size(); ++index) {
@@ -98,7 +98,7 @@ bool ValidateContext(
 }
 
 void EvaluatePluginDependencies(
-    const PluginManifest& manifest, const PluginCompatibilityContext& context,
+    const PluginManifest& manifest, const detail::PluginCompatibilityView& context,
     bool optional, PluginCompatibilityResult& result) {
     for (std::size_t index = 0; index < manifest.dependencies.size(); ++index) {
         const PluginDependencyManifest& dependency = manifest.dependencies[index];
@@ -120,7 +120,7 @@ void EvaluatePluginDependencies(
 }
 
 void EvaluateServices(
-    const PluginManifest& manifest, const PluginCompatibilityContext& context,
+    const PluginManifest& manifest, const detail::PluginCompatibilityView& context,
     bool optional, PluginCompatibilityResult& result) {
     for (std::size_t index = 0; index < manifest.services.size(); ++index) {
         const PluginServiceRequirement& requirement = manifest.services[index];
@@ -156,6 +156,11 @@ bool PluginCompatibilityResult::Degraded() const noexcept {
 
 PluginCompatibilityResult EvaluatePluginCompatibility(
     const PluginManifest& manifest, const PluginCompatibilityContext& context) {
+    return detail::EvaluateCompatibilityView(manifest, {context, context.load_policy});
+}
+
+PluginCompatibilityResult detail::EvaluateCompatibilityView(
+    const PluginManifest& manifest, const PluginCompatibilityView& context) {
     PluginCompatibilityResult result;
     if (!ValidateContext(context, result)) return result;
 

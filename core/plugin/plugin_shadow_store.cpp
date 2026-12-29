@@ -2,14 +2,17 @@
 #include "abc/plugin_shadow_store.hpp"
 
 #include "abc/plugin_package.hpp"
+#include "plugin_manifest_file.hpp"
 #include "abc/structured_logger.hpp"
 
 #include <Windows.h>
 
 #include <algorithm>
+#include <future>
 #include <new>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 ABC_NAMESPACE_BEGIN
 namespace {
@@ -172,6 +175,30 @@ bool CopyPackageTree(
         failure = "shadow staging directory could not be created";
         return false;
     }
+    // Keep a bounded list per in-flight package. Overlap two copies for
+    // asset-heavy packages, joining both before validation or cleanup.
+    constexpr std::size_t kBatchSize = 64;
+    std::vector<std::filesystem::path> files;
+    const auto copy = [&](std::size_t first, std::size_t last) {
+        std::error_code result;
+        for (auto i = first; i < last && !result; ++i) {
+            std::filesystem::copy_file(source / files[i], destination / files[i],
+                std::filesystem::copy_options::overwrite_existing, result);
+        }
+        return result;
+    };
+    const auto flush = [&] {
+        if (files.size() < 16) {
+            error = copy(0, files.size());
+        } else {
+            const auto middle = files.size() / 2;
+            auto later = std::async(std::launch::async | std::launch::deferred, copy, middle, files.size());
+            error = copy(0, middle);
+            const auto second = later.get();
+            if (!error) error = second;
+        }
+        files.clear();
+    };
     for (std::filesystem::recursive_directory_iterator iterator(source, error), end;
          !error && iterator != end; iterator.increment(error)) {
         const auto status = iterator->symlink_status(error);
@@ -181,22 +208,18 @@ bool CopyPackageTree(
             return false;
         }
         const std::filesystem::path relative = iterator->path().lexically_relative(source);
-        const std::filesystem::path target = destination / relative;
         if (std::filesystem::is_directory(status)) {
-            std::filesystem::create_directory(target, error);
+            std::filesystem::create_directory(destination / relative, error);
         } else if (std::filesystem::is_regular_file(status)) {
-            std::filesystem::create_directories(target.parent_path(), error);
-            if (!error) {
-                std::filesystem::copy_file(
-                    iterator->path(), target, std::filesystem::copy_options::overwrite_existing,
-                    error);
-            }
+            files.push_back(relative);
+            if (files.size() == kBatchSize) flush();
         } else {
             failure = "package tree contains a non-regular entry";
             return false;
         }
         if (error) break;
     }
+    if (!error && !files.empty()) flush();
     if (error) {
         failure = "package tree copy failed: " + error.message();
         return false;
@@ -333,7 +356,7 @@ void PluginShadowStore::RemoveTree(const std::filesystem::path& path, std::error
     else RemovePluginCacheTree(path, error);
 }
 
-PluginShadowResult PluginShadowStore::Stage(const PluginCatalogEntry& entry) {
+PluginShadowResult PluginShadowStore::Stage(const PluginCatalogEntry& entry) try {
     if (!entry.LoadCandidate() || !entry.manifest) return {{}, "catalog entry is not loadable"};
     const std::filesystem::path plugin_root = root_ / entry.manifest->id;
     std::error_code error;
@@ -350,39 +373,46 @@ PluginShadowResult PluginShadowStore::Stage(const PluginCatalogEntry& entry) {
         : destination;
     if (options_.atomic_publish) {
         RemoveTree(staging, error);
-        error.clear();
+        if (error) return {{}, "shadow staging directory cleanup failed: " + error.message()};
     }
+    // From here the new tree belongs to this attempt until its complete
+    // generation record has been constructed, even if a copy throws.
+    struct PendingGeneration {
+        const PluginShadowStore& store;
+        const std::filesystem::path* path;
+        ~PendingGeneration() {
+            if (path) {
+                std::error_code ignored;
+                store.RemoveTree(*path, ignored);
+            }
+        }
+    } pending{*this, &staging};
     std::string failure;
-    if (!CopyPackageTree(entry.package_root, staging, failure)) {
-        RemoveTree(staging, error);
-        return {{}, std::move(failure)};
+    if (!CopyPackageTree(entry.package_root, staging, failure)) return {{}, std::move(failure)};
+    auto bytes = detail::ReadPluginManifestFile(staging / L"manifest.json");
+    if (!bytes || *bytes != entry.manifest_bytes) {
+        return {{}, "package manifest changed or became unavailable during staging"};
     }
     if (options_.atomic_publish) {
         const auto confined = OpenConfinedPluginPackageFile(staging, entry.manifest->entry, true);
-        if (!confined.Ok()) {
-            RemoveTree(staging, error);
-            return {{}, "shadow entry validation failed: " + confined.message};
-        }
+        if (!confined.Ok()) return {{}, "shadow entry validation failed: " + confined.message};
         for (unsigned attempt = 0; attempt != 10; ++attempt) {
             error.clear();
             std::filesystem::rename(staging, destination, error);
             if (!error) break;
             Sleep(10u * (attempt + 1u));
         }
-        if (error) {
-            const auto detail = error.message();
-            RemoveTree(staging, error);
-            return {{}, "shadow generation publish failed: " + detail};
-        }
+        if (error) return {{}, "shadow generation publish failed: " + error.message()};
+        pending.path = &destination;
     }
-    const PluginPackagePathResult published = OpenConfinedPluginPackageFile(
-        destination, entry.manifest->entry, true);
-    if (!published.Ok()) {
-        RemoveTree(destination, error);
-        return {{}, "published shadow entry validation failed: " + published.message};
-    }
-    return {PluginShadowGeneration{
-        entry.manifest->id, generation, destination, published.path, *entry.manifest}, {}};
+    auto published = OpenConfinedPluginPackageFile(destination, entry.manifest->entry, true);
+    if (!published.Ok()) return {{}, "published shadow entry validation failed: " + published.message};
+    PluginShadowResult result{PluginShadowGeneration{entry.manifest->id, generation, destination,
+        std::move(published.path), *entry.manifest, std::move(*bytes)}, {}};
+    pending.path = nullptr;
+    return result;
+} catch (const std::bad_alloc&) {
+    return {{}, "out of memory"};
 }
 
 void PluginShadowStore::Retire(const PluginShadowGeneration& generation) noexcept {

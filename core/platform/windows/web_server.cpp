@@ -2,6 +2,7 @@
 #include <abc/web_server.hpp>
 
 #include <abc/reliable_storage.hpp>
+#include <abc/path_utf8.hpp>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -71,7 +72,11 @@ void CloseSocket(SOCKET value) noexcept {
 
 bool SendAll(SOCKET value, std::string_view bytes) noexcept {
     while (!bytes.empty()) {
-        const int count = send(value, bytes.data(), static_cast<int>(bytes.size()), 0);
+        // Keep a single blocking write bounded. A 96 KiB local asset could stall
+        // before the final bytes when handed to Winsock in one send.
+        constexpr std::size_t kWriteChunk = 16 * 1024;
+        const auto size = (std::min)(bytes.size(), kWriteChunk);
+        const int count = send(value, bytes.data(), static_cast<int>(size), 0);
         if (count <= 0) return false;
         bytes.remove_prefix(static_cast<std::size_t>(count));
     }
@@ -165,7 +170,7 @@ void SendReply(SOCKET client, const Reply& reply, std::string_view extra = {}) {
 }
 
 std::string Mime(const std::filesystem::path& path) {
-    const auto extension = Lower(path.extension().string());
+    const auto extension = Lower(PathToUtf8(path.extension()));
     if (extension == ".html") return "text/html; charset=utf-8";
     if (extension == ".js") return "text/javascript; charset=utf-8";
     if (extension == ".css") return "text/css; charset=utf-8";
@@ -256,7 +261,7 @@ struct WebServer::Impl final : std::enable_shared_from_this<Impl> {
         try {
             ReliableStorage storage(package.native());
             if (!storage.InitializationResult()) return;
-            const auto directory = package / std::filesystem::path(relative);
+            const auto directory = package / std::filesystem::path(std::u8string(relative.begin(), relative.end()));
             const auto root_attributes = GetFileAttributesW(directory.c_str());
             if (root_attributes == INVALID_FILE_ATTRIBUTES ||
                 (root_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
@@ -271,7 +276,7 @@ struct WebServer::Impl final : std::enable_shared_from_this<Impl> {
                 const auto read = storage.Read(within.native(), kMaximumAssetBytes - total);
                 if (!read) return;
                 total += read.bytes.size();
-                const auto local = entry.path().lexically_relative(directory).generic_string();
+                const auto local = GenericPathToUtf8(entry.path().lexically_relative(directory));
                 Reply asset{200, Mime(entry.path()), {}};
                 asset.body.assign(reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size());
                 assets.emplace('/' + local, std::move(asset));
@@ -318,7 +323,10 @@ struct WebServer::Impl final : std::enable_shared_from_this<Impl> {
             WebResponseV1 output{sizeof(output), 200,
                 kWebContentTypeJson, 0, {buffer.data(), buffer.size()}, 0};
             const auto status = app->callback(app->callback_user, &input, &output);
-            if (status.code == kStatusOk) {
+            // The plugin ABI boundary translates callback exceptions into kStatusFailed.
+            if (status.code == kStatusFailed) {
+                reply = {500, "application/json; charset=utf-8", "{\"error\":\"callback_failed\"}"};
+            } else if (status.code == kStatusOk) {
                 if (output.struct_size >= sizeof(output) && output.body.data == buffer.data() &&
                     output.body.size == buffer.size() && output.body_size <= buffer.size() &&
                     output.http_status >= 200 && output.http_status <= 599 &&
@@ -538,7 +546,9 @@ StatusV1 WebServer::Unregister(const std::shared_ptr<PluginScope>& scope,
         const auto app = impl_->Find(scope, application);
         if (!app) return Status(kStatusNotFound);
         if (g_web_callback_application.Get() == app.get()) return Status(kStatusConflict);
-        static_cast<void>(scope->Release(app->token));
+        // The ledger removes a token before calling its revoker. A concurrent
+        // unregister can still find this app while that revoker drains callbacks.
+        if (!scope->Release(app->token)) impl_->Remove(app);
         return Status(kStatusOk);
     } catch (...) { return Status(kStatusFailed); }
 }

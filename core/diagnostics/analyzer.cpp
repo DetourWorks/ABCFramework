@@ -28,6 +28,11 @@ constexpr std::size_t kMaximumReadBytes = 1024U * 1024U;
 constexpr std::size_t kMaximumHeapScanBytes = 2U * 1024U * 1024U * 1024U;
 constexpr std::size_t kHeapScanChunkBytes = 1024U * 1024U;
 
+// Providers return a JSON value that will be embedded directly in the reply.
+bool ValidDiagnosticValue(std::string_view value) {
+    return value.find('\0') == std::string_view::npos && nlohmann::json::accept(value);
+}
+
 std::string Error(std::string_view message) {
     return "{\"ok\":false,\"error\":" + json::Quote(message) + "}";
 }
@@ -612,10 +617,11 @@ std::string Analyzer::ProfileSnapshot() const {
             ? SymbolsJson() : Error(options_.profile_unavailable_error);
     }
     try {
-        return options_.profile_status();
+        auto profile = options_.profile_status();
+        if (ValidDiagnosticValue(profile)) return profile;
     } catch (...) {
-        return Error(options_.profile_failure_error);
     }
+    return Error(options_.profile_failure_error);
 }
 
 std::string Analyzer::BuildSnapshot() const {
@@ -642,7 +648,11 @@ std::string Analyzer::Execute(std::string_view command_line) const {
     }
     for (const auto& extension : options_.commands) {
         if (command == extension.name && extension.execute) {
-            return extension.execute(*this, arguments);
+            try {
+                return extension.execute(*this, arguments);
+            } catch (...) {
+                return Error("diagnostic command failed");
+            }
         }
     }
     if (command == "status") {
@@ -650,9 +660,11 @@ std::string Analyzer::Execute(std::string_view command_line) const {
         if (options_.runtime_status) {
             try {
                 runtime = options_.runtime_status();
+                if (!ValidDiagnosticValue(runtime)) runtime.clear();
             } catch (...) {
-                runtime = "{\"error\":\"runtime diagnostics failed\"}";
+                runtime.clear();
             }
+            if (runtime.empty()) runtime = R"({"error":"runtime diagnostics failed"})";
         }
         return Ok("\"pid\":" + std::to_string(GetCurrentProcessId()) +
                   ",\"configured_symbols\":" + std::to_string(config_.symbols.size()) +

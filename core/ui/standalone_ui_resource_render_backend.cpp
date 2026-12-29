@@ -1,6 +1,7 @@
 #include <abc/standalone_ui_resource_render_backend.hpp>
 
 #include <abc/platform_ui_layout.hpp>
+#include <abc/product_ui_resource_render_backend.hpp>
 #include <abc/plugin_ui_contracts.hpp>
 
 #include <d3d11.h>
@@ -51,7 +52,8 @@ struct TextureEntry final {
 // on the standalone window thread under the plugin mutex, and the immediate
 // context finishes each upload before CreateTexture2D returns, so there are no
 // fences or deferred releases to track.
-class StandaloneUiResourceRenderBackend final : public UiResourceRenderBackend {
+template<class Backend, class Registry>
+class StandaloneUiResourceRenderBackend final : public Backend {
 public:
     StandaloneUiResourceRenderBackend(ID3D11Device* device, ImGuiContext* context) noexcept
         : device_(device), imgui_context_(context) {}
@@ -59,14 +61,14 @@ public:
     ~StandaloneUiResourceRenderBackend() override { ReleaseTextures(); }
 
     bool PushFont(
-        abc::IPluginUiResourceRegistry&, const std::shared_ptr<PluginScope>&, UiResourceHandle) noexcept override {
+        Registry&, const std::shared_ptr<PluginScope>&, UiResourceHandle) noexcept override {
         return false;
     }
 
     bool PopFont() noexcept override { return false; }
 
     bool DrawTexture(
-        abc::IPluginUiResourceRegistry& registry, const std::shared_ptr<PluginScope>& scope,
+        Registry& registry, const std::shared_ptr<PluginScope>& scope,
         const UiResourceHandle handle, const float width, const float height,
         const std::uint32_t tint_rgba) noexcept override {
         try {
@@ -89,7 +91,7 @@ public:
     }
 
     bool DrawTextureEx(
-        abc::IPluginUiResourceRegistry& registry, const std::shared_ptr<PluginScope>& scope,
+        Registry& registry, const std::shared_ptr<PluginScope>& scope,
         const UiResourceHandle handle, const UiTextureDrawRequest& request) noexcept override {
         try {
             const ImVec2 size(request.width, request.height);
@@ -133,14 +135,18 @@ public:
         }
     }
 
+    bool SupportsFontAtlas() const noexcept override { return false; }
+
     void PrepareFont(
-        abc::IPluginUiResourceRegistry&, const std::shared_ptr<PluginScope>&, UiResourceHandle) noexcept override {}
+        Registry&, const std::shared_ptr<PluginScope>&, UiResourceHandle) noexcept override {}
 
     void PrepareTexture(
-        abc::IPluginUiResourceRegistry& registry, const std::shared_ptr<PluginScope>& scope,
+        Registry& registry, const std::shared_ptr<PluginScope>& scope,
         const UiResourceHandle handle) noexcept override {
         try {
             if (scope == nullptr || !handle || !CanTouchDevice()) return;
+            const std::uint64_t generation = device_generation_;
+            if (generation == 0 || generation != registry.DeviceGeneration()) return;
             const auto resource = registry.ResourceState(scope, handle);
             if (!resource || resource->kind != UiResourceKind::Texture || resource->resource_id == 0) {
                 return;
@@ -150,7 +156,6 @@ public:
             if (existing != textures_.end()) TrackLease(existing->second.leases, scope, handle);
             if (resource->state == UiResourceState::Failed) return;
 
-            const std::uint64_t generation = registry.DeviceGeneration();
             if (resource->state == UiResourceState::Ready &&
                 resource->device_generation == generation && existing != textures_.end() &&
                 existing->second.device_generation == generation && existing->second.view != nullptr) {
@@ -199,8 +204,10 @@ public:
         }
     }
 
-    void CollectGarbage(abc::IPluginUiResourceRegistry& registry) noexcept override {
+    void CollectGarbage(Registry& registry) noexcept override {
         try {
+            const auto generation = registry.ResourceMutationGeneration();
+            if (generation && generation == last_gc_generation_) return;
             for (auto iterator = textures_.begin(); iterator != textures_.end();) {
                 if (!PruneLeases(registry, iterator->first, iterator->second) &&
                     !registry.IsResourceLive(iterator->first)) {
@@ -210,6 +217,7 @@ public:
                     ++iterator;
                 }
             }
+            last_gc_generation_ = generation;
         } catch (...) {
         }
     }
@@ -222,6 +230,7 @@ public:
     bool OnDeviceRebuilt(const std::uint64_t device_generation) noexcept override {
         if (device_generation == 0 || !CanTouchDevice()) return false;
         device_generation_ = device_generation;
+        last_gc_generation_ = 0;
         return true;
     }
 
@@ -355,18 +364,29 @@ private:
     std::unordered_map<std::uint64_t, TextureEntry> textures_;
     std::uint64_t resident_bytes_{};
     std::uint64_t device_generation_{};
+    std::uint64_t last_gc_generation_{};
 };
+
+template<class Backend, class Registry>
+std::shared_ptr<Backend> CreateBackend(ID3D11Device* device, ImGuiContext* context) noexcept {
+    if (device == nullptr || context == nullptr) return {};
+    try {
+        return std::make_shared<StandaloneUiResourceRenderBackend<Backend, Registry>>(device, context);
+    } catch (...) {
+        return {};
+    }
+}
 
 }  // namespace
 
 std::shared_ptr<UiResourceRenderBackend>
 CreateStandaloneUiResourceRenderBackend(ID3D11Device* device, ImGuiContext* context) noexcept {
-    if (device == nullptr || context == nullptr) return {};
-    try {
-        return std::make_shared<StandaloneUiResourceRenderBackend>(device, context);
-    } catch (...) {
-        return {};
-    }
+    return CreateBackend<UiResourceRenderBackend, IPluginUiResourceRegistry>(device, context);
+}
+
+std::shared_ptr<product::UiResourceRenderBackend>
+product::CreateStandaloneUiResourceRenderBackend(ID3D11Device* device, ImGuiContext* context) noexcept {
+    return CreateBackend<product::UiResourceRenderBackend, UiResourceRegistry>(device, context);
 }
 
 ABC_NAMESPACE_END

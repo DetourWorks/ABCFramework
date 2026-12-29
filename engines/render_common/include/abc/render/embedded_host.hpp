@@ -17,8 +17,10 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -27,6 +29,7 @@
 #include <vector>
 
 struct ImGuiContext;
+struct ImFontAtlas;
 struct ImDrawData;
 
 ABC_NAMESPACE_BEGIN
@@ -166,12 +169,9 @@ struct EmbeddedInputMailbox {
     std::mutex mutex;
     PlatformMenuHotkey menu_hotkey, hide_all_hotkey;
     InputFrameState frame;
-    std::array<bool, kInputKeyCount> pressed_since_drain{};
-    std::array<bool, 5> mouse_pressed_since_drain{};
     float last_published_mouse_x{}, last_published_mouse_y{};
     std::int64_t pending_wheel_delta{};
     bool mouse_position_published{}, reset_pending{}, last_foreground{};
-    std::atomic_bool last_foreground_focused{};
     ULONGLONG last_full_async_reconcile_ms{};
     InputResetReason reset_reason{InputResetReason::None};
 };
@@ -182,6 +182,13 @@ struct EmbeddedState {
     RenderIdentity identity;
     EmbeddedHostPolicy policy;
     PlatformHostConfig config;
+    // Like the standalone window, retain the last published bindings when the
+    // store is temporarily unavailable. Only the renderer updates them after startup.
+    struct MenuKeys { unsigned toggle, hide_all; };
+    std::optional<MenuKeys> settings_keys;
+    [[nodiscard]] MenuKeys CurrentMenuKeys() const noexcept {
+        return settings_keys.value_or(MenuKeys{config.platform_toggle_key, config.platform_hide_all_key});
+    }
     PlatformDiagnostics diagnostics;
     EmbeddedPerformanceProbe performance;
     PluginManager *plugins{};
@@ -190,6 +197,12 @@ struct EmbeddedState {
     std::mutex render_mutex;
     std::shared_ptr<std::mutex> plugin_mutex{std::make_shared<std::mutex>()};
     HWND window{};
+    std::atomic_bool preparing_fonts{};
+    std::shared_ptr<ImFontAtlas> prepared_fonts;
+    // A batch can outlive its device generation. It only owns immutable
+    // inputs and independent graphics resources, never plugin callbacks.
+    std::future<void> font_raster;
+    std::future<void> font_retirement;
     ImGuiContext *imgui_context{};
     WNDPROC original_window_proc{};
     std::unique_ptr<EmbeddedImeContext> ime;
@@ -204,7 +217,7 @@ struct EmbeddedState {
     bool completed_ui_frame{};
     std::atomic_bool imgui_frame_skipped{};
     std::atomic<RendererLifecycle> renderer{RendererLifecycle::Cold};
-    EmbeddedRenderApi render_api{EmbeddedRenderApi::None};
+    std::atomic<EmbeddedRenderApi> render_api{EmbeddedRenderApi::None};
     std::uint64_t selected_area{};
     UiServiceRegistry ui_services;
     EmbeddedInputMailbox input_mailbox;
@@ -228,6 +241,7 @@ struct EmbeddedState {
     std::function<void(ImGuiContext *)> overlay_frame;
     EmbeddedState();
     ~EmbeddedState();
+    [[nodiscard]] bool Quarantined() const noexcept;
 };
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
@@ -283,6 +297,9 @@ class IEmbeddedRenderer {
     [[nodiscard]] virtual bool InstallHooks(EmbeddedState &) = 0;
     virtual void WorkerTick(EmbeddedState &) {}
     virtual void ReleaseHookResources(EmbeddedState &) noexcept {}
+    // Called with render_mutex held. The backend owns the source reference
+    // and knows whether its forwarding interfaces can share a buffer provider.
+    [[nodiscard]] virtual bool IsCurrentSource(IDXGISwapChain *) const noexcept { return false; }
     virtual void Render(EmbeddedState &, IDXGISwapChain *, UINT, void *submission = nullptr,
                         std::uintptr_t presented_buffer = 0) = 0;
     [[nodiscard]] virtual bool BeforeResize(EmbeddedState &, IDXGISwapChain *, UINT,
@@ -305,6 +322,7 @@ struct EmbeddedUiFrameResult {
     ImDrawData *draw_data{};
     bool completed{}, skipped{}, input_published{};
 };
+void PrepareHostFontAtlas(EmbeddedState &);
 [[nodiscard]] bool InitializeHostImGui(EmbeddedState &);
 void BindEmbeddedLifecycleInvoker(EmbeddedState &);
 [[nodiscard]] bool CompleteGraphicsInitialization(EmbeddedState &,
@@ -316,12 +334,12 @@ void BindEmbeddedLifecycleInvoker(EmbeddedState &);
 void ShutdownHostImGui(EmbeddedState &) noexcept;
 [[nodiscard]] EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &, bool sampled,
                                                   std::uint64_t capture_generation = 0,
-                                                  bool probing = false,
-                                                  bool plugin_gate_held = false);
+                                                  bool probing = false);
 void UpdateMenuCursor(EmbeddedState &, bool);
 void UpdateOutputArea(EmbeddedState &);
 void SynchronizeHostFontScale(EmbeddedState &) noexcept;
 void CaptureImGuiSettings(EmbeddedState &) noexcept;
+[[nodiscard]] std::uint64_t CaptureGeneration(const EmbeddedState &) noexcept;
 void NotifyRenderThread(const EmbeddedState &, std::uint64_t) noexcept;
 void ReportEmbeddedGate(const EmbeddedState &, const char *, const std::string &detail = {},
                         const char *prefix = "embedded overlay unavailable: ") noexcept;

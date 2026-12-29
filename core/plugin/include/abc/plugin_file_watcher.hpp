@@ -43,16 +43,24 @@ public:
     PluginFileWatcher& operator=(const PluginFileWatcher&) = delete;
 
     bool Start(Callback callback);
+    // Lifecycle pulls settled publications so acknowledging a manual reload
+    // and publishing a watcher batch share the same synchronization point.
+    bool StartQueued();
+    [[nodiscard]] bool HasChanges() const noexcept;
+    [[nodiscard]] std::vector<std::string> TakeChanges();
     void Stop() noexcept;
     [[nodiscard]] bool Running() const noexcept;
     void SetDiagnosticsEnabled(bool enabled) noexcept;
     [[nodiscard]] PluginFileWatcherDiagnostics Diagnostics() const noexcept;
     void ResetBaseline() noexcept;
+    // An explicit reload consumes only this package's pending publication.
+    void ResetPackageBaseline(const std::filesystem::path& package);
 
     // Deterministic seam used by tests and diagnostic hosts.
     [[nodiscard]] std::vector<std::string> PollForTests(Clock::time_point now);
 
 private:
+    bool StartWorker(Callback callback);
     struct Observation {
         std::string signature;
         Clock::time_point changed_at{};
@@ -69,6 +77,8 @@ private:
     std::unordered_map<std::string, Observation> observations_;
     bool initialized_{};
     Callback callback_;
+    std::vector<std::string> queued_;
+    std::atomic_bool has_changes_{};
     std::jthread worker_;
     std::atomic_bool diagnostics_enabled_{};
     mutable std::atomic_uint64_t notifications_{};

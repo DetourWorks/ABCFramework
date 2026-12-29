@@ -2,6 +2,7 @@
 #include <abc/render/embedded_present_scope.hpp>
 #include <abc/render_config.hpp>
 #include <abc/host_ui_service.hpp>
+#include <abc/embedded_ui_session.hpp>
 #include <abc/platform_ui_theme.hpp>
 #include <abc/reliable_storage.hpp>
 #include <abc/thread_local_value.hpp>
@@ -16,6 +17,9 @@ ABC_NAMESPACE_BEGIN
 namespace render {
 std::atomic<EmbeddedState *> g_state{};
 namespace {
+// Only a permanently retained generation may be inspected without a render
+// lease. The active worker can disappear as soon as its last callback drains.
+std::atomic<const EmbeddedState *> g_quarantined_state{};
 ThreadLocalScalar<bool> g_present_active;
 ThreadLocalScalar<bool> g_resize_active;
 std::atomic_bool g_performance_diagnostics_enabled{};
@@ -410,15 +414,6 @@ bool VisibleProcessWindow() noexcept {
         reinterpret_cast<LPARAM>(&found));
     return found;
 }
-std::uint64_t CaptureGeneration(const EmbeddedState *state) noexcept {
-    try {
-        return state && state->diagnostics.capture_generation
-                   ? state->diagnostics.capture_generation()
-                   : 0;
-    } catch (...) {
-        return 0;
-    }
-}
 template <bool Proxy> auto Source() noexcept {
     return (Proxy ? g_proxy_dispatch : g_native_dispatch).load(std::memory_order_acquire);
 }
@@ -535,7 +530,7 @@ HRESULT Resize(IDXGISwapChain *chain, UINT count, UINT width, UINT height, DXGI_
     const EmbeddedPresentScope scope(g_resize_active);
     auto lease = source->hooks->AcquireCallback(source->ids[Version1 ? 3 : 2]);
     auto *state = lease ? g_state.load(std::memory_order_acquire) : nullptr;
-    const auto capture = CaptureGeneration(state);
+    const auto capture = state ? CaptureGeneration(*state) : 0;
     bool affected{};
     if (state && scope.Outermost() && state->backend) {
         try {
@@ -729,31 +724,20 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
         return performance.Enabled();
     };
     bool enabled{};
-    unsigned toggle = config.platform_toggle_key;
-    unsigned hide = config.platform_hide_all_key;
-    bool settings_hotkeys{};
-    if (state.diagnostics.settings_snapshot) {
-        try {
-            const auto settings = state.diagnostics.settings_snapshot();
-            enabled = settings.ready && settings.values.advanced_detailed_performance_diagnostics;
-            if (settings.ready) {
-                toggle = settings.values.input_menu_toggle;
-                hide = settings.values.input_hide_all_toggle;
-                settings_hotkeys = true;
-            }
-        } catch (...) {
-        }
+    if (const auto settings = ReadPlatformSettings(state.diagnostics.settings_snapshot);
+        settings && settings->ready) {
+        enabled = settings->values.advanced_detailed_performance_diagnostics;
+        state.settings_keys = {settings->values.input_menu_toggle, settings->values.input_hide_all_toggle};
     }
     {
+        const auto keys = state.CurrentMenuKeys();
         std::ostringstream configuration;
         configuration << "embedded=1 visible=" << (config.platform_visible ? 1 : 0)
-                      << " toggleKey=" << toggle << " hideAllKey=" << hide
+                      << " toggleKey=" << keys.toggle << " hideAllKey=" << keys.hide_all
                       << " configToggleKey=" << config.platform_toggle_key
-                      << " hotkeySource=" << (settings_hotkeys ? "settings" : "config");
+                      << " hotkeySource=" << (state.settings_keys ? "settings" : "config");
         ReportEmbeddedGate(state, "configuration", configuration.str(), "embedded overlay: ");
     }
-    state.performance.SetEnabled(enabled);
-    state.plugins->SetPerformanceDiagnosticsEnabled(enabled);
     const auto upstream = state.diagnostics.settings_apply;
     if (upstream)
         state.diagnostics.settings_apply = [upstream, performance = &state.performance,
@@ -768,13 +752,20 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             }
             return result;
         };
-    SetHostUiMenusCollapsed(!config.platform_visible);
+    const auto tick_enabled = std::make_shared<std::atomic_bool>(true);
     EmbeddedState *expected{};
     if (!g_state.compare_exchange_strong(expected, &state, std::memory_order_acq_rel))
         return;
-    const auto tick_enabled = std::make_shared<std::atomic_bool>(true);
+    // A rejected second host must not change the active menu or diagnostics.
+    state.performance.SetEnabled(enabled);
+    state.plugins->SetPerformanceDiagnosticsEnabled(enabled);
+    SetHostUiMenusCollapsed(!config.platform_visible);
     bool tick_bound{};
-    bool extension_started{};
+    const auto quarantine = [&]() noexcept {
+        state.quarantined_plugin_owner = plugin_owner;
+        g_quarantined_state.store(state_owner.release(), std::memory_order_release);
+        persist();
+    };
     const auto cleanup = [&]() noexcept {
         try {
             state.performance.SetEnabled(false);
@@ -782,27 +773,31 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             tick_enabled->store(false, std::memory_order_release);
             bool drained = true;
             if (tick_bound) {
-                drained =
-                    state.diagnostics.game_tick_source.clear_callback(std::chrono::seconds(5));
-                tick_bound = false;
+                try {
+                    drained = state.diagnostics.game_tick_source.clear_callback(std::chrono::seconds(5));
+                } catch (...) {
+                    drained = false;
+                }
             }
-            if (extension_started && extension.stop) {
-                const bool stopped = extension.stop(std::chrono::seconds(5));
-                drained = drained && stopped;
+            // Prepare can allocate resources before failing. Give the extension
+            // its shutdown opportunity even if the clock could not be drained.
+            if (extension.stop) {
+                try {
+                    const bool stopped = extension.stop(std::chrono::seconds(5));
+                    drained = drained && stopped;
+                } catch (...) {
+                    drained = false;
+                }
             }
             if (!drained) {
                 static_cast<void>(state.hooks->DisableOwner(state.identity.hook_owner, 1));
-                ReportEmbeddedGate(state, "game callback shutdown deadline exceeded");
-                state.quarantined_plugin_owner = plugin_owner;
-                persist();
-                state_owner.release();
+                ReportEmbeddedGate(state, "game callback shutdown failed or timed out");
+                quarantine();
                 return;
             }
             if (!RemoveEmbeddedHooks(state, std::chrono::seconds(5))) {
                 ReportEmbeddedGate(state, "hook shutdown deadline exceeded");
-                state.quarantined_plugin_owner = plugin_owner;
-                persist();
-                state_owner.release();
+                quarantine();
                 return;
             }
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -815,16 +810,13 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             if (!released && !ReleaseWorkerGraphics(state, RendererLifecycle::Stopping, true)) {
                 ReportEmbeddedGate(state,
                                    "UI shutdown deadline exceeded; retaining graphics generation");
-                state.quarantined_plugin_owner = plugin_owner;
-                persist();
-                state_owner.release();
+                quarantine();
                 return;
             }
             state.backend->ReleaseHookResources(state);
             {
                 std::scoped_lock lock(*state.plugin_mutex);
-                plugin_owner->SetUiService(nullptr);
-                plugin_owner->SetImGuiContext(nullptr);
+                // ReleaseWorkerGraphics already withdrew the UI under the plugin gate.
                 state.plugins_loaded = false;
             }
             plugin_owner->PersistUiWindowState();
@@ -841,15 +833,12 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             static_cast<void>(
                 g_state.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel));
         } catch (...) {
-            state.quarantined_plugin_owner = plugin_owner;
-            persist();
-            state_owner.release();
+            quarantine();
         }
     };
     try {
         if (extension.prepare)
             extension.prepare();
-        extension_started = true;
         if (state.diagnostics.game_tick_source) {
             tick_bound = true;
             state.diagnostics.game_tick_source.set_callback([&state, plugin_owner, tick_enabled,
@@ -891,7 +880,8 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             });
         }
         BindEmbeddedLifecycleInvoker(state);
-        if (!PreparePlatformUi(*state.plugins, state.diagnostics, plugin_owner)) {
+        EmbeddedUiSession ui_session;
+        if (!ui_session.Prepare(*state.plugins, state.diagnostics, plugin_owner)) {
             cleanup();
             return;
         }
@@ -899,10 +889,26 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
         while (state.policy.wait_for_visible_process_window && !stop_token.stop_requested() &&
                !VisibleProcessWindow())
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (stop_token.stop_requested() || !state.backend->InstallHooks(state)) {
+        // Rasterization and renderer startup are independent. A frame arriving
+        // during either operation must be able to present without waiting for UI.
+        const auto prepare_fonts = [&state] {
+            try {
+                PrepareHostFontAtlas(state);
+            } catch (...) {
+                ReportEmbeddedGate(state, "font atlas preparation failed");
+            }
+        };
+        bool started{};
+        if (!stop_token.stop_requested()) {
+            state.preparing_fonts.store(true, std::memory_order_release);
+            std::jthread raster(prepare_fonts);
+            started = state.backend->InstallHooks(state);
+        } // Join before publishing the atlas, including on failure or shutdown.
+        if (!started || stop_token.stop_requested()) {
             cleanup();
             return;
         }
+        state.preparing_fonts.store(false, std::memory_order_release);
         auto last_retry = std::chrono::steady_clock::time_point{}, last_extension = last_retry;
         auto last_progress_poll = last_retry;
         RenderProgress progress;
@@ -912,8 +918,11 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
             const auto begin = std::chrono::steady_clock::now();
             if (state.graphics_retirement_requested.load(std::memory_order_acquire) &&
                 ReleaseWorkerGraphics(state, state.graphics_retirement_state.load(), false)) {
-                if (PreparePlatformUi(*state.plugins, state.diagnostics, plugin_owner)) {
+                if (ui_session.Prepare(*state.plugins, state.diagnostics, plugin_owner)) {
                     state.platform_ui_prepared = true;
+                    // A missing or unusable cached raster needs a fresh build
+                    // on Worker before reopening the presentation gate.
+                    if (!state.prepared_fonts) prepare_fonts();
                     state.graphics_retirement_requested.store(false, std::memory_order_release);
                 }
             }
@@ -973,12 +982,14 @@ void RunEmbeddedPlatform(const std::filesystem::path &root, PlatformHostConfig c
     }
     cleanup();
 }
+bool EmbeddedState::Quarantined() const noexcept {
+    return g_quarantined_state.load(std::memory_order_acquire) == this;
+}
 bool PlatformHostQuarantined(const PluginManager *owner) noexcept {
     if (PlatformUiQuarantined(owner) || StandaloneHostQuarantined(owner))
         return true;
-    const auto *state = g_state.load(std::memory_order_acquire);
-    return state && state->quarantined_plugin_owner &&
-           (!owner || state->quarantined_plugin_owner.get() == owner);
+    const auto *state = g_quarantined_state.load(std::memory_order_acquire);
+    return state && (!owner || state->quarantined_plugin_owner.get() == owner);
 }
 } // namespace render
 ABC_NAMESPACE_END

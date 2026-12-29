@@ -1,6 +1,7 @@
 // Shared palette tokens, responsive font atlas and rounded glass control geometry.
 #include <abc/brand_config.hpp>
 #include <abc/platform_ui_theme.hpp>
+#include <abc/prepared_font_atlas.hpp>
 #include <abc/liquid_glass.hpp>
 
 #include <imgui.h>
@@ -11,7 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -19,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -231,79 +233,120 @@ void RefreshSurfaceTheme() noexcept {
 
 // Font inputs are prepared outside Render; these process-owned caches use no TLS.
 std::mutex g_font_cache_mutex;
-std::map<std::filesystem::path, std::unique_ptr<std::vector<unsigned char>>> g_font_cache;
+using FontBytes = std::shared_ptr<const std::vector<unsigned char>>;
+std::map<std::filesystem::path, FontBytes> g_font_cache;
 
 ImVector<ImWchar> g_chinese_host_ranges;
 ImVector<ImWchar> g_chinese_own_ranges;
-ImVector<ImWchar> g_icon_glyph_ranges;
+std::set<std::vector<ImWchar>> g_icon_glyph_ranges;
 constexpr ImWchar kGeneralPunctuation[] = {0x2000, 0x206F, 0};
 
 constexpr float kFontSizePixels = 13.0f;
 constexpr std::array kFontBakeScales{1.00f, 1.25f, 1.50f, 1.75f, 2.00f};
-std::vector<float> g_font_bake_scales{kFontBakeScales.begin(), kFontBakeScales.end()};
+static_assert(sizeof(ABC_UI_FONT_NAME_PREFIX) + 15 <= sizeof(ImFontConfig::Name));
 const std::string kFontNamePrefix{ABC_TEXT(ABC_UI_FONT_NAME_PREFIX)};
+using FontName = std::array<char, sizeof(ImFontConfig::Name)>;
+FontName BakeName(float scale) noexcept {
+    FontName name{};
+    std::memcpy(name.data(), kFontNamePrefix.data(), kFontNamePrefix.size());
+    std::to_chars(name.data() + kFontNamePrefix.size(), name.data() + name.size() - 1, scale);
+    return name;
+}
+const auto kHostFontNames = [] {
+    std::array<FontName, kFontBakeScales.size()> names{};
+    for (std::size_t i = 0; i < names.size(); ++i) names[i] = BakeName(kFontBakeScales[i]);
+    return names;
+}();
 
-const std::vector<unsigned char>* CachedFontBytes(
+FontBytes CachedFontBytes(
     const std::filesystem::path& path, const bool allow_read = false) noexcept {
     try {
         {
             std::scoped_lock lock(g_font_cache_mutex);
             if (const auto found = g_font_cache.find(path); found != g_font_cache.end()) {
-                return found->second.get();
+                return found->second;
             }
         }
         if (!allow_read) return nullptr;
         // Worker loads outside the cache lock. Render only ever looks up
         // immutable, prepared sources and cannot wait for disk access.
-        std::ifstream input(path, std::ios::binary);
-        if (!input) {
-            return nullptr;
-        }
-        auto bytes = std::make_unique<std::vector<unsigned char>>(
-            std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-        if (bytes->empty() ||
-            bytes->size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        const std::streamoff size = input.tellg();
+        if (size <= 0 || size > (std::numeric_limits<int>::max)()) return nullptr;
+        // A CJK source is several MiB. Read it in one operation and only cache
+        // a complete read, so an interrupted installation can be retried.
+        auto bytes = std::make_shared<std::vector<unsigned char>>(static_cast<std::size_t>(size));
+        if (!input.seekg(0) || !input.read(reinterpret_cast<char*>(bytes->data()), size)) {
             return nullptr;
         }
         std::scoped_lock lock(g_font_cache_mutex);
         const auto [entry, inserted] = g_font_cache.try_emplace(path, std::move(bytes));
-        return entry->second.get();
+        return entry->second;
     } catch (...) {
         return nullptr;
     }
 }
 
-ImFont* AddCachedFontFromPath(
-    ImFontAtlas& atlas,
-    const std::filesystem::path& path,
-    const float size_pixels,
-    ImFontConfig configuration,
-    const ImWchar* glyph_ranges) noexcept {
-    try {
-        const auto* bytes = CachedFontBytes(path);
-        if (bytes == nullptr) {
+// ImGui 1.91 copies non-owned inputs on registration. An embedded atlas
+// pins the cached file directly. A caller-owned atlas needs one local copy.
+struct AtlasFontSource {
+    FontBytes bytes;
+    void* registered{};
+
+    void Pin(FontBytes& input) noexcept {
+        input = bytes;
+        if (input) registered = const_cast<unsigned char*>(input->data());
+    }
+
+    ImFont* Add(ImFontAtlas& atlas, float pixels, ImFontConfig config,
+        const ImWchar* ranges) noexcept {
+        if (!bytes) return nullptr;
+        try {
+            const bool shared = registered != nullptr;
+            config.FontDataOwnedByAtlas = shared;
+            auto* font = atlas.AddFontFromMemoryTTF(
+                shared ? registered : const_cast<unsigned char*>(bytes->data()),
+                static_cast<int>(bytes->size()), pixels, &config, ranges);
+            if (font) {
+                auto& source = atlas.Sources.back();
+                if (shared) source.FontDataOwnedByAtlas = false;
+                else registered = source.FontData;
+            }
+            return font;
+        } catch (...) {
             return nullptr;
         }
-        // The cache owns the bytes for the process lifetime, so the atlas must not free
-        // them.  Getting this backwards is a double free at shutdown.
-        configuration.FontDataOwnedByAtlas = false;
-        return atlas.AddFontFromMemoryTTF(const_cast<unsigned char*>(bytes->data()),
-            static_cast<int>(bytes->size()), size_pixels, &configuration, glyph_ranges);
-    } catch (...) {
-        return nullptr;
     }
-}
+};
 
-void SetFontName(ImFontConfig& configuration, const float scale) noexcept {
-    std::snprintf(configuration.Name, std::size(configuration.Name), "%.*s%.2f",
-        static_cast<int>(kFontNamePrefix.size()), kFontNamePrefix.data(), scale);
-}
+struct FontSelection {
+    ImFont* font{};
+    float scale{};
+};
 
-bool IsPlatformFont(const ImFont& font, const float scale) noexcept {
-    char expected[40]{};
-    std::snprintf(expected, std::size(expected), "%.*s%.2f",
-        static_cast<int>(kFontNamePrefix.size()), kFontNamePrefix.data(), scale);
-    return std::strcmp(font.GetDebugName(), expected) == 0;
+FontSelection SelectPlatformFont(const ImFontAtlas& atlas, float requested) noexcept {
+    // A launcher and a host may use different ladders. Use only this atlas's
+    // sources, including when a plugin has appended its own unrelated faces.
+    FontSelection largest, best;
+    for (int index = 0; index < atlas.Fonts.Size; ++index) {
+        ImFont* const font = atlas.Fonts[index];
+        if (!font || !font->Sources) continue;
+        const auto& name = font->Sources->Name;
+        const auto i = static_cast<std::size_t>(index);
+        float scale{};
+        // The common five-size ladder needs no floating-point conversions
+        // while drawing. Custom ladders may be unsorted or fractional.
+        if (i < kHostFontNames.size() && std::memcmp(name, kHostFontNames[i].data(), sizeof(name)) == 0) {
+            scale = kFontBakeScales[i];
+        } else {
+            if (std::memcmp(name, kFontNamePrefix.data(), kFontNamePrefix.size()) != 0) continue;
+            const auto parsed = std::from_chars(name + kFontNamePrefix.size(), std::end(name), scale);
+            if (parsed.ec != std::errc{} || parsed.ptr == std::end(name) || *parsed.ptr != '\0') continue;
+        }
+        if (scale > largest.scale) largest = {font, scale};
+        if (scale >= requested && (!best.font || scale < best.scale)) best = {font, scale};
+    }
+    return best.font ? best : largest;
 }
 
 const ImWchar* ChineseGlyphRanges(ImFontAtlas& atlas, const bool symbol_blocks) noexcept {
@@ -312,6 +355,7 @@ const ImWchar* ChineseGlyphRanges(ImFontAtlas& atlas, const bool symbol_blocks) 
         0x2500, 0x257F, 0x25A0, 0x25FF, 0x2600, 0x26FF, 0x2700, 0x27BF, 0};
     static constexpr ImWchar additional_ideographs[]{0x5F02, 0x73AF, 0x7570, 0x74B0};
     // Atlas sources retain these range pointers until their next rebuild.
+    std::scoped_lock lock(g_font_cache_mutex);
     auto& ranges = symbol_blocks ? g_chinese_host_ranges : g_chinese_own_ranges;
     if (ranges.empty()) {
         ImFontGlyphRangesBuilder builder;
@@ -338,13 +382,16 @@ const ImWchar* IconGlyphRanges(const std::span<const char32_t> icons) {
         if (glyph > 0 && glyph <= 0xFFFF) glyphs.push_back(static_cast<ImWchar>(glyph));
     std::sort(glyphs.begin(), glyphs.end());
     glyphs.erase(std::unique(glyphs.begin(), glyphs.end()), glyphs.end());
-    g_icon_glyph_ranges.clear();
+    // Sources keep these pointers even after a different atlas is baked.
+    std::vector<ImWchar> ranges;
+    ranges.reserve(glyphs.size() * 2 + 1);
     for (const ImWchar glyph : glyphs) {
-        g_icon_glyph_ranges.push_back(glyph);
-        g_icon_glyph_ranges.push_back(glyph);
+        ranges.push_back(glyph);
+        ranges.push_back(glyph);
     }
-    g_icon_glyph_ranges.push_back(0);
-    return g_icon_glyph_ranges.Data;
+    ranges.push_back(0);
+    std::scoped_lock lock(g_font_cache_mutex);
+    return g_icon_glyph_ranges.insert(std::move(ranges)).first->data();
 }
 
 }  // namespace
@@ -544,50 +591,48 @@ bool ConfigurePlatformUiFontAtlasFromMemory(
         return false;
     }
     io.FontDefault = nullptr;
-    io.Fonts->Clear();
-    if (bake.tight_atlas) io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
-    else io.Fonts->Flags &= ~ImFontAtlasFlags_NoPowerOfTwoHeight;
+    const bool complete = PopulatePlatformUiFontAtlas(*io.Fonts, runtime_root, bake);
+    if (!io.Fonts->Fonts.empty()) io.FontDefault = io.Fonts->Fonts.front();
+    const bool scaled = ApplyPlatformUiFontScale(1.0f);
+    return complete && scaled;
+}
+
+namespace {
+bool PopulateAtlas(ImFontAtlas& atlas, const std::filesystem::path& runtime_root,
+    const PlatformUiFontBake& bake, PreparedFontInputs* inputs) noexcept {
+    atlas.Clear();
+    if (bake.tight_atlas) atlas.Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
+    else atlas.Flags &= ~ImFontAtlasFlags_NoPowerOfTwoHeight;
     const auto scales = bake.scales.empty() ? std::span<const float>(kFontBakeScales) : bake.scales;
-    g_font_bake_scales.assign(scales.begin(), scales.end());
-    ImFontConfig cjk_configuration;
+    const auto& root = runtime_root.empty() ? g_runtime_root : runtime_root;
+    AtlasFontSource latin{CachedFontBytes(L"C:\\Windows\\Fonts\\segoeui.ttf")};
+    AtlasFontSource icons{CachedFontBytes(L"C:\\Windows\\Fonts\\segmdl2.ttf")};
+    AtlasFontSource cjk{root.empty() ? nullptr :
+        CachedFontBytes(root / L"assets" / L"fonts" / L"NotoSansCJKsc-Regular.ttf")};
+    if (inputs) {
+        latin.Pin((*inputs)[0]);
+        cjk.Pin((*inputs)[1]);
+        icons.Pin((*inputs)[2]);
+    }
     const ImWchar* const icon_range = IconGlyphRanges(bake.icons);
+    const ImWchar* const chinese_range = ChineseGlyphRanges(atlas, bake.symbol_blocks);
     bool complete = true;
     for (const float scale : scales) {
         ImFontConfig configuration;
         configuration.OversampleH = 2;
         configuration.OversampleV = 1;
-        SetFontName(configuration, scale);
-        ImFont* const font = AddCachedFontFromPath(*io.Fonts,
-            L"C:\\Windows\\Fonts\\segoeui.ttf",
-            kFontSizePixels * scale, configuration, nullptr);
-        if (io.FontDefault == nullptr && font != nullptr) {
-            io.FontDefault = font;
-        }
+        const auto name = BakeName(scale);
+        std::memcpy(configuration.Name, name.data(), name.size());
+        ImFont* const font = latin.Add(atlas, kFontSizePixels * scale, configuration, nullptr);
         if (font == nullptr) {
             complete = false;
             continue;
         }
 
-        cjk_configuration = {};
+        ImFontConfig cjk_configuration;
         cjk_configuration.MergeMode = true;
         cjk_configuration.PixelSnapH = true;
-        // Merge the CJK font so Latin stays Segoe UI while Chinese renders properly.
-        // A failure here is reported, not ignored: it is the difference between Chinese
-        // labels and a wall of '?' box glyphs.
-        // The runtime root parameter takes precedence over the configured fallback; the
-        // injector pushed in; both are supported, the parameter first.  The parameter is
-        // the one that matters on the platform-host path, where nothing has pushed a
-        // global -- reading only the global there silently dropped the CJK merge and
-        // turned every Chinese label into box glyphs.
-        const std::filesystem::path& effective_root =
-            runtime_root.empty() ? g_runtime_root : runtime_root;
-        const std::filesystem::path cjk_path =
-            effective_root.empty()
-                ? std::filesystem::path{}
-                : effective_root / L"assets" / L"fonts" / L"NotoSansCJKsc-Regular.ttf";
-        if (cjk_path.empty() ||
-            AddCachedFontFromPath(*io.Fonts, cjk_path, kFontSizePixels * scale,
-                cjk_configuration, ChineseGlyphRanges(*io.Fonts, bake.symbol_blocks)) == nullptr) {
+        if (!cjk.Add(atlas, kFontSizePixels * scale, cjk_configuration, chinese_range)) {
             complete = false;
         }
 
@@ -596,18 +641,27 @@ bool ConfigurePlatformUiFontAtlasFromMemory(
         icon_configuration.PixelSnapH = true;
         icon_configuration.GlyphOffset = ImVec2(0.0f, 2.0f * scale);
         icon_configuration.GlyphMinAdvanceX = kFontSizePixels * scale;
-        if (AddCachedFontFromPath(*io.Fonts,
-                L"C:\\Windows\\Fonts\\segmdl2.ttf", 14.0f * scale,
-                icon_configuration, icon_range) == nullptr) {
+        if (!icons.Add(atlas, 14.0f * scale, icon_configuration, icon_range)) {
             complete = false;
         }
     }
-    if (io.FontDefault == nullptr) {
-        io.FontDefault = io.Fonts->AddFontDefault();
+    if (atlas.Fonts.empty()) {
+        atlas.AddFontDefault();
         complete = false;
     }
-    const bool scaled = ApplyPlatformUiFontScale(1.0f);
-    return complete && scaled;
+    return complete;
+}
+
+}  // namespace
+
+bool PopulatePlatformUiFontAtlas(ImFontAtlas& atlas,
+    const std::filesystem::path& runtime_root, const PlatformUiFontBake& bake) noexcept {
+    return PopulateAtlas(atlas, runtime_root, bake, nullptr);
+}
+
+bool PopulatePreparedPlatformUiFontAtlas(ImFontAtlas& atlas,
+    const std::filesystem::path& runtime_root, PreparedFontInputs& inputs) noexcept {
+    return PopulateAtlas(atlas, runtime_root, {}, &inputs);
 }
 
 bool ApplyPlatformUiFontScale(const float scale) noexcept {
@@ -620,25 +674,7 @@ bool ApplyPlatformUiFontScale(const float scale) noexcept {
     }
     // Pick the smallest baked size that is at least the requested scale: scaling a bitmap
     // font down looks better than scaling it up.
-    float selected_scale = g_font_bake_scales.back();
-    for (const float baked_scale : g_font_bake_scales) {
-        if (baked_scale >= scale) {
-            selected_scale = baked_scale;
-            break;
-        }
-    }
-    ImFont* selected = io.FontDefault != nullptr &&
-            IsPlatformFont(*io.FontDefault, selected_scale)
-        ? io.FontDefault
-        : nullptr;
-    if (selected == nullptr) {
-        for (ImFont* const font : io.Fonts->Fonts) {
-            if (font != nullptr && IsPlatformFont(*font, selected_scale)) {
-                selected = font;
-                break;
-            }
-        }
-    }
+    const auto [selected, selected_scale] = SelectPlatformFont(*io.Fonts, scale);
     if (selected == nullptr) {
         return false;
     }
@@ -669,30 +705,10 @@ ImFont* PlatformUiFontForPixelSize(const float size_pixels) noexcept {
     //
     // Rounding UP is the whole trick: 20.8px answered by the 22.75px bake is a 0.914 ratio.
     // Answering it with the 19.5px bake would be a 1.067 magnification and still soft.
-    if (!std::isfinite(size_pixels) || size_pixels <= 0.0f) {
+    if (!std::isfinite(size_pixels) || size_pixels <= 0.0f || ImGui::GetCurrentContext() == nullptr)
         return nullptr;
-    }
-    ImGuiIO& io = ImGui::GetIO();
-    if (io.Fonts == nullptr) {
-        return nullptr;
-    }
-    const float requested_scale = size_pixels / kFontSizePixels;
-    float selected_scale = g_font_bake_scales.back();
-    for (const float baked_scale : g_font_bake_scales) {
-        if (baked_scale >= requested_scale) {
-            selected_scale = baked_scale;
-            break;
-        }
-    }
-    for (ImFont* const font : io.Fonts->Fonts) {
-        if (font != nullptr && IsPlatformFont(*font, selected_scale)) {
-            return font;
-        }
-    }
-    // No bake matched -- the atlas was not configured by `ConfigurePlatformUiFontAtlas`, or the
-    // CJK merge failed so the font carries a different name.  Returning null is deliberate: the
-    // caller then keeps its current font, which is the behaviour that shipped before this.
-    return nullptr;
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    return atlas ? SelectPlatformFont(*atlas, size_pixels / kFontSizePixels).font : nullptr;
 }
 
 float PlatformUiBaseFontSize() noexcept { return kFontSizePixels; }
@@ -702,18 +718,8 @@ ImFont* PlatformUiFontForScale(const float scale) noexcept {
         return nullptr;
     ImGuiIO& io = ImGui::GetIO();
     if (io.Fonts == nullptr) return nullptr;
-    ImFont* best = nullptr;
-    ImFont* largest = nullptr;
-    for (const float baked : g_font_bake_scales) {
-        for (ImFont* const font : io.Fonts->Fonts) {
-            if (font == nullptr || !IsPlatformFont(*font, baked)) continue;
-            if (largest == nullptr || font->FontSize > largest->FontSize) largest = font;
-            if (baked >= scale - 0.001f && (best == nullptr || font->FontSize < best->FontSize))
-                best = font;
-            break;
-        }
-    }
-    return best != nullptr ? best : largest != nullptr ? largest : io.FontDefault;
+    const auto selected = SelectPlatformFont(*io.Fonts, scale - 0.001f);
+    return selected.font != nullptr ? selected.font : io.FontDefault;
 }
 
 void ReleasePlatformUiFontAtlas(const PlatformUiFontRetention retention) noexcept {
@@ -721,9 +727,15 @@ void ReleasePlatformUiFontAtlas(const PlatformUiFontRetention retention) noexcep
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->ClearTexData();
     if (retention != PlatformUiFontRetention::Minimal) return;
-    io.Fonts->ClearInputData();
-    // Minimal is restricted to the sole font-context owner (the launcher).
-    // Its borrowed CJK sources can now leave the shared file cache as well.
+    // This fixed atlas will not be rebuilt. Drop the TTF payloads but keep
+    // the small source descriptors: ClearInputData also discards their names,
+    // and rasterized integer heights cannot recover fractional bake scales.
+    for (auto& source : io.Fonts->Sources) {
+        if (source.FontData && source.FontDataOwnedByAtlas) ImGui::MemFree(source.FontData);
+        source.FontData = nullptr;
+        source.FontDataSize = 0;
+    }
+    // Atlas setup already in progress keeps its own reference to the files.
     std::scoped_lock lock(g_font_cache_mutex);
     g_font_cache.clear();
 }

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <abc/brand_config.hpp>
+#if __has_include(<abc/runtime_callbacks.hpp>)
+#include <abc/runtime_callbacks.hpp>
+#endif
 
 #include "abc/dispatcher.hpp"
 
@@ -17,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 ABC_NAMESPACE_BEGIN
@@ -116,11 +120,20 @@ public:
      * waits for completion if the callback has already entered its domain. When
      * called on Lifecycle for another domain, it pumps Lifecycle while waiting
      * so service callbacks can finish work on their owning domain. */
-    [[nodiscard]] DWORD Invoke(
-        ExecutionDomain domain,
-        Callback callback,
+    [[nodiscard]] DWORD InvokeWithPolicy(ExecutionDomain domain, Callback callback,
+        std::chrono::milliseconds timeout, InvocationTimeoutPolicy timeout_policy);
+#ifdef ABC_RUNTIME_BASIC_CALLBACKS
+    [[nodiscard]] DWORD Invoke(ExecutionDomain domain, Callback callback,
+        std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+        return InvokeWithPolicy(domain, std::move(callback), timeout, InvocationTimeoutPolicy::ReturnWhileRunning);
+    }
+#else
+    [[nodiscard]] DWORD Invoke(ExecutionDomain domain, Callback callback,
         std::chrono::milliseconds timeout = std::chrono::seconds(30),
-        InvocationTimeoutPolicy timeout_policy = InvocationTimeoutPolicy::ReturnWhileRunning);
+        InvocationTimeoutPolicy timeout_policy = InvocationTimeoutPolicy::ReturnWhileRunning) {
+        return InvokeWithPolicy(domain, std::move(callback), timeout, timeout_policy);
+    }
+#endif
 
     /* Waits until no invocation is in flight.
      *
@@ -169,6 +182,9 @@ public:
     [[nodiscard]] bool IsAccepting() const noexcept;
 
 private:
+    friend class RuntimeSession;
+    void PumpBeforeLifecycleCallback() noexcept;
+    void WaitForLifecycleWork(std::stop_token stop, std::chrono::milliseconds timeout) noexcept;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

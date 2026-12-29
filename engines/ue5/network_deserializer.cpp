@@ -139,7 +139,9 @@ enum class SequenceOrder : std::uint8_t {
     if ((maximum % 2U) == 0U && forward == maximum / 2U) {
         return SequenceOrder::Ambiguous;
     }
-    return forward < (maximum + 1U) / 2U
+    // The even midpoint was handled above. Do not round up by adding
+    // one to an exclusive maximum that may itself be UINT32_MAX.
+    return forward <= maximum / 2U
         ? SequenceOrder::Newer
         : SequenceOrder::Older;
 }

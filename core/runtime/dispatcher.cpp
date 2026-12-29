@@ -6,6 +6,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -26,62 +27,42 @@ const char* TaskStateName(TaskState state) noexcept {
 
 namespace {
 
+const std::string kInvocationOwner = ABC_SERVICE_ID("service-affinity");
+
 struct Task {
     TaskHandle handle;
-    std::string owner;
+    // A service invocation has no external owner. Even an empty external
+    // name is a distinct key for cancellation, generation changes and drains.
+    std::optional<std::string> owner;
     std::uint64_t generation{};
     TaskState state{TaskState::Queued};
     Dispatcher::Callback callback;
     std::exception_ptr failure;
     std::string failure_message;
-    bool cancellation_cleanup_pending{};
+    // A cancelled task stays alive while its capture is released outside the
+    // queue lock. Link the existing tasks, since shutdown cannot require an
+    // allocation for a temporary queue or callback array.
+    std::shared_ptr<Task> next_cancelled;
 };
 
 using TaskPtr = std::shared_ptr<Task>;
-using GenerationCounts = std::unordered_map<std::uint64_t, std::size_t>;
-using OwnerCounts = std::unordered_map<std::string, GenerationCounts>;
+struct GenerationActivity {
+    std::uint64_t generation{};
+    std::size_t count{};
+};
 
-std::size_t CountFor(
-    const OwnerCounts& counts, std::string_view owner, std::uint64_t generation) noexcept {
-    for (const auto& [stored_owner, generations] : counts) {
-        if (stored_owner != owner) continue;
-        const auto found = generations.find(generation);
-        return found == generations.end() ? 0 : found->second;
-    }
-    return 0;
-}
+// Drain receives a borrowed name. Look it up without allocating a string or
+// scanning the generations of unrelated plugins. A null owner is internal work.
+struct OwnerHash : std::hash<std::optional<std::string_view>> {
+    using is_transparent = void;
+};
 
-std::size_t CountAll(const OwnerCounts& values) noexcept {
-    std::size_t total{};
-    for (const auto& [owner, generations] : values) {
-        static_cast<void>(owner);
-        for (const auto& [generation, value] : generations) {
-            static_cast<void>(generation);
-            total += value;
-        }
-    }
-    return total;
-}
-
-void Decrement(OwnerCounts& counts, const Task& task) noexcept {
-    const auto owner = counts.find(task.owner);
-    assert(owner != counts.end());
-    if (owner == counts.end()) return;
-    const auto generation = owner->second.find(task.generation);
-    assert(generation != owner->second.end() && generation->second != 0);
-    if (generation == owner->second.end() || generation->second == 0) return;
-    --generation->second;
-}
-
-void Increment(OwnerCounts& counts, const Task& task) noexcept {
-    const auto owner = counts.find(task.owner);
-    assert(owner != counts.end());
-    if (owner == counts.end()) return;
-    const auto generation = owner->second.find(task.generation);
-    assert(generation != owner->second.end());
-    if (generation == owner->second.end()) return;
-    ++generation->second;
-}
+struct OwnerActivity {
+    std::optional<std::uint64_t> current;
+    // Both queued and running captures keep their generation alive until
+    // destruction finishes. Usually only one generation is active.
+    std::vector<GenerationActivity> active;
+};
 
 std::string CurrentExceptionMessage() noexcept {
     try {
@@ -101,9 +82,17 @@ std::string CurrentExceptionMessage() noexcept {
     }
 }
 
-struct CancelledCallback {
-    TaskPtr task;
-    Dispatcher::Callback callback;
+struct Cancellations {
+    TaskPtr first;
+    TaskPtr* tail{&first};
+    std::size_t count{};
+
+    void Take(const TaskPtr& task) noexcept {
+        task->state = TaskState::Cancelled;
+        *tail = task;
+        tail = &task->next_cancelled;
+        ++count;
+    }
 };
 
 }  // namespace
@@ -113,7 +102,7 @@ public:
     explicit Impl(DispatcherOptions options)
         : terminal_history_capacity_(options.terminal_history_capacity) {}
 
-    TaskHandle Post(std::string owner, std::uint64_t generation, Callback callback) {
+    TaskHandle Post(std::optional<std::string> owner, std::uint64_t generation, Callback callback) {
         auto task = std::make_shared<Task>();
         task->owner = std::move(owner);
         task->generation = generation;
@@ -124,36 +113,42 @@ public:
             std::scoped_lock lock(mutex_);
             task->handle = NextHandleLocked();
 
-            const auto current = current_generations_.find(task->owner);
-            stale = current != current_generations_.end() && current->second != generation;
-
-            auto& queued = queued_counts_[task->owner][generation];
-            static_cast<void>(in_flight_counts_[task->owner][generation]);
-
+            auto [owner_slot, inserted] = owners_.try_emplace(task->owner);
+            auto& activity = owner_slot->second;
+            stale = activity.current && *activity.current != generation;
             task->state = stale ? TaskState::Cancelled : TaskState::Queued;
-            tasks_.emplace(task->handle.value, task);
             try {
+                tasks_.emplace(task->handle.value, task);
+                auto member = std::ranges::find(
+                    activity.active, generation, &GenerationActivity::generation);
+                if (member == activity.active.end()) {
+                    activity.active.push_back({generation});
+                    member = std::prev(activity.active.end());
+                }
                 if (!stale) {
                     queue_.push_back(task);
                     queued_count_.fetch_add(1, std::memory_order_release);
                 }
+                ++member->count;
+                ++outstanding_;
+                ++pending_;
             } catch (...) {
                 tasks_.erase(task->handle.value);
+                if (inserted) owners_.erase(owner_slot);
+                else if (!activity.active.empty() && activity.active.back().count == 0)
+                    activity.active.pop_back();
                 throw;
             }
-            ++queued;
         }
 
-        condition_.notify_one();
+        // Drain waiters share this condition with the owner thread. Waking only
+        // a drain waiter can leave a queued invocation without a running pump.
+        condition_.notify_all();
 
         if (stale) {
             Callback discarded = std::move(task->callback);
             discarded = {};
-            {
-                std::scoped_lock lock(mutex_);
-                Decrement(queued_counts_, *task);
-                RecordTerminalLocked(task);
-            }
+            FinishCancellation(task);
             condition_.notify_all();
         }
         return task->handle;
@@ -169,83 +164,57 @@ public:
             task = found->second;
             task->state = TaskState::Cancelled;
             discarded = std::move(task->callback);
+            const auto remaining = queued_count_.fetch_sub(1, std::memory_order_release) - 1;
+            // A paused render thread may not pump for the lifetime of a
+            // plugin. Release cancelled entries without repeatedly moving a
+            // large live queue when handles are cancelled one at a time.
+            while (!queue_.empty() && queue_.front()->state == TaskState::Cancelled)
+                queue_.pop_front();
+            while (!queue_.empty() && queue_.back()->state == TaskState::Cancelled)
+                queue_.pop_back();
+            if (queue_.size() - remaining > remaining) {
+                std::erase_if(queue_, [](const TaskPtr& entry) {
+                    return entry->state == TaskState::Cancelled;
+                });
+            }
         }
 
         discarded = {};
-        {
-            std::scoped_lock lock(mutex_);
-            Decrement(queued_counts_, *task);
-            RecordTerminalLocked(task);
-        }
+        FinishCancellation(task);
         condition_.notify_all();
         return true;
     }
 
     std::size_t CancelPending() noexcept {
-        std::deque<TaskPtr> detached;
-        std::size_t cancelled{};
+        Cancellations cancelled;
         {
             std::scoped_lock lock(mutex_);
-            detached.swap(queue_);
+            for (const auto& task : queue_) {
+                if (task->state == TaskState::Queued) cancelled.Take(task);
+            }
+            queue_.clear();
             queued_count_.store(0, std::memory_order_release);
-            for (const auto& task : detached) {
-                if (task->state != TaskState::Queued) continue;
-                task->state = TaskState::Cancelled;
-                task->cancellation_cleanup_pending = true;
-                ++cancelled;
-            }
         }
-        for (const auto& task : detached) {
-            if (!task->cancellation_cleanup_pending) continue;
-            Callback discarded = std::move(task->callback);
-            discarded = {};
-            {
-                std::scoped_lock lock(mutex_);
-                task->cancellation_cleanup_pending = false;
-                Decrement(queued_counts_, *task);
-                RecordTerminalLocked(task);
-            }
-        }
-        if (cancelled != 0) condition_.notify_all();
-        return cancelled;
+        FinishCancellation(cancelled);
+        return cancelled.count;
     }
 
     std::size_t CancelPendingExcept(
-        std::string_view retained_owner, std::uint64_t retained_generation) {
-        std::vector<CancelledCallback> cancelled;
+        std::optional<std::string_view> retained_owner, std::uint64_t retained_generation) noexcept {
+        Cancellations cancelled;
         {
             std::scoped_lock lock(mutex_);
-            cancelled.reserve(queue_.size());
-            for (const auto& task : queue_) {
-                if (task->state != TaskState::Queued ||
-                    (task->owner == retained_owner &&
-                     task->generation == retained_generation)) {
-                    continue;
-                }
-                task->state = TaskState::Cancelled;
-                cancelled.push_back({task, std::move(task->callback)});
-            }
+            CancelMatchingLocked(cancelled, [&](const Task& task) {
+                return task.owner != retained_owner || task.generation != retained_generation;
+            });
         }
         FinishCancellation(cancelled);
-        return cancelled.size();
+        return cancelled.count;
     }
 
     bool DrainAll(std::chrono::milliseconds timeout) {
         std::unique_lock lock(mutex_);
-        const auto idle = [this] {
-            const auto count = [](const OwnerCounts& values) {
-                std::size_t total{};
-                for (const auto& [owner, generations] : values) {
-                    static_cast<void>(owner);
-                    for (const auto& [generation, value] : generations) {
-                        static_cast<void>(generation);
-                        total += value;
-                    }
-                }
-                return total;
-            };
-            return count(queued_counts_) == 0 && count(in_flight_counts_) == 0;
-        };
+        const auto idle = [this] { return outstanding_ == 0; };
         if (timeout == std::chrono::milliseconds::max()) {
             condition_.wait(lock, idle);
             return true;
@@ -254,38 +223,27 @@ public:
             lock, (std::max)(timeout, std::chrono::milliseconds::zero()), idle);
     }
 
-    std::size_t CancelOwnerGeneration(std::string_view owner, std::uint64_t generation) {
-        std::vector<CancelledCallback> cancelled;
+    std::size_t CancelOwnerGeneration(
+        std::optional<std::string_view> owner, std::uint64_t generation) noexcept {
+        Cancellations cancelled;
         {
             std::scoped_lock lock(mutex_);
-            cancelled.reserve(queue_.size());
-            for (const auto& task : queue_) {
-                if (task->state != TaskState::Queued || task->owner != owner ||
-                    task->generation != generation) {
-                    continue;
-                }
-                task->state = TaskState::Cancelled;
-                cancelled.push_back({task, std::move(task->callback)});
-            }
+            CancelMatchingLocked(cancelled, [&](const Task& task) {
+                return task.owner == owner && task.generation == generation;
+            });
         }
         FinishCancellation(cancelled);
-        return cancelled.size();
+        return cancelled.count;
     }
 
-    void SetGeneration(std::string owner, std::uint64_t generation) {
-        std::vector<CancelledCallback> cancelled;
+    void SetGeneration(std::optional<std::string> owner, std::uint64_t generation) {
+        Cancellations cancelled;
         {
             std::scoped_lock lock(mutex_);
-            cancelled.reserve(queue_.size());
-            current_generations_[owner] = generation;
-            for (const auto& task : queue_) {
-                if (task->state != TaskState::Queued || task->owner != owner ||
-                    task->generation == generation) {
-                    continue;
-                }
-                task->state = TaskState::Cancelled;
-                cancelled.push_back({task, std::move(task->callback)});
-            }
+            owners_[owner].current = generation;
+            CancelMatchingLocked(cancelled, [&](const Task& task) {
+                return task.owner == owner && task.generation != generation;
+            });
         }
         FinishCancellation(cancelled);
     }
@@ -296,8 +254,21 @@ public:
         std::chrono::milliseconds timeout) {
         std::unique_lock lock(mutex_);
         const auto drained = [&] {
-            return CountFor(queued_counts_, owner, generation) == 0 &&
-                CountFor(in_flight_counts_, owner, generation) == 0;
+            if (outstanding_ == 0) return true;
+            // Compare only active owners for short queues. Fall back to the generation
+            // table if any capture is running, being destroyed or waiting behind a cancelled entry.
+            if (outstanding_ <= 4 && queue_.size() == outstanding_ &&
+                queued_count_.load(std::memory_order_relaxed) == outstanding_) {
+                for (const auto& task : queue_) {
+                    if (task->generation == generation && task->owner == owner) return false;
+                }
+                return true;
+            }
+            const auto found = owners_.find(owner);
+            return found == owners_.end() || std::ranges::none_of(
+                found->second.active, [generation](const auto& entry) {
+                    return entry.generation == generation;
+                });
         };
         if (timeout == std::chrono::milliseconds::max()) {
             condition_.wait(lock, drained);
@@ -366,27 +337,21 @@ public:
 
                 task = queue_.front();
                 queue_.pop_front();
-                queued_count_.store(queue_.size(), std::memory_order_release);
-                const auto current = current_generations_.find(task->owner);
-                stale = current != current_generations_.end() &&
-                    current->second != task->generation;
+                queued_count_.fetch_sub(1, std::memory_order_release);
+                const auto& current_generation = owners_.find(task->owner)->second.current;
+                stale = current_generation && *current_generation != task->generation;
                 if (stale) {
                     task->state = TaskState::Cancelled;
                 } else {
                     task->state = TaskState::Running;
-                    Decrement(queued_counts_, *task);
-                    Increment(in_flight_counts_, *task);
+                    --pending_;
                 }
                 callback = std::move(task->callback);
             }
 
             if (stale) {
                 callback = {};
-                {
-                    std::scoped_lock lock(mutex_);
-                    Decrement(queued_counts_, *task);
-                    RecordTerminalLocked(task);
-                }
+                FinishCancellation(task);
                 condition_.notify_all();
                 continue;
             }
@@ -401,13 +366,14 @@ public:
             }
             callback = {};
 
+            TaskPtr expired;
             {
                 std::scoped_lock lock(mutex_);
                 task->failure = failure;
                 task->failure_message = std::move(failure_message);
                 task->state = failure ? TaskState::Failed : TaskState::Completed;
-                Decrement(in_flight_counts_, *task);
-                RecordTerminalLocked(task);
+                FinishActivityLocked(*task);
+                expired = RecordTerminalLocked(task);
             }
             condition_.notify_all();
             ++invoked;
@@ -415,16 +381,21 @@ public:
         return invoked;
     }
 
+    void WaitForWork(std::stop_token stop, std::chrono::milliseconds timeout) noexcept {
+        std::unique_lock lock(mutex_);
+        const auto ready = [this] { return queued_count_.load(std::memory_order_relaxed) != 0; };
+        if (timeout == std::chrono::milliseconds::max()) {
+            static_cast<void>(condition_.wait(lock, stop, ready));
+        } else {
+            static_cast<void>(condition_.wait_for(lock, stop, timeout, ready));
+        }
+    }
+
     void Run(std::stop_token stop_token) noexcept {
         BindToCurrentThread();
         while (!stop_token.stop_requested()) {
             static_cast<void>(Pump((std::numeric_limits<std::size_t>::max)()));
-            std::unique_lock lock(mutex_);
-            static_cast<void>(condition_.wait(lock, stop_token, [this] {
-                return std::ranges::any_of(queue_, [](const TaskPtr& task) {
-                    return task->state == TaskState::Queued;
-                });
-            }));
+            WaitForWork(stop_token, std::chrono::milliseconds::max());
         }
     }
 
@@ -434,7 +405,8 @@ public:
         if (found == tasks_.end()) return std::nullopt;
         const Task& task = *found->second;
         return TaskSnapshot{
-            task.handle, task.owner, task.generation, task.state, task.failure_message};
+            task.handle, task.owner ? *task.owner : kInvocationOwner,
+            task.generation, task.state, task.failure_message};
     }
 
     std::optional<TaskState> GetState(TaskHandle handle) const {
@@ -453,7 +425,7 @@ public:
                 if (task->state != TaskState::Failed) continue;
                 failures.push_back(TaskFailure{
                     task->handle,
-                    task->owner,
+                    task->owner ? *task->owner : kInvocationOwner,
                     task->generation,
                     task->failure_message,
                     task->failure});
@@ -472,7 +444,7 @@ public:
 
     std::size_t PendingCount() const noexcept {
         std::scoped_lock lock(mutex_);
-        return CountAll(queued_counts_);
+        return pending_;
     }
 
 private:
@@ -484,35 +456,69 @@ private:
         return result;
     }
 
-    void FinishCancellation(std::vector<CancelledCallback>& cancelled) noexcept {
-        for (auto& entry : cancelled) entry.callback = {};
-        {
-            std::scoped_lock lock(mutex_);
-            for (const auto& entry : cancelled) {
-                Decrement(queued_counts_, *entry.task);
-                RecordTerminalLocked(entry.task);
-            }
-        }
-        if (!cancelled.empty()) condition_.notify_all();
+    template <class Predicate>
+    void CancelMatchingLocked(Cancellations& cancelled, Predicate match) noexcept {
+        std::erase_if(queue_, [&](const TaskPtr& task) {
+            if (task->state == TaskState::Cancelled) return true;
+            if (!match(*task)) return false;
+            cancelled.Take(task);
+            return true;
+        });
+        queued_count_.store(queue_.size(), std::memory_order_release);
     }
 
-    void RecordTerminalLocked(const TaskPtr& task) noexcept {
+    void FinishActivityLocked(const Task& task) noexcept {
+        auto owner = owners_.find(task.owner);
+        auto& active = owner->second.active;
+        const auto member = std::ranges::find(active, task.generation, &GenerationActivity::generation);
+        if (--member->count == 0) active.erase(member);
+        if (active.empty() && !owner->second.current) owners_.erase(owner);
+        --outstanding_;
+    }
+
+    void FinishCancellation(const TaskPtr& task) noexcept {
+        TaskPtr expired;
+        std::scoped_lock lock(mutex_);
+        --pending_;
+        FinishActivityLocked(*task);
+        expired = RecordTerminalLocked(task);
+    }
+
+    void FinishCancellation(Cancellations& cancelled) noexcept {
+        if (!cancelled.first) return;
+        // Unlink iteratively. Evicted exception payloads may re-enter this
+        // dispatcher and must also be destroyed outside the queue lock.
+        while (cancelled.first) {
+            auto task = std::move(cancelled.first);
+            cancelled.first = std::move(task->next_cancelled);
+            task->callback = {};
+            FinishCancellation(task);
+        }
+        condition_.notify_all();
+    }
+
+    // Each insertion can evict one task. Keep it alive until the caller
+    // unlocks, since an exception payload can run user code on destruction.
+    [[nodiscard]] TaskPtr RecordTerminalLocked(const TaskPtr& task) noexcept {
         try {
             terminal_history_.push_back(task->handle.value);
         } catch (...) {
             tasks_.erase(task->handle.value);
-            return;
+            return {};
         }
-        while (terminal_history_.size() > terminal_history_capacity_) {
+        if (terminal_history_.size() > terminal_history_capacity_) {
             const std::uint64_t expired = terminal_history_.front();
             terminal_history_.pop_front();
             const auto found = tasks_.find(expired);
             if (found != tasks_.end() &&
                 found->second->state != TaskState::Queued &&
                 found->second->state != TaskState::Running) {
+                auto removed = std::move(found->second);
                 tasks_.erase(found);
+                return removed;
             }
         }
+        return {};
     }
 
     mutable std::mutex mutex_;
@@ -520,9 +526,9 @@ private:
     std::deque<TaskPtr> queue_;
     std::deque<std::uint64_t> terminal_history_;
     std::unordered_map<std::uint64_t, TaskPtr> tasks_;
-    std::unordered_map<std::string, std::uint64_t> current_generations_;
-    OwnerCounts queued_counts_;
-    OwnerCounts in_flight_counts_;
+    std::unordered_map<std::optional<std::string>, OwnerActivity, OwnerHash, std::equal_to<>> owners_;
+    std::size_t pending_{};
+    std::size_t outstanding_{};
     std::thread::id bound_thread_;
     std::atomic_bool bound_thread_set_{};
     std::atomic_size_t bound_thread_hash_{};
@@ -538,6 +544,18 @@ Dispatcher::~Dispatcher() = default;
 
 TaskHandle Dispatcher::Post(std::string owner, std::uint64_t generation, Callback callback) {
     return impl_->Post(std::move(owner), generation, std::move(callback));
+}
+
+TaskHandle Dispatcher::PostInvocation(Callback callback) {
+    return impl_->Post(std::nullopt, 0, std::move(callback));
+}
+
+void Dispatcher::CancelExternalPosts() noexcept {
+    impl_->CancelPendingExcept(std::nullopt, 0);
+}
+
+void Dispatcher::CancelInvocations() noexcept {
+    impl_->CancelOwnerGeneration(std::nullopt, 0);
 }
 
 bool Dispatcher::Cancel(TaskHandle handle) {
@@ -587,6 +605,10 @@ std::thread::id Dispatcher::BoundThread() const noexcept {
 
 std::size_t Dispatcher::Pump(std::size_t max_callbacks) noexcept {
     return impl_->Pump(max_callbacks);
+}
+
+void Dispatcher::WaitForWork(std::stop_token stop, std::chrono::milliseconds timeout) noexcept {
+    impl_->WaitForWork(stop, timeout);
 }
 
 void Dispatcher::Run(std::stop_token stop_token) noexcept {

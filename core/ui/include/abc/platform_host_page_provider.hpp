@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 ABC_NAMESPACE_BEGIN
 class PluginManager;
@@ -47,6 +48,18 @@ public:
     virtual void OnHostServicesPublished(PluginManager&) {}
     virtual void OnHostServicesRevoked(PluginManager&) {}
     virtual void DrawRuntimeDiagnostics(const PlatformHostPageContext&) {}
+    // The host has already sampled this frame, including an empty registry.
+    virtual EngineCompatibilitySnapshot CaptureFrameCompatibility(
+        std::vector<AvailableServiceVersion> services) {
+        return CaptureCompatibility(std::move(services));
+    }
+};
+
+class AdapterPlatformHostPageProvider : public IPlatformHostPageProvider {
+public:
+    // Standalone callers can still ask for the current registry with {}.
+    EngineCompatibilitySnapshot CaptureCompatibility(std::vector<AvailableServiceVersion> services) final;
+    EngineCompatibilitySnapshot CaptureFrameCompatibility(std::vector<AvailableServiceVersion> services) override = 0;
 };
 
 struct PlatformHostGameTickSource {

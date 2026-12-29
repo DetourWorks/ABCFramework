@@ -10,6 +10,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <new>
 #include <queue>
 #include <thread>
 #include <unordered_map>
@@ -200,9 +201,12 @@ public:
           worker_([this](const std::stop_token stop) { RunWorker(stop); }),
           timeout_worker_([this](const std::stop_token stop) { RunTimeouts(stop); }) {}
 
-    ~Impl() {
-        worker_.request_stop();
-        timeout_worker_.request_stop();
+    void Stop() noexcept {
+        {
+            std::scoped_lock lock(queue_mutex_, timeout_mutex_);
+            worker_.request_stop();
+            timeout_worker_.request_stop();
+        }
         queue_condition_.notify_all();
         timeout_condition_.notify_all();
         if (worker_.joinable()) worker_.join();
@@ -218,8 +222,8 @@ public:
         std::function<void()> callback) noexcept {
         try {
             if (affinity != abi::kIPC_AFFINITY_V1_CALLER &&
-                affinity != abi::kIPC_AFFINITY_V1_WORKER && external_post_) {
-                return external_post_(affinity, owner, generation, std::move(callback));
+                affinity != abi::kIPC_AFFINITY_V1_WORKER) {
+                return external_post_ && external_post_(affinity, owner, generation, std::move(callback));
             }
             {
                 std::scoped_lock lock(queue_mutex_);
@@ -235,23 +239,49 @@ public:
 
     void RemoveEndpoint(const std::shared_ptr<Endpoint>& endpoint) noexcept {
         if (!endpoint || !endpoint->active.exchange(false, std::memory_order_acq_rel)) return;
-        std::vector<std::pair<std::shared_ptr<PluginScope>, std::uint64_t>> dependants;
-        {
-            std::scoped_lock lock(mutex_);
-            const auto found = endpoints_.find(endpoint->id);
-            if (found != endpoints_.end() && found->second == endpoint) endpoints_.erase(found);
-            for (const auto& [token, subscription] : subscriptions_) {
-                if (subscription && subscription->endpoint == endpoint && subscription->owner.scope) {
-                    dependants.emplace_back(subscription->owner.scope, token);
+        std::unique_lock lock(mutex_);
+        const auto found = endpoints_.find(endpoint->id);
+        if (found != endpoints_.end() && found->second == endpoint) endpoints_.erase(found);
+
+        // Detach in bounded batches: shutdown must not allocate to revoke resources.
+        // Release runs the scope revokers, so it must stay outside the registry lock.
+        const auto detach = [&](auto& entries) {
+            std::array<std::pair<std::shared_ptr<PluginScope>, std::uint64_t>, 64> batch;
+            for (;;) {
+                std::size_t count = 0;
+                for (auto it = entries.begin(); it != entries.end() && count < batch.size();) {
+                    auto& state = it->second;
+                    if (state->endpoint != endpoint) {
+                        ++it;
+                        continue;
+                    }
+                    state->active.store(false, std::memory_order_release);
+                    batch[count++] = {state->owner.scope, it->first};
+                    it = entries.erase(it);
                 }
-            }
-            for (const auto& [token, pending] : pending_) {
-                if (pending && pending->endpoint == endpoint && pending->owner.scope) {
-                    dependants.emplace_back(pending->owner.scope, token);
+                if (!count) break;
+                lock.unlock();
+                for (std::size_t i = 0; i < count; ++i) {
+                    static_cast<void>(batch[i].first->Release(batch[i].second));
+                    batch[i].first.reset();
                 }
+                lock.lock();
+                if (count < batch.size()) break;
             }
-        }
-        for (const auto& [scope, token] : dependants) static_cast<void>(scope->Release(token));
+        };
+        detach(subscriptions_);
+        detach(pending_);
+    }
+
+    // Resolution precedes scope registration. Removal can finish between the two.
+    template<class Table, class State>
+    bool Attach(Table& entries, const std::shared_ptr<State>& state, std::uint64_t token) {
+        std::scoped_lock lock(mutex_);
+        if (!state->endpoint->active.load(std::memory_order_acquire) ||
+            !state->active.load(std::memory_order_acquire)) return false;
+        // Revocation reads the token under this same lock.
+        state->token = token;
+        return entries.emplace(token, state).second;
     }
 
     void RemovePending(const std::shared_ptr<Pending>& pending) noexcept {
@@ -282,6 +312,25 @@ public:
         }
     }
 
+    void CompletePending(const std::shared_ptr<Pending>& pending,
+                         const abi::StatusV1 status, const abi::ByteSpanV1 response,
+                         const bool timed_out = false) noexcept {
+        if (!pending->active.load(std::memory_order_acquire) ||
+            pending->completion_claimed.exchange(true, std::memory_order_acq_rel)) return;
+        if (timed_out) {
+            std::scoped_lock lock(mutex_);
+            ++pending->endpoint->timeouts;
+        }
+        auto lease = pending->owner.scope->AcquireCallback(pending->owner.scope->Generation());
+        if (lease && pending->active.load(std::memory_order_acquire)) {
+            try {
+                pending->completion(pending->completion_user,
+                    {pending->token, pending->owner.scope->Generation()}, status, response);
+            } catch (...) {}
+        }
+        static_cast<void>(pending->owner.scope->Release(pending->token));
+    }
+
     void ScheduleTimeout(
         const std::shared_ptr<Pending>& pending,
         const std::uint32_t timeout_milliseconds) noexcept {
@@ -296,6 +345,10 @@ public:
             }
             timeout_condition_.notify_one();
         } catch (...) {
+            // The dispatcher already accepted the request. Complete it exactly once
+            // even if the timeout queue cannot grow and the task never runs.
+            CompletePending(pending, Status(abi::kSTATUS_V1_FAILED, abi::kIPC_ERROR_V1_NONE,
+                "IPC timeout scheduling failed"), {});
         }
     }
 
@@ -303,7 +356,7 @@ public:
         const IpcPluginOwner& consumer,
         const abi::IpcEndpointSelectorV1* selector,
         const std::uint32_t mode,
-        abi::StatusV1& status) const {
+        abi::StatusV1& status) const noexcept try {
         if (consumer.scope == nullptr || selector == nullptr ||
             selector->struct_size < sizeof(*selector) || selector->endpoint_id.data == nullptr) {
             status = Status(abi::kSTATUS_V1_INVALID_ARGUMENT);
@@ -353,6 +406,9 @@ public:
         }
         status = Status(abi::kSTATUS_V1_OK);
         return endpoint;
+    } catch (...) {
+        status = Status(abi::kSTATUS_V1_FAILED);
+        return {};
     }
 
     abi::StatusV1 RunRequest(
@@ -363,11 +419,13 @@ public:
         const abi::MutableByteSpanV1 response,
         std::size_t* response_size) noexcept {
         if (!endpoint || !endpoint->handler) {
+            *response_size = 0;
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
                 abi::kIPC_ERROR_V1_MODE_UNAVAILABLE, "IPC request handler is unavailable");
         }
         auto lease = endpoint->owner.scope->AcquireCallback(endpoint->owner.scope->Generation());
         if (!lease || !endpoint->active.load(std::memory_order_acquire)) {
+            *response_size = 0;
             return Status(abi::kSTATUS_V1_CANCELLED,
                 abi::kIPC_ERROR_V1_STALE_GENERATION, "IPC provider generation is stale");
         }
@@ -378,9 +436,15 @@ public:
         const auto started = std::chrono::steady_clock::now();
         abi::StatusV1 result = Status(abi::kSTATUS_V1_FAILED);
         try {
+            *response_size = response.size;
             result = endpoint->handler(
                 endpoint->callback_user, &context, request, response, response_size);
+            // Only a null destination is a size query. A reply must otherwise fit.
+            if (result.code == abi::kSTATUS_V1_OK && response.data && *response_size > response.size) {
+                result = Status(abi::kSTATUS_V1_BUFFER_TOO_SMALL);
+            }
         } catch (...) {
+            *response_size = 0;
             result = Status(abi::kSTATUS_V1_FAILED, abi::kIPC_ERROR_V1_NONE,
                 "IPC provider callback failed");
         }
@@ -390,7 +454,12 @@ public:
             std::scoped_lock lock(mutex_);
             ++endpoint->calls;
             if (result.code != abi::kSTATUS_V1_OK) ++endpoint->failures;
-            endpoint->durations.push_back(milliseconds);
+            try {
+                endpoint->durations.push_back(milliseconds);
+            } catch (const std::bad_alloc&) {
+                // A missing timing sample must not discard a completed reply.
+                return result;
+            }
             if (endpoint->durations.size() > kMaximumMetricSamples) {
                 endpoint->durations.pop_front();
             }
@@ -465,27 +534,9 @@ private:
             timeouts_.pop();
             lock.unlock();
             const auto pending = entry.pending.lock();
-            if (pending && pending->request_id == entry.request_id &&
-                pending->active.load(std::memory_order_acquire) &&
-                !pending->completion_claimed.exchange(true, std::memory_order_acq_rel)) {
-                {
-                    std::scoped_lock metrics_lock(mutex_);
-                    ++pending->endpoint->timeouts;
-                }
-                auto lease = pending->owner.scope->AcquireCallback(
-                    pending->owner.scope->Generation());
-                if (lease && pending->active.load(std::memory_order_acquire)) {
-                    try {
-                        pending->completion(
-                            pending->completion_user,
-                            {pending->token, pending->owner.scope->Generation()},
-                            Status(abi::kSTATUS_V1_TIMEOUT, abi::kIPC_ERROR_V1_TIMEOUT,
-                                "IPC request timed out"),
-                            {});
-                    } catch (...) {
-                    }
-                }
-                static_cast<void>(pending->owner.scope->Release(pending->token));
+            if (pending && pending->request_id == entry.request_id) {
+                CompletePending(pending, Status(abi::kSTATUS_V1_TIMEOUT, abi::kIPC_ERROR_V1_TIMEOUT,
+                    "IPC request timed out"), {}, true);
             }
             lock.lock();
         }
@@ -506,7 +557,11 @@ private:
 };
 
 IpcRegistry::IpcRegistry(IpcPost post) : impl_(std::make_shared<Impl>(std::move(post))) {}
-IpcRegistry::~IpcRegistry() = default;
+IpcRegistry::~IpcRegistry() {
+    // Queued callbacks retain Impl. Join while the owning thread still holds
+    // its reference, so the final release cannot join the worker from itself.
+    impl_->Stop();
+}
 
 bool IpcRegistry::IsWorkerThread() const noexcept {
     return impl_ != nullptr && impl_->IsWorkerThread();
@@ -544,8 +599,9 @@ abi::StatusV1 IpcRegistry::RegisterEndpoint(
             !HashPresent(descriptor->event_schema))) {
         return Status(abi::kSTATUS_V1_INVALID_ARGUMENT);
     }
+    std::shared_ptr<Impl::Endpoint> state;
     try {
-        auto state = std::make_shared<Impl::Endpoint>();
+        state = std::make_shared<Impl::Endpoint>();
         state->owner = owner;
         state->id = std::string(id);
         state->major = descriptor->major_version;
@@ -563,12 +619,12 @@ abi::StatusV1 IpcRegistry::RegisterEndpoint(
         state->maximum_queue_depth = descriptor->maximum_queue_depth;
         state->handler = request_handler;
         state->callback_user = callback_user;
+        // An existing endpoint takes precedence even if the registering scope is stopping.
         {
             std::scoped_lock lock(impl_->mutex_);
             if (impl_->endpoints_.contains(state->id)) {
                 return Status(abi::kSTATUS_V1_CONFLICT,
-                    abi::kIPC_ERROR_V1_VERSION_MISMATCH,
-                    "IPC endpoint ID is already registered");
+                    abi::kIPC_ERROR_V1_VERSION_MISMATCH, "IPC endpoint ID is already registered");
             }
         }
         const std::weak_ptr<Impl> weak_impl = impl_;
@@ -581,18 +637,26 @@ abi::StatusV1 IpcRegistry::RegisterEndpoint(
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
                 abi::kIPC_ERROR_V1_STALE_GENERATION, "plugin scope is stopping");
         }
+        bool inserted{};
         {
             std::scoped_lock lock(impl_->mutex_);
-            if (!impl_->endpoints_.emplace(state->id, state).second) {
-                static_cast<void>(owner.scope->Release(state->token));
-                return Status(abi::kSTATUS_V1_CONFLICT,
-                    abi::kIPC_ERROR_V1_VERSION_MISMATCH,
-                    "IPC endpoint ID is already registered");
+            // The scope may already have revoked this registration before publication.
+            if (!state->active.load(std::memory_order_acquire)) {
+                return Status(abi::kSTATUS_V1_UNAVAILABLE,
+                    abi::kIPC_ERROR_V1_STALE_GENERATION, "IPC generation is stale");
             }
+            inserted = impl_->endpoints_.emplace(state->id, state).second;
+        }
+        // Releasing a token invokes RemoveEndpoint, which takes the registry lock.
+        if (!inserted) {
+            static_cast<void>(owner.scope->Release(state->token));
+            return Status(abi::kSTATUS_V1_CONFLICT,
+                abi::kIPC_ERROR_V1_VERSION_MISMATCH, "IPC endpoint ID is already registered");
         }
         *endpoint = {state->token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (state && state->token != 0) static_cast<void>(owner.scope->Release(state->token));
         return Status(abi::kSTATUS_V1_FAILED);
     }
 }
@@ -621,7 +685,7 @@ abi::StatusV1 IpcRegistry::Invoke(
     const abi::IpcEndpointSelectorV1* selector,
     const abi::ByteSpanV1 request,
     const abi::MutableByteSpanV1 response,
-    std::size_t* response_size) noexcept {
+    std::size_t* response_size) noexcept try {
     abi::StatusV1 resolved{};
     const auto endpoint = impl_->Resolve(owner, selector, abi::kIPC_MODE_V1_SYNC_REQUEST, resolved);
     if (!endpoint) return resolved;
@@ -635,8 +699,8 @@ abi::StatusV1 IpcRegistry::Invoke(
             abi::kIPC_ERROR_V1_MODE_UNAVAILABLE,
             "blocking IPC is forbidden on Game and Render domains");
     }
-    const std::string caller = owner.scope->Owner();
-    const std::string provider = endpoint->owner.scope->Owner();
+    const std::string& caller = owner.scope->Owner();
+    const std::string& provider = endpoint->owner.scope->Owner();
     if (endpoint->reentrancy == abi::kIPC_REENTRANCY_V1_REJECT &&
         !impl_->AddWaitEdge(caller, provider)) {
         return Status(abi::kSTATUS_V1_CONFLICT,
@@ -644,19 +708,34 @@ abi::StatusV1 IpcRegistry::Invoke(
     }
     struct EdgeGuard final {
         Impl* impl{};
-        std::string caller;
-        std::string provider;
+        const std::string& caller;
+        const std::string& provider;
         ~EdgeGuard() { if (impl) impl->RemoveWaitEdge(caller, provider); }
     } edge{endpoint->reentrancy == abi::kIPC_REENTRANCY_V1_REJECT ? impl_.get() : nullptr,
            caller, provider};
     const std::uint64_t request_id = impl_->next_request_id_.fetch_add(1);
+    // Publish only the successful reply, regardless of the provider's thread.
+    const auto publish = [&](abi::StatusV1 result, const std::uint8_t* data, std::size_t size) {
+        *response_size = size;
+        if (result.code == abi::kSTATUS_V1_OK && size != 0 && response.data) {
+            std::memcpy(response.data, data, size);
+        }
+        return result;
+    };
     if (endpoint->affinity == abi::kIPC_AFFINITY_V1_CALLER ||
         DomainForAffinity(endpoint->affinity) == calling_domain) {
-        return impl_->RunRequest(owner, endpoint, request_id, request, response, response_size);
+        if (!response.size) return impl_->RunRequest(owner, endpoint, request_id, request, response, response_size);
+        std::array<std::uint8_t, 256> local{};
+        std::vector<std::uint8_t> large;
+        if (response.size > local.size()) large.resize(response.size);
+        auto* data = large.empty() ? local.data() : large.data();
+        std::size_t size{};
+        const auto result = impl_->RunRequest(owner, endpoint, request_id, request, {data, response.size}, &size);
+        return publish(result, data, size);
     }
     const std::vector<std::uint8_t> bytes = CopySpan(request);
     auto response_bytes = std::make_shared<std::vector<std::uint8_t>>(response.size);
-    auto produced_size = std::make_shared<std::size_t>(response.size);
+    auto produced_size = std::make_shared<std::size_t>();
     auto promise = std::make_shared<std::promise<abi::StatusV1>>();
     std::future<abi::StatusV1> future = promise->get_future();
     const auto reservation = impl_->ReserveQueue(endpoint);
@@ -667,13 +746,21 @@ abi::StatusV1 IpcRegistry::Invoke(
     const bool posted = impl_->Post(
         endpoint->affinity, endpoint->owner.scope->Owner(),
         endpoint->owner.scope->Generation(),
-        [impl = impl_, owner, endpoint, request_id, bytes, response_bytes, produced_size, promise,
-         reservation] {
+        [impl = impl_, owner, endpoint, request_id, bytes, response_bytes, produced_size,
+         query = !response.data, waiter = std::weak_ptr{promise}, reservation] {
+            // Do not start a queued operation after its synchronous caller timed out.
+            const auto reply = waiter.lock();
+            if (!reply) {
+                reservation->Release();
+                return;
+            }
+            std::uint8_t empty{};
+            auto* data = response_bytes->empty() ? &empty : response_bytes->data();
             const auto result = impl->RunRequest(
                 owner, endpoint, request_id, {bytes.data(), bytes.size()},
-                {response_bytes->data(), response_bytes->size()}, produced_size.get());
+                {query ? nullptr : data, response_bytes->size()}, produced_size.get());
             reservation->Release();
-            promise->set_value(result);
+            reply->set_value(result);
         });
     if (!posted) {
         return Status(abi::kSTATUS_V1_UNAVAILABLE,
@@ -685,15 +772,15 @@ abi::StatusV1 IpcRegistry::Invoke(
             std::scoped_lock lock(impl_->mutex_);
             ++endpoint->timeouts;
         }
+        *response_size = 0;
         return Status(abi::kSTATUS_V1_TIMEOUT,
             abi::kIPC_ERROR_V1_TIMEOUT, "IPC request timed out");
     }
     const abi::StatusV1 result = future.get();
-    *response_size = *produced_size;
-    if (*produced_size <= response.size && *produced_size != 0) {
-        std::memcpy(response.data, response_bytes->data(), *produced_size);
-    }
-    return result;
+    return publish(result, response_bytes->data(), *produced_size);
+} catch (...) {
+    if (response_size) *response_size = 0;
+    return Status(abi::kSTATUS_V1_FAILED);
 }
 
 abi::StatusV1 IpcRegistry::InvokeAsync(
@@ -716,6 +803,7 @@ abi::StatusV1 IpcRegistry::InvokeAsync(
             abi::kIPC_ERROR_V1_QUEUE_FULL, "IPC endpoint queue is full");
     }
     std::shared_ptr<Impl::Pending> pending;
+    std::uint64_t token{};
     try {
         const std::vector<std::uint8_t> bytes = CopySpan(request);
         pending = std::make_shared<Impl::Pending>();
@@ -725,24 +813,26 @@ abi::StatusV1 IpcRegistry::InvokeAsync(
         pending->completion = completion;
         pending->completion_user = completion_user;
         const std::weak_ptr<Impl> weak_impl = impl_;
-        pending->token = owner.scope->Register(
+        token = owner.scope->Register(
             PluginResourceKind::Ipc, "ipc.pending:" + endpoint->id,
             [weak_impl, pending] {
                 if (const auto impl = weak_impl.lock()) impl->RemovePending(pending);
             });
-        if (pending->token == 0) {
+        if (token == 0) {
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
                 abi::kIPC_ERROR_V1_STALE_GENERATION, "plugin scope is stopping");
         }
-        {
-            std::scoped_lock lock(impl_->mutex_);
-            impl_->pending_.emplace(pending->token, pending);
+        if (!impl_->Attach(impl_->pending_, pending, token)) {
+            static_cast<void>(owner.scope->Release(token));
+            return Status(abi::kSTATUS_V1_UNAVAILABLE,
+                abi::kIPC_ERROR_V1_STALE_GENERATION, "IPC generation is stale");
         }
         const bool posted = impl_->Post(
             endpoint->affinity, endpoint->owner.scope->Owner(),
             endpoint->owner.scope->Generation(),
             [impl = impl_, pending, bytes, reservation] {
-                if (!pending->active.load(std::memory_order_acquire)) {
+                if (!pending->active.load(std::memory_order_acquire) ||
+                    pending->completion_claimed.load(std::memory_order_acquire)) {
                     reservation->Release();
                     return;
                 }
@@ -751,12 +841,14 @@ abi::StatusV1 IpcRegistry::InvokeAsync(
                 abi::StatusV1 status = Status(abi::kSTATUS_V1_FAILED);
                 try {
                     response.resize(pending->endpoint->maximum_response_bytes);
-                    response_size = response.size();
+                    std::uint8_t empty{};
                     status = impl->RunRequest(
                         pending->owner, pending->endpoint, pending->request_id,
-                        {bytes.data(), bytes.size()}, {response.data(), response.size()},
+                        {bytes.data(), bytes.size()}, {response.empty() ? &empty : response.data(), response.size()},
                         &response_size);
-                    if (response_size > response.size()) response_size = 0;
+                    if (status.code != abi::kSTATUS_V1_OK) {
+                        response_size = 0;
+                    }
                 } catch (...) {
                     status = Status(
                         abi::kSTATUS_V1_FAILED, abi::kIPC_ERROR_V1_NONE,
@@ -764,30 +856,19 @@ abi::StatusV1 IpcRegistry::InvokeAsync(
                 }
                 // Completion can immediately enqueue the next request at depth one.
                 reservation->Release();
-                auto consumer_lease = pending->owner.scope->AcquireCallback(
-                    pending->owner.scope->Generation());
-                if (consumer_lease && pending->active.load(std::memory_order_acquire) &&
-                    !pending->completion_claimed.exchange(true, std::memory_order_acq_rel)) {
-                    try {
-                        pending->completion(
-                            pending->completion_user,
-                            {pending->token, pending->owner.scope->Generation()}, status,
-                            {response.data(), response_size});
-                    } catch (...) {}
-                }
-                if (pending->owner.scope) static_cast<void>(pending->owner.scope->Release(pending->token));
+                impl->CompletePending(pending, status, {response.data(), response_size});
             });
         if (!posted) {
-            static_cast<void>(owner.scope->Release(pending->token));
+            static_cast<void>(owner.scope->Release(token));
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
                 abi::kIPC_ERROR_V1_MODE_UNAVAILABLE, "IPC affinity dispatcher is unavailable");
         }
         impl_->ScheduleTimeout(pending, endpoint->timeout_milliseconds);
-        *pending_call = {pending->token, owner.scope->Generation()};
+        *pending_call = {token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
-        if (pending && pending->token != 0 && owner.scope) {
-            static_cast<void>(owner.scope->Release(pending->token));
+        if (token != 0) {
+            static_cast<void>(owner.scope->Release(token));
         }
         return Status(abi::kSTATUS_V1_FAILED);
     }
@@ -822,29 +903,33 @@ abi::StatusV1 IpcRegistry::Subscribe(
     if (callback == nullptr || subscription == nullptr) {
         return Status(abi::kSTATUS_V1_INVALID_ARGUMENT);
     }
+    std::shared_ptr<Impl::Subscription> state;
+    std::uint64_t token{};
     try {
-        auto state = std::make_shared<Impl::Subscription>();
+        state = std::make_shared<Impl::Subscription>();
         state->owner = owner;
         state->endpoint = endpoint;
         state->callback = callback;
         state->callback_user = callback_user;
         const std::weak_ptr<Impl> weak_impl = impl_;
-        state->token = owner.scope->Register(
+        token = owner.scope->Register(
             PluginResourceKind::Ipc, "ipc.subscription:" + endpoint->id,
             [weak_impl, state] {
                 if (const auto impl = weak_impl.lock()) impl->RemoveSubscription(state);
             });
-        if (state->token == 0) {
+        if (token == 0) {
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
                 abi::kIPC_ERROR_V1_STALE_GENERATION, "plugin scope is stopping");
         }
-        {
-            std::scoped_lock lock(impl_->mutex_);
-            impl_->subscriptions_.emplace(state->token, state);
+        if (!impl_->Attach(impl_->subscriptions_, state, token)) {
+            static_cast<void>(owner.scope->Release(token));
+            return Status(abi::kSTATUS_V1_UNAVAILABLE,
+                abi::kIPC_ERROR_V1_STALE_GENERATION, "IPC generation is stale");
         }
-        *subscription = {state->token, owner.scope->Generation()};
+        *subscription = {token, owner.scope->Generation()};
         return Status(abi::kSTATUS_V1_OK);
     } catch (...) {
+        if (token != 0) static_cast<void>(owner.scope->Release(token));
         return Status(abi::kSTATUS_V1_FAILED);
     }
 }
@@ -869,7 +954,7 @@ abi::StatusV1 IpcRegistry::Unsubscribe(
 abi::StatusV1 IpcRegistry::Publish(
     const IpcPluginOwner& owner,
     const abi::GenerationHandleV1 endpoint_handle,
-    const abi::ByteSpanV1 event) noexcept {
+    const abi::ByteSpanV1 event) noexcept try {
     std::shared_ptr<Impl::Endpoint> endpoint;
     std::vector<std::shared_ptr<Impl::Subscription>> subscribers;
     {
@@ -910,14 +995,16 @@ abi::StatusV1 IpcRegistry::Publish(
             [impl = impl_, endpoint, subscriber, bytes, reservation] {
                 auto lease = subscriber->owner.scope->AcquireCallback(
                     subscriber->owner.scope->Generation());
-                if (!lease || !endpoint->active.load(std::memory_order_acquire) ||
-                    !subscriber->active.load(std::memory_order_acquire)) return;
-                try {
-                    subscriber->callback(
-                        subscriber->callback_user,
-                        {endpoint->id.data(), endpoint->id.size()},
-                        {bytes.data(), bytes.size()});
-                } catch (...) {}
+                if (lease && endpoint->active.load(std::memory_order_acquire) &&
+                    subscriber->active.load(std::memory_order_acquire)) {
+                    try {
+                        subscriber->callback(
+                            subscriber->callback_user,
+                            {endpoint->id.data(), endpoint->id.size()},
+                            {bytes.data(), bytes.size()});
+                    } catch (...) {}
+                }
+                reservation->Release();
             });
         if (!posted) {
             return Status(abi::kSTATUS_V1_UNAVAILABLE,
@@ -929,6 +1016,8 @@ abi::StatusV1 IpcRegistry::Publish(
         ++endpoint->events;
     }
     return Status(abi::kSTATUS_V1_OK);
+} catch (...) {
+    return Status(abi::kSTATUS_V1_FAILED);
 }
 
 IpcDiagnostics IpcRegistry::Snapshot() const noexcept {

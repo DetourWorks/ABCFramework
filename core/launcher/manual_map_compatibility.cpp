@@ -1143,6 +1143,179 @@ bool IsCurrentProcessElevated() noexcept {
         elevation.TokenIsElevated != 0;
 }
 
+// The official launcher keeps the game's shader cache off non-ASCII profile
+// paths.  Direct launches need the same TEMP/TMP override for the game only.
+bool HasNonAscii(std::wstring_view text) noexcept {
+    for (const wchar_t character : text) {
+        if (static_cast<std::uint32_t>(character) > 0x7f) return true;
+    }
+    return false;
+}
+
+std::wstring EnvironmentValue(const wchar_t* name) {
+    const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+    if (required == 0) return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), required);
+    if (length == 0 || length >= required) return {};
+    value.resize(length);
+    return value;
+}
+
+std::wstring_view EnvironmentName(const std::wstring_view entry) noexcept {
+    const std::size_t separator = entry.find(L'=', entry.starts_with(L'=') ? 1 : 0);
+    return separator == std::wstring_view::npos ? entry : entry.substr(0, separator);
+}
+
+bool BuildLaunchEnvironment(
+    const std::filesystem::path& temp_directory,
+    std::vector<wchar_t>& block, DWORD& error) noexcept {
+    block.clear();
+    error = ERROR_SUCCESS;
+    struct EnvironmentStrings final {
+        EnvironmentStrings() : value(GetEnvironmentStringsW()) {}
+        ~EnvironmentStrings() {
+            if (value != nullptr) FreeEnvironmentStringsW(value);
+        }
+        EnvironmentStrings(const EnvironmentStrings&) = delete;
+        EnvironmentStrings& operator=(const EnvironmentStrings&) = delete;
+        LPWCH value;
+    } source;
+    if (source.value == nullptr) {
+        error = GetLastError();
+        return false;
+    }
+
+    std::vector<std::wstring> entries;
+    try {
+        for (const wchar_t* cursor = source.value; *cursor != L'\0';) {
+            std::wstring entry(cursor);
+            cursor += entry.size() + 1;
+            const std::wstring name = Fold(std::wstring(EnvironmentName(entry)));
+            if (name == L"temp" || name == L"tmp") continue;
+            entries.push_back(std::move(entry));
+        }
+
+        const std::wstring value = temp_directory.wstring();
+        entries.push_back(L"TEMP=" + value);
+        entries.push_back(L"TMP=" + value);
+        std::sort(entries.begin(), entries.end(),
+            [](const std::wstring& left, const std::wstring& right) {
+                const std::wstring_view left_name = EnvironmentName(left);
+                const std::wstring_view right_name = EnvironmentName(right);
+                const int order = CompareStringOrdinal(
+                    left_name.data(), static_cast<int>(left_name.size()),
+                    right_name.data(), static_cast<int>(right_name.size()), TRUE);
+                if (order == CSTR_LESS_THAN) return true;
+                if (order == CSTR_GREATER_THAN) return false;
+                return CompareStringOrdinal(
+                           left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+            });
+
+        std::size_t characters{};
+        for (const auto& entry : entries) characters += entry.size() + 1;
+        block.reserve(characters + 1);
+        for (const auto& entry : entries) {
+            block.insert(block.end(), entry.begin(), entry.end());
+            block.push_back(L'\0');
+        }
+        block.push_back(L'\0');
+        return true;
+    } catch (...) {
+        block.clear();
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+}
+
+// Prefer the official launcher's location, then fall back to shared ASCII
+// directories when the current token cannot create or write the preferred one.
+std::vector<std::filesystem::path> LaunchTempCandidates() {
+    std::vector<std::filesystem::path> candidates;
+    wchar_t windows_directory[MAX_PATH]{};
+    const UINT windows_length = GetWindowsDirectoryW(
+        windows_directory, static_cast<UINT>(std::size(windows_directory)));
+    if (windows_length != 0 && windows_length < std::size(windows_directory)) {
+        const std::filesystem::path system_root =
+            std::filesystem::path(windows_directory).root_path();
+        if (!system_root.empty() && !HasNonAscii(system_root.wstring())) {
+            candidates.push_back(system_root / L"Temp" / L"AzurPromilia");
+        }
+    }
+    const auto add_candidate = [&](const wchar_t* variable, const wchar_t* suffix) {
+        const std::wstring base = EnvironmentValue(variable);
+        if (base.empty()) return;
+        std::filesystem::path candidate = std::filesystem::path(base) / suffix;
+        if (candidate.is_absolute() && !HasNonAscii(candidate.wstring())) {
+            candidates.push_back(std::move(candidate));
+        }
+    };
+    add_candidate(L"ALLUSERSPROFILE", L"AzurPromilia\\Temp");
+    add_candidate(L"PUBLIC", L"Temp\\AzurPromilia");
+    return candidates;
+}
+
+bool PrepareLaunchTempDirectory(
+    const std::filesystem::path& directory, DWORD& error) {
+    error = ERROR_SUCCESS;
+    std::error_code create_error;
+    std::filesystem::create_directories(directory, create_error);
+    if (create_error) {
+        error = static_cast<DWORD>(create_error.value());
+        return false;
+    }
+
+    // GetTempFileNameW creates a file, so success also proves the effective
+    // token can write to the directory.  Remove the probe immediately.
+    wchar_t probe_path[MAX_PATH]{};
+    if (GetTempFileNameW(directory.c_str(), L"Cab", 0, probe_path) == 0) {
+        error = GetLastError();
+        return false;
+    }
+    if (DeleteFileW(probe_path) == FALSE) {
+        error = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool PrepareDirectGameEnvironment(
+    std::vector<wchar_t>& environment, DWORD& error, std::string& failure) {
+    environment.clear();
+    failure.clear();
+    error = ERROR_SUCCESS;
+    const std::wstring username = EnvironmentValue(L"USERNAME");
+    const std::wstring temp = EnvironmentValue(L"TEMP");
+    const std::wstring tmp = EnvironmentValue(L"TMP");
+    // A non-ASCII USERNAME alone does not affect the shader cache location when
+    // TEMP/TMP already point at ASCII directories.
+    if (!HasNonAscii(temp) && !HasNonAscii(tmp) &&
+        !(temp.empty() && tmp.empty() && HasNonAscii(username))) {
+        return true;
+    }
+
+    std::filesystem::path safe_temp;
+    DWORD candidate_error = ERROR_PATH_NOT_FOUND;
+    for (const auto& candidate : LaunchTempCandidates()) {
+        DWORD current_error{};
+        if (PrepareLaunchTempDirectory(candidate, current_error)) {
+            safe_temp = candidate;
+            break;
+        }
+        if (current_error != ERROR_SUCCESS) candidate_error = current_error;
+    }
+    if (safe_temp.empty()) {
+        error = candidate_error;
+        failure = "no writable ASCII-safe game temp directory is available";
+        return false;
+    }
+    if (!BuildLaunchEnvironment(safe_temp, environment, error)) {
+        failure = "ASCII-safe game environment could not be constructed";
+        return false;
+    }
+    return true;
+}
+
 class TaskLaunchSession final {
 public:
     TaskLaunchSession() = default;
@@ -1316,17 +1489,24 @@ bool LaunchProcessForCapture(
     DWORD creation_flags,
     const wchar_t* working_directory,
     PROCESS_INFORMATION& created,
-    TaskLaunchSession& task_session) noexcept {
-    if (creation_flags == 0 &&
+    TaskLaunchSession& task_session,
+    const bool use_task_scheduler,
+    wchar_t* environment) noexcept {
+    // A scheduled task action cannot carry an explicit environment block, so
+    // the non-ASCII direct-launch path falls back to CreateProcessW.
+    if (use_task_scheduler && environment == nullptr && creation_flags == 0 &&
         task_session.Launch(application_name, arguments.c_str(), working_directory)) {
         return true;
     }
     try {
         std::wstring mutable_command = command_line;
         STARTUPINFOW startup{.cb = sizeof(startup)};
+        const DWORD environment_flags =
+            environment == nullptr ? 0 : CREATE_UNICODE_ENVIRONMENT;
         return CreateProcessW(
             application_name, mutable_command.data(), nullptr, nullptr, FALSE,
-            creation_flags, nullptr, working_directory, &startup, &created) != FALSE;
+            creation_flags | environment_flags, environment, working_directory,
+            &startup, &created) != FALSE;
     } catch (...) {
         SetLastError(ERROR_OUTOFMEMORY);
         return false;
@@ -2291,14 +2471,31 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
 
         if (stop.stop_requested()) return cancelled();
         const std::wstring requested_target = Fold(options.target_executable_name);
+        const bool direct_launch = Fold(launcher.filename().wstring()) == requested_target;
         DWORD launcher_cleanup_error{};
-        if (Fold(launcher.filename().wstring()) != requested_target &&
+        if (!direct_launch &&
             !TerminateExistingLauncherProcesses(
                 launcher.parent_path(), launcher_cleanup_error)) {
             result.mapping = Failure(
                 ManualMapError::ProcessControlFailure, launcher_cleanup_error,
                 "existing official launcher processes could not be enumerated before launch");
             return result;
+        }
+
+        std::vector<wchar_t> launch_environment;
+        // Only direct launches skip the official launcher's TEMP/TMP setup.
+        if (direct_launch) {
+            DWORD environment_error{};
+            std::string environment_failure;
+            if (!PrepareDirectGameEnvironment(
+                    launch_environment, environment_error, environment_failure)) {
+                result.mapping = Failure(
+                    ManualMapError::ProcessLaunchFailure,
+                    environment_error != ERROR_SUCCESS
+                        ? environment_error : ERROR_GEN_FAILURE,
+                    environment_failure);
+                return result;
+            }
         }
 
         // Debugger and Job membership both alter launcher-visible process state.
@@ -2319,19 +2516,12 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         constexpr DWORD incompatible_flags =
             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED;
         if (stop.stop_requested()) return cancelled();
-        bool launched{};
-        if (options.manual_map.compatibility_mode) {
-            STARTUPINFOW startup{.cb = sizeof(startup)};
-            launched = CreateProcessW(
-                launcher.c_str(), command_line.data(), nullptr, nullptr, FALSE,
-                options.creation_flags & ~incompatible_flags,
-                nullptr, working_directory.c_str(), &startup, &created) != FALSE;
-        } else {
-            launched = LaunchProcessForCapture(
-                launcher.c_str(), options.launcher_arguments, command_line,
-                options.creation_flags & ~incompatible_flags,
-                working_directory.c_str(), created, task_session);
-        }
+        const bool launched = LaunchProcessForCapture(
+            launcher.c_str(), options.launcher_arguments, command_line,
+            options.creation_flags & ~incompatible_flags,
+            working_directory.c_str(), created, task_session,
+            !options.manual_map.compatibility_mode,
+            launch_environment.empty() ? nullptr : launch_environment.data());
         if (!launched) {
             const DWORD launch_error = GetLastError();
             result.mapping = Failure(

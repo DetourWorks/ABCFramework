@@ -43,6 +43,16 @@ struct AhudProxyState final {
     std::uint64_t next_handle_id{1};
 };
 
+#if ABC_SDK_HAS_MODS
+struct ModsReload final {
+    const abi::ModsServiceV1* provider{};
+    void* owner{};
+    abi::GenerationHandleV1 token{};
+    std::uint64_t ledger{};
+    std::uint32_t finish_code{abi::kSTATUS_V1_FAILED};
+};
+#endif
+
 struct GenerationContext final {
     abc::PluginExtensionOwner owner;
     std::shared_ptr<AhudProxyState> ahud_state = std::make_shared<AhudProxyState>();
@@ -50,8 +60,7 @@ struct GenerationContext final {
 #if ABC_SDK_HAS_MODS
     abi::ModsServiceV1 mods{};
     std::mutex mods_reload_mutex;
-    abi::GenerationHandleV1 mods_reload{};
-    std::uint64_t mods_reload_ledger{};
+    std::shared_ptr<ModsReload> mods_reload;
 #endif
 };
 
@@ -274,7 +283,19 @@ abi::StatusV1 ABC_CALL UnsubscribeAhudV1(
 const abi::ModsServiceV1* QueryModsProvider() noexcept {
     const auto* table = static_cast<const abi::ModsServiceV1*>(abc::ProcessAdapterServices().Query(
         abi::kMODS_SERVICE_V1_ID, abi::kMODS_SERVICE_V1_VERSION));
-    return table && table->struct_size >= offsetof(abi::ModsServiceV1, synchronize) + sizeof(table->synchronize) ? table : nullptr;
+    return table && table->struct_size >= offsetof(abi::ModsServiceV1, synchronize) + sizeof(table->synchronize) &&
+        table->service_version >= abi::kMODS_SERVICE_V1_VERSION && table->compatibility_mode &&
+        table->enumerate && table->set_enabled && table->assets && table->synchronize ? table : nullptr;
+}
+
+bool HasReloadApi(const abi::ModsServiceV1* table) noexcept {
+    return table && table->struct_size >= sizeof(*table) && table->prepare_world_reload &&
+        table->commit_world_reload && table->finish_world_reload;
+}
+
+const abi::ModsServiceV1* ReloadProvider(const ModsReload& reload) noexcept {
+    const auto* current = QueryModsProvider();
+    return current == reload.provider && HasReloadApi(current) && current->user == reload.owner ? current : nullptr;
 }
 template<class Callback>
 abi::StatusV1 InvokeModsService(void* user, Callback&& callback, bool worker_only = false) noexcept {
@@ -294,7 +315,7 @@ uint32_t ABC_CALL ModsModeV1(void* user) noexcept try {
     uint32_t mode = 1;
     static_cast<void>(InvokeScopedPlatform(user, [&](GenerationContext&) {
         const auto* provider = QueryModsProvider();
-        if (provider && provider->compatibility_mode) mode = provider->compatibility_mode(provider->user);
+        if (provider) mode = provider->compatibility_mode(provider->user);
         return StatusV1(abi::kSTATUS_V1_OK);
     }));
     return mode;
@@ -317,64 +338,82 @@ abi::StatusV1 ABC_CALL ModsPrepareWorldReloadV1(void* user, abi::ModAssetVisitor
     if (!visitor || !transaction) return StatusV1(abi::kSTATUS_V1_INVALID_ARGUMENT);
     *transaction = {};
     return InvokeModsService(user, [&](const auto& provider) {
+        if (!HasReloadApi(&provider)) return StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
         auto& context = *static_cast<GenerationContext*>(user);
+        auto reload = std::make_shared<ModsReload>();
+        reload->provider = &provider;
+        reload->owner = provider.user;
         {
+            // Reserve the slot before the provider calls the synchronous visitor.
+            // The visitor may re-enter the service. No mutex is held during callbacks.
             std::scoped_lock lock(context.mods_reload_mutex);
-            if (context.mods_reload.id) return StatusV1(abi::kSTATUS_V1_CONFLICT);
+            if (context.mods_reload) return StatusV1(abi::kSTATUS_V1_CONFLICT);
+            context.mods_reload = reload;
         }
-        if (provider.struct_size < sizeof(provider) || !provider.prepare_world_reload || !provider.commit_world_reload || !provider.finish_world_reload)
-            return StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
-        abi::GenerationHandleV1 token{};
-        const auto status = provider.prepare_world_reload(provider.user, visitor, visitor_user, &token);
+        struct Reservation {
+            GenerationContext& context;
+            bool published{};
+            ~Reservation() {
+                if (published) return;
+                std::scoped_lock lock(context.mods_reload_mutex);
+                context.mods_reload.reset();
+            }
+        } reservation{context};
+        const auto status = provider.prepare_world_reload(provider.user, visitor, visitor_user, &reload->token);
         if (status.code) return status;
+        if (!reload->token.id) return StatusV1(abi::kSTATUS_V1_FAILED, "invalid mod reload handle");
+        const auto finish = [reload] {
+            const auto* current = ReloadProvider(*reload);
+            reload->finish_code = current ? current->finish_world_reload(current->user, reload->token).code
+                                          : abi::kSTATUS_V1_UNAVAILABLE;
+        };
         std::uint64_t ledger{};
         try {
-            ledger = context.owner.scope->Register(abc::PluginResourceKind::Task, "mod-world-reload",
-                [owner = provider.user, token] {
-                    const auto* current = QueryModsProvider();
-                    if (current && current->struct_size >= sizeof(*current) && current->user == owner && current->finish_world_reload)
-                        static_cast<void>(current->finish_world_reload(current->user, token));
-                });
+            ledger = context.owner.scope->Register(abc::PluginResourceKind::Task, "mod-world-reload", finish);
         } catch (...) {
-            static_cast<void>(provider.finish_world_reload(provider.user, token));
+            finish();
             throw;
         }
         if (!ledger) {
-            static_cast<void>(provider.finish_world_reload(provider.user, token));
+            finish();
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
         }
         {
             std::scoped_lock lock(context.mods_reload_mutex);
-            context.mods_reload = token; context.mods_reload_ledger = ledger;
+            reload->ledger = ledger;
+            reservation.published = true;
         }
-        *transaction = token;
+        // Provider-local token sequences restart when a service is replaced.
+        *transaction = {ledger, context.owner.generation};
         return StatusV1(abi::kSTATUS_V1_OK);
     }, true);
 } catch (...) { return StatusV1(abi::kSTATUS_V1_FAILED, "product service callback failed"); }
 
+std::shared_ptr<ModsReload> FindReload(GenerationContext& context,
+    abi::GenerationHandleV1 transaction, bool remove) {
+    std::scoped_lock lock(context.mods_reload_mutex);
+    if (!transaction.id || transaction.generation != context.owner.generation ||
+        !context.mods_reload || transaction.id != context.mods_reload->ledger) return {};
+    return remove ? std::exchange(context.mods_reload, {}) : context.mods_reload;
+}
+
 abi::StatusV1 ABC_CALL ModsCommitWorldReloadV1(void* user, abi::GenerationHandleV1 transaction) noexcept try {
     return InvokeScopedPlatform(user, [&](GenerationContext& context) {
-        {
-            std::scoped_lock lock(context.mods_reload_mutex);
-            if (context.mods_reload.id != transaction.id || context.mods_reload.generation != transaction.generation || !transaction.id)
-                return StatusV1(abi::kSTATUS_V1_NOT_FOUND);
-        }
-        const auto* provider = QueryModsProvider();
-        return provider && provider->struct_size >= sizeof(*provider) && provider->commit_world_reload ? provider->commit_world_reload(provider->user, transaction) :
-            StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
+        const auto reload = FindReload(context, transaction, false);
+        if (!reload) return StatusV1(abi::kSTATUS_V1_NOT_FOUND);
+        const auto* provider = ReloadProvider(*reload);
+        // The provider checks the actual game-thread identity, including native
+        // callbacks outside the plugin manager's logging domain.
+        return provider ? provider->commit_world_reload(provider->user, reload->token)
+                        : StatusV1(abi::kSTATUS_V1_UNAVAILABLE);
     });
 } catch (...) { return StatusV1(abi::kSTATUS_V1_FAILED, "product service callback failed"); }
 
 abi::StatusV1 ABC_CALL ModsFinishWorldReloadV1(void* user, abi::GenerationHandleV1 transaction) noexcept try {
     return InvokeScopedPlatform(user, [&](GenerationContext& context) {
-        std::uint64_t ledger{};
-        {
-            std::scoped_lock lock(context.mods_reload_mutex);
-            if (context.mods_reload.id != transaction.id || context.mods_reload.generation != transaction.generation || !transaction.id)
-                return StatusV1(abi::kSTATUS_V1_NOT_FOUND);
-            context.mods_reload = {}; ledger = std::exchange(context.mods_reload_ledger, 0);
-        }
-        return context.owner.scope->Release(ledger) ? StatusV1(abi::kSTATUS_V1_OK) : StatusV1(abi::kSTATUS_V1_NOT_FOUND);
+        const auto reload = FindReload(context, transaction, true);
+        if (!reload || !context.owner.scope->Release(reload->ledger)) return StatusV1(abi::kSTATUS_V1_NOT_FOUND);
+        return StatusV1(reload->finish_code);
     });
 } catch (...) { return StatusV1(abi::kSTATUS_V1_FAILED, "product service callback failed"); }
 

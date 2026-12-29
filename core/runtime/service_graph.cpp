@@ -1,5 +1,6 @@
 #include <abc/brand_config.hpp>
 #include "abc/service_graph.hpp"
+#include "service_wait_pump.hpp"
 #include "abc/thread_local_value.hpp"
 
 #include <algorithm>
@@ -230,7 +231,11 @@ public:
             std::scoped_lock lock(mutex_);
             built_ = false;
             last_error_ = error;
-            failures_.push_back({{}, error, {}});
+            try {
+                failures_.push_back({{}, error, {}});
+            } catch (const std::bad_alloc&) {
+                // A failed graph build may already have exhausted the heap.
+            }
             return error;
         }
     }
@@ -425,23 +430,45 @@ private:
         Impl& owner_;
     };
 
+    using LifecyclePump = std::reference_wrapper<const detail::ServiceWaitPump>;
+
+    // Each signal belongs to one wait condition. Publish it under the same
+    // lock as the predicate, so completion between unlocking and sleeping
+    // wakes the owner even when no further dispatcher work is queued.
+    template<class Ready>
+    static void WaitUntil(std::unique_lock<std::mutex>& lock, const WaitPump& poll,
+        std::condition_variable& condition, std::stop_source& wake, Ready ready) {
+        if (!poll) {
+            condition.wait(lock, ready);
+            return;
+        }
+        const auto* owner = poll.target<LifecyclePump>();
+        while (!ready()) {
+            if (owner && !wake.stop_possible()) {
+                try {
+                    wake = std::stop_source{};
+                } catch (const std::bad_alloc&) {
+                    // A failed allocation must not strand an active service.
+                    owner = nullptr;
+                }
+            }
+            const auto done = wake.get_token();
+            lock.unlock();
+            if (owner) owner->get().pump(done);
+            else poll();
+            lock.lock();
+            if (!owner) condition.wait_for(lock, std::chrono::milliseconds(1), ready);
+        }
+    }
+
     DWORD BeginOperation(const WaitPump& wait_pump = {}) noexcept {
         try {
             if (g_service_callback_owner.Get() == this) return ERROR_BUSY;
             std::unique_lock lock(mutex_);
             const std::thread::id current_thread = std::this_thread::get_id();
             if (operation_active_ && operation_thread_ == current_thread) return ERROR_BUSY;
-            while (operation_active_) {
-                if (wait_pump) {
-                    lock.unlock();
-                    wait_pump();
-                    lock.lock();
-                    operation_condition_.wait_for(lock, std::chrono::milliseconds(1),
-                        [this] { return !operation_active_; });
-                } else {
-                    operation_condition_.wait(lock, [this] { return !operation_active_; });
-                }
-            }
+            WaitUntil(lock, wait_pump, operation_condition_, operation_wake_,
+                [this] { return !operation_active_; });
             operation_active_ = true;
             operation_thread_ = current_thread;
             return ERROR_SUCCESS;
@@ -451,11 +478,14 @@ private:
     }
 
     void EndOperation() noexcept {
+        std::stop_source wake{std::nostopstate};
         {
             std::scoped_lock lock(mutex_);
             operation_active_ = false;
             operation_thread_ = {};
+            wake.swap(operation_wake_);
         }
+        wake.request_stop();
         operation_condition_.notify_all();
     }
 
@@ -595,17 +625,27 @@ private:
                 return selection_error;
             }
 
+            // RuntimeSession is already on Lifecycle. Blocking services with
+            // explicit affinity dispatch through the same executors either way.
+            // Keep the coordinator for async work and unconstrained callbacks
+            // that may themselves be waiting for the Lifecycle thread.
+            if (wait_pump.target<LifecyclePump>() && CanStartOnLifecycle(selected)) {
+                OperationEnd operation_end(*this);
+                RunStartup(std::move(selected), external_stop_token);
+                std::scoped_lock lock(mutex_);
+                return blocking_startup_error_;
+            }
+
             try {
-                std::scoped_lock thread_lock(startup_thread_mutex_);
+                // Publish the worker and the operation owner together. A failing
+                // wait pump can return before the worker gets its first timeslice.
+                std::scoped_lock thread_lock(startup_thread_mutex_, mutex_);
                 startup_thread_ = std::thread(
                     [this, selected = std::move(selected), external_stop_token]() mutable {
-                        {
-                            std::scoped_lock lock(mutex_);
-                            operation_thread_ = std::this_thread::get_id();
-                        }
                         RunStartup(std::move(selected), external_stop_token);
                         EndOperation();
                     });
+                operation_thread_ = startup_thread_.get_id();
                 operation_transferred = true;
             } catch (...) {
                 const DWORD error = ExceptionError();
@@ -618,16 +658,7 @@ private:
             const auto completed = [this] {
                 return blocking_startup_complete_ || async_startup_complete_;
             };
-            while (!completed()) {
-                if (wait_pump) {
-                    lock.unlock();
-                    wait_pump();
-                    lock.lock();
-                    startup_condition_.wait_for(lock, std::chrono::milliseconds(1), completed);
-                } else {
-                    startup_condition_.wait(lock, completed);
-                }
-            }
+            WaitUntil(lock, wait_pump, startup_condition_, startup_wake_, completed);
             return blocking_startup_complete_
                 ? blocking_startup_error_
                 : async_startup_error_;
@@ -641,6 +672,18 @@ private:
             }
             return error;
         }
+    }
+
+    bool CanStartOnLifecycle(const std::vector<bool>& selected) const noexcept {
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            if (!selected[i]) continue;
+            const auto& service = nodes_[i].descriptor;
+            if (service.lifetime == ServiceLifetime::Provided) continue;
+            if (service.startup == ServiceStartup::Async || service.affinity == ServiceAffinity::Any) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void RunStartup(
@@ -737,11 +780,9 @@ private:
 
             if (result != ERROR_SUCCESS) continue;
             if (StartupSelectionComplete(selected) && active.empty()) {
-                if (stop_source_.stop_requested()) {
-                    result = ERROR_CANCELLED;
-                    RecordCancellation(selected);
-                    continue;
-                }
+                // Let the common cancellation path record a single cause, even
+                // when the last provider acquired its resources before stopping.
+                if (stop_source_.stop_requested()) continue;
                 return ERROR_SUCCESS;
             }
 
@@ -806,12 +847,11 @@ private:
     StartResult InvokeStart(std::size_t index) noexcept {
         const auto start_time = std::chrono::steady_clock::now();
         DWORD error = ERROR_SUCCESS;
-        const ServiceDescriptor descriptor = [&] {
-            std::scoped_lock lock(mutex_);
-            return nodes_[index].descriptor;
-        }();
+        const ServiceAffinity affinity = nodes_[index].descriptor.affinity;
         const auto dispatch_started = std::chrono::steady_clock::now();
         const auto callback = [this, index, dispatch_started](std::stop_token token) -> DWORD {
+            // A sibling may cancel this batch while the executor still has us queued.
+            if (token.stop_requested()) return ERROR_CANCELLED;
             ServiceCallbackScope callback_scope(this);
             const auto thread_id = static_cast<std::uint64_t>(GetCurrentThreadId());
             {
@@ -828,15 +868,15 @@ private:
             }
         };
         try {
-            if (affinity_executors_.start && descriptor.affinity != ServiceAffinity::Any) {
+            if (affinity_executors_.start && affinity != ServiceAffinity::Any) {
                 error = affinity_executors_.start(
-                    descriptor.affinity, callback, stop_source_.get_token());
+                    affinity, callback, stop_source_.get_token());
             } else {
                 error = callback(stop_source_.get_token());
                 std::scoped_lock lock(mutex_);
                 nodes_[index].affinity_bypassed =
                     nodes_[index].affinity_bypassed ||
-                    (descriptor.affinity != ServiceAffinity::Any &&
+                    (affinity != ServiceAffinity::Any &&
                      !affinity_executors_.start);
             }
         } catch (...) {
@@ -915,6 +955,7 @@ private:
     }
 
     void SignalBlockingStartupIfComplete(const std::vector<bool>& selected) noexcept {
+        std::stop_source wake{std::nostopstate};
         {
             std::scoped_lock lock(mutex_);
             if (blocking_startup_complete_ || stop_source_.stop_requested()) return;
@@ -927,11 +968,14 @@ private:
             }
             blocking_startup_complete_ = true;
             blocking_startup_error_ = ERROR_SUCCESS;
+            wake.swap(startup_wake_);
         }
+        wake.request_stop();
         startup_condition_.notify_all();
     }
 
     void FinishStartup(DWORD error) noexcept {
+        std::stop_source wake{std::nostopstate};
         {
             std::scoped_lock lock(mutex_);
             startup_active_ = false;
@@ -946,7 +990,9 @@ private:
                  (last_error_ == ERROR_CANCELLED && error != ERROR_CANCELLED))) {
                 last_error_ = error;
             }
+            wake.swap(startup_wake_);
         }
+        wake.request_stop();
         startup_condition_.notify_all();
     }
 
@@ -1083,10 +1129,7 @@ private:
 
             DWORD error = ERROR_SUCCESS;
             const auto stop_started = std::chrono::steady_clock::now();
-            const ServiceDescriptor descriptor = [&] {
-                std::scoped_lock lock(mutex_);
-                return nodes_[index].descriptor;
-            }();
+            const ServiceAffinity affinity = nodes_[index].descriptor.affinity;
             std::atomic<DWORD> callback_error{ERROR_SUCCESS};
             const auto callback = [this, index, stop_started, &callback_error] {
                 ServiceCallbackScope callback_scope(this);
@@ -1105,14 +1148,14 @@ private:
                 }
             };
             try {
-                if (affinity_executors_.stop && descriptor.affinity != ServiceAffinity::Any) {
-                    affinity_executors_.stop(descriptor.affinity, callback);
+                if (affinity_executors_.stop && affinity != ServiceAffinity::Any) {
+                    affinity_executors_.stop(affinity, callback);
                 } else {
                     callback();
                     std::scoped_lock lock(mutex_);
                     nodes_[index].affinity_bypassed =
                         nodes_[index].affinity_bypassed ||
-                        (descriptor.affinity != ServiceAffinity::Any &&
+                        (affinity != ServiceAffinity::Any &&
                          !affinity_executors_.stop);
                 }
                 error = callback_error.load(std::memory_order_acquire);
@@ -1128,9 +1171,13 @@ private:
                     node.state = ServiceState::Failed;
                     if (result == ERROR_SUCCESS) result = error;
                     if (node.error == ERROR_SUCCESS) node.error = error;
-                    node.failure_chain = {node.descriptor.id};
-                    failures_.push_back({node.descriptor.id, error, {}});
                     if (last_error_ == ERROR_SUCCESS) last_error_ = error;
+                    try {
+                        node.failure_chain = {node.descriptor.id};
+                        failures_.push_back({node.descriptor.id, error, {}});
+                    } catch (const std::bad_alloc&) {
+                        // The error is recorded. Keep stopping the dependencies.
+                    }
                 }
             }
         }
@@ -1140,6 +1187,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable operation_condition_;
     std::condition_variable startup_condition_;
+    std::stop_source startup_wake_{std::nostopstate};
+    std::stop_source operation_wake_{std::nostopstate};
     bool operation_active_{};
     std::thread::id operation_thread_{};
     bool registration_closed_{};
@@ -1178,11 +1227,11 @@ DWORD ServiceGraph::Build() noexcept {
     return impl_->Build();
 }
 
-DWORD ServiceGraph::StartAll(std::stop_token stop_token, WaitPump wait_pump) noexcept {
+DWORD ServiceGraph::StartAllWithPump(std::stop_token stop_token, WaitPump wait_pump) noexcept {
     return impl_->StartAll(stop_token, wait_pump);
 }
 
-DWORD ServiceGraph::StartService(
+DWORD ServiceGraph::StartServiceWithPump(
     std::string_view service_id, std::stop_token stop_token, WaitPump wait_pump) noexcept {
     return impl_->StartService(service_id, stop_token, wait_pump);
 }
@@ -1195,7 +1244,7 @@ void ServiceGraph::CancelStartup() noexcept {
     impl_->CancelStartup();
 }
 
-DWORD ServiceGraph::StopAll(WaitPump wait_pump) noexcept {
+DWORD ServiceGraph::StopAllWithPump(WaitPump wait_pump) noexcept {
     return impl_->StopAll(wait_pump);
 }
 

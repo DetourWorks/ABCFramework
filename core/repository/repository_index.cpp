@@ -64,7 +64,7 @@ std::span<const std::byte> AsBytes(const std::string& value) noexcept {
 }
 
 bool ParseDecimal(std::string_view value, int& parsed) noexcept {
-    if (value.empty()) return false;
+    if (value.empty() || value.front() == '-') return false;
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     return result.ec == std::errc{} && result.ptr == value.data() + value.size();
 }
@@ -255,11 +255,14 @@ bool ParseRepositoryUtcTimestamp(
         for (std::size_t index = digits.size(); index < 9; ++index) fractional_value *= 10;
         fraction = std::chrono::nanoseconds{fractional_value};
     }
-    const auto seconds = std::chrono::sys_days{date} + std::chrono::hours{hour_value} +
+    const std::chrono::sys_seconds midnight = std::chrono::sys_days{date};
+    const auto seconds = midnight + std::chrono::hours{hour_value} +
         std::chrono::minutes{minute_value} + std::chrono::seconds{second_value};
-    timestamp = std::chrono::system_clock::time_point{
-        std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            seconds.time_since_epoch() + fraction)};
+    // Adding nanoseconds first would overflow after 2262 even though the
+    // Windows system clock can represent the entire four-digit year range.
+    using Duration = std::chrono::system_clock::duration;
+    timestamp = std::chrono::time_point_cast<Duration>(seconds) +
+        std::chrono::duration_cast<Duration>(fraction);
     return true;
 }
 

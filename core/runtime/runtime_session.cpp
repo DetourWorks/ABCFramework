@@ -2,6 +2,7 @@
 #include "abc/runtime_session.hpp"
 
 #include "abc/service_graph.hpp"
+#include "service_wait_pump.hpp"
 
 #include <Windows.h>
 
@@ -63,8 +64,9 @@ public:
                         return callback(stop_token);
                     }
                     const ExecutionDomain domain = DomainForAffinity(affinity);
+                    if (domain == ExecutionDomain::Lifecycle) dispatchers_.PumpBeforeLifecycleCallback();
                     DWORD result = ERROR_SUCCESS;
-                    const DWORD invoke_result = dispatchers_.Invoke(
+                    const DWORD invoke_result = dispatchers_.InvokeWithPolicy(
                         domain,
                         [callback = std::move(callback), stop_token, &result] {
                             result = callback(stop_token);
@@ -79,7 +81,8 @@ public:
                         return;
                     }
                     const ExecutionDomain domain = DomainForAffinity(affinity);
-                    const DWORD result = dispatchers_.Invoke(
+                    if (domain == ExecutionDomain::Lifecycle) dispatchers_.PumpBeforeLifecycleCallback();
+                    const DWORD result = dispatchers_.InvokeWithPolicy(
                         domain, std::move(callback), std::chrono::seconds(30),
                         InvocationTimeoutPolicy::WaitForRunning);
                     if (result != ERROR_SUCCESS) {
@@ -122,6 +125,9 @@ public:
             }
         }
         if (cancelled_before_start) {
+            // No lifecycle thread will run teardown, so close synchronous
+            // invocations here before publishing Stopped.
+            dispatchers_.RequestStop();
             start_lock.unlock();
             SetState(abi::kRuntimeStateStopped);
             return ERROR_CANCELLED;
@@ -318,8 +324,7 @@ private:
                             static_cast<void>(last_error_.compare_exchange_strong(expected, result));
                         }
                     }
-                    active_worker_count_.fetch_sub(1, std::memory_order_release);
-                    state_condition_.notify_all();
+                    WorkerFinished();
                 });
             } catch (...) {
                 active_worker_count_.fetch_sub(1, std::memory_order_release);
@@ -387,27 +392,38 @@ private:
         }
     }
 
+    void WorkerFinished() noexcept {
+        if (active_worker_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            workers_finished_.request_stop();
+        }
+    }
+
+    std::chrono::milliseconds ShutdownWait(std::chrono::steady_clock::time_point started) noexcept {
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        if (waited < options_.plugin_stop_timeout) return options_.plugin_stop_timeout - waited;
+        DWORD expected = ERROR_SUCCESS;
+        static_cast<void>(last_error_.compare_exchange_strong(expected, ERROR_TIMEOUT));
+        // Report the deadline once, but never release a callback's owner early.
+        return std::chrono::milliseconds::max();
+    }
+
+    void PumpUntilFinished(std::stop_token finished, std::chrono::steady_clock::time_point started) noexcept {
+        while (!finished.stop_requested()) {
+            static_cast<void>(dispatchers_.PumpLifecycle());
+            if (finished.stop_requested()) break;
+            dispatchers_.WaitForLifecycleWork(finished, ShutdownWait(started));
+        }
+    }
+
     void StopWorkers() noexcept {
         for (auto worker = active_workers_.rbegin(); worker != active_workers_.rend(); ++worker) {
             worker->request_stop();
         }
-        const auto started = std::chrono::steady_clock::now();
-        while (active_worker_count_.load(std::memory_order_acquire) != 0) {
-            // A worker can finish its shutdown on Lifecycle. Keep that domain
-            // available before joining the thread that is awaiting its callback.
-            static_cast<void>(dispatchers_.PumpLifecycle());
-            std::unique_lock lock(state_mutex_);
-            state_condition_.wait_for(lock, std::chrono::milliseconds(10), [this] {
-                return active_worker_count_.load(std::memory_order_acquire) == 0;
-            });
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started);
-            if (waited >= options_.plugin_stop_timeout &&
-                active_worker_count_.load(std::memory_order_acquire) != 0) {
-                DWORD expected = ERROR_SUCCESS;
-                static_cast<void>(last_error_.compare_exchange_strong(expected, ERROR_TIMEOUT));
-            }
-        }
+        // Release the launcher's reference only after all workers have been
+        // started. An early worker may finish before the next one is launched.
+        WorkerFinished();
+        PumpUntilFinished(workers_finished_.get_token(), std::chrono::steady_clock::now());
         for (auto worker = active_workers_.rbegin(); worker != active_workers_.rend(); ++worker) {
             JoinThread(*worker);
         }
@@ -415,37 +431,40 @@ private:
     }
 
     void DrainCallbackLifetimes() noexcept {
+        using Ms = std::chrono::milliseconds;
         const auto started = std::chrono::steady_clock::now();
-        const auto record_timeout = [this, started] {
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started);
-            if (waited < options_.plugin_stop_timeout) return;
-            DWORD expected = ERROR_SUCCESS;
-            static_cast<void>(last_error_.compare_exchange_strong(expected, ERROR_TIMEOUT));
-        };
-        // A deadline reports slow shutdown; it cannot make destruction safe while
-        // callbacks still use service state. Each drain sleeps on its completion
-        // condition, then gives Lifecycle work a turn to break cross-domain waits.
-        const auto wait_for_drain = [&](const auto& drain) {
-            if (drain(std::chrono::milliseconds::zero())) return;
-            for (;;) {
-                record_timeout();
+        if (dispatchers_.DrainExternalWork(Ms::zero()) && dispatchers_.DrainInvocations(Ms::zero())) return;
+
+        // A running callback can still make synchronous requests to Lifecycle.
+        // Only the blocking waits move off the owner thread, never the callbacks.
+        try {
+            std::stop_source drained;
+            std::thread waiter([&] {
+                static_cast<void>(dispatchers_.DrainExternalWork(Ms::max()));
+                static_cast<void>(dispatchers_.DrainInvocations(Ms::max()));
+                drained.request_stop();
+            });
+            PumpUntilFinished(drained.get_token(), started);
+            waiter.join();
+        } catch (...) {
+            // Thread creation can fail under memory pressure. Keep draining on
+            // the owner and give queued requests a turn between bounded waits.
+            while (!dispatchers_.DrainExternalWork(Ms(10)) || !dispatchers_.DrainInvocations(Ms(10))) {
+                static_cast<void>(ShutdownWait(started));
                 static_cast<void>(dispatchers_.PumpLifecycle());
-                const bool drained = drain(std::chrono::milliseconds(10));
-                record_timeout();
-                if (drained) return;
             }
-        };
-        wait_for_drain([this](std::chrono::milliseconds timeout) {
-            return dispatchers_.DrainExternalWork(timeout);
-        });
-        wait_for_drain([this](std::chrono::milliseconds timeout) {
-            return dispatchers_.DrainInvocations(timeout);
-        });
+        }
+        static_cast<void>(ShutdownWait(started));
     }
 
     void Lifecycle(std::stop_token lifecycle_stop_token) noexcept {
         dispatchers_.BindLifecycleToCurrentThread();
+        const detail::ServiceWaitPump service_pump{[this](std::stop_token done) {
+            if (done.stop_possible()) {
+                dispatchers_.WaitForLifecycleWork(done, std::chrono::milliseconds::max());
+            }
+            if (!done.stop_requested()) static_cast<void>(dispatchers_.PumpLifecycle());
+        }};
         bool initialization_started{};
         if (!dispatchers_.StartWorkers() && !stop_requested_.load()) {
             ReportFailure(ERROR_GEN_FAILURE);
@@ -459,9 +478,7 @@ private:
                     result = options_.services->Build();
                 }
                 if (result == ERROR_SUCCESS && options_.services) {
-                    result = options_.services->StartAll(lifecycle_stop_token, [this] {
-                        static_cast<void>(dispatchers_.PumpLifecycle());
-                    });
+                    result = options_.services->StartAllWithPump(lifecycle_stop_token, std::cref(service_pump));
                 }
             } catch (...) {
                 result = ExceptionError();
@@ -506,9 +523,7 @@ private:
         }
         SetState(abi::kRuntimeStateStoppingServices);
         if (options_.services) {
-            const DWORD result = options_.services->StopAll([this] {
-                static_cast<void>(dispatchers_.PumpLifecycle());
-            });
+            const DWORD result = options_.services->StopAllWithPump(std::cref(service_pump));
             if (result != ERROR_SUCCESS) {
                 DWORD expected = ERROR_SUCCESS;
                 static_cast<void>(last_error_.compare_exchange_strong(expected, result));
@@ -551,7 +566,8 @@ private:
     std::jthread external_stop_thread_;
     std::jthread service_async_monitor_thread_;
     std::vector<std::jthread> active_workers_;
-    std::atomic_size_t active_worker_count_{};
+    std::atomic_size_t active_worker_count_{1};
+    std::stop_source workers_finished_;
 
     std::mutex start_mutex_;
     std::mutex join_mutex_;
@@ -593,7 +609,7 @@ RuntimeDispatchers& RuntimeSession::Dispatchers() noexcept {
 }
 
 const RuntimeDispatchers& RuntimeSession::Dispatchers() const noexcept {
-    return impl_->Dispatchers();
+    return std::as_const(*impl_).Dispatchers();
 }
 
 ABC_NAMESPACE_END

@@ -2,6 +2,7 @@
 #include "abc/plugin_scope.hpp"
 
 #include <algorithm>
+#include <new>
 #include <utility>
 
 ABC_NAMESPACE_BEGIN
@@ -23,11 +24,18 @@ const char* PluginResourceKindName(PluginResourceKind kind) noexcept {
         case PluginResourceKind::Notification: return "notification";
         case PluginResourceKind::Diagnostics: return "diagnostics";
         case PluginResourceKind::Json: return "json";
+#ifdef ABC_SCENE_ALIAS
+        case PluginResourceKind::Scene: return ABC_SCENE_LABEL;
+        case PluginResourceKind::RuntimeSubscription: return ABC_SUBSCRIPTION_LABEL;
+        case PluginResourceKind::MotionControl: return ABC_MOTION_LABEL;
+#else
         case PluginResourceKind::Scene: return "scene";
         case PluginResourceKind::RuntimeSubscription: return "runtime-subscription";
+        case PluginResourceKind::MotionControl: return "motion-control";
+#endif
         case PluginResourceKind::Web: return "web";
         case PluginResourceKind::GameStopCleanup: return "game-stop-cleanup";
-        case PluginResourceKind::MotionControl: return "motion-control";
+        case PluginResourceKind::CameraControl: return "camera-control";
         case PluginResourceKind::MenuItem: return "menu-item";
     }
     return "unknown";
@@ -57,7 +65,7 @@ bool ResourceLedger::Release(std::uint64_t token) noexcept {
     return ReleaseMatching(token, std::nullopt, 0);
 }
 
-bool ResourceLedger::Release(
+bool ResourceLedger::ReleaseOwned(
     std::string_view owner, std::uint64_t generation, std::uint64_t token) noexcept {
     return ReleaseMatching(token, owner, generation);
 }
@@ -100,11 +108,33 @@ std::size_t ResourceLedger::RevokeMatching(
     std::optional<PluginResourceKind> preserved_kind) noexcept {
     std::vector<Entry> revoked;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock lock(mutex_);
+        const auto matches = [&](const auto& item) {
+            const auto& record = item.second.record;
+            return record.owner == owner && record.generation == generation &&
+                   (!preserved_kind || record.kind != *preserved_kind);
+        };
+        // Allocate before detaching anything, so even a failed allocation leaves
+        // the entire reverse registration order available for teardown.
+        try {
+            revoked.reserve(std::count_if(entries_.begin(), entries_.end(), matches));
+        } catch (const std::bad_alloc&) {
+            std::size_t count = 0;
+            auto before = next_token_;
+            for (;;) {
+                std::uint64_t newest = 0;
+                for (const auto& item : entries_) {
+                    if (item.first < before && item.first > newest && matches(item)) newest = item.first;
+                }
+                if (!newest) return count;
+                before = newest;
+                lock.unlock();
+                if (Release(newest)) ++count;
+                lock.lock();
+            }
+        }
         for (auto it = entries_.begin(); it != entries_.end();) {
-            const bool matches = it->second.record.owner == owner &&
-                                 it->second.record.generation == generation;
-            if (matches && (!preserved_kind || it->second.record.kind != *preserved_kind)) {
+            if (matches(*it)) {
                 revoked.push_back(std::move(it->second));
                 it = entries_.erase(it);
             } else {
@@ -219,7 +249,7 @@ bool PluginScope::Release(std::uint64_t token) noexcept {
     if (!ledger_ || token == 0) {
         return false;
     }
-    return ledger_->Release(owner_, generation_, token);
+    return ledger_->ReleaseOwned(owner_, generation_, token);
 }
 
 PluginScope::CallbackLease PluginScope::AcquireCallback(std::uint64_t generation) noexcept {
@@ -228,7 +258,7 @@ PluginScope::CallbackLease PluginScope::AcquireCallback(std::uint64_t generation
 }
 
 bool PluginScope::TryEnterCallbackFast(std::uint64_t generation) noexcept {
-    return generation == generation_ && barrier_->Enter(false);
+    return generation == generation_ && barrier_ && barrier_->Enter(false);
 }
 
 void PluginScope::LeaveCallbackFast() noexcept { barrier_->Leave(); }

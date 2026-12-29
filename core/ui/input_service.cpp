@@ -102,36 +102,36 @@ void AppendTransitions(
     const InputSnapshot& previous,
     InputSnapshot& next,
     std::vector<InputTransition>& transitions,
-    const bool suppress_pressed = false) {
+    const bool suppress_pressed = false,
+    const InputFrameState* events = nullptr) {
     next.pressed_keys.fill(false);
     next.released_keys.fill(false);
     next.pressed_mouse_buttons.fill(false);
     next.released_mouse_buttons.fill(false);
 
-    for (std::size_t index = 1; index < kInputKeyCount; ++index) {
-        if (previous.keys[index] == next.keys[index]) continue;
-        if (next.keys[index]) {
-            if (suppress_pressed) continue;
-            next.pressed_keys[index] = true;
-        } else {
-            next.released_keys[index] = true;
+    // A new down edge on a held control implies a release before that press.
+    const auto append = [&](InputControl control, bool held, bool down, bool press,
+                            bool& pressed, bool& released) {
+        if (press) {
+            if (held) transitions.push_back({control, false, next.frame, next.sequence});
+            transitions.push_back({control, true, next.frame, next.sequence});
+            if (!down) transitions.push_back({control, false, next.frame, next.sequence});
+            pressed = true;
+            released = held || !down;
+        } else if (held != down && !(down && suppress_pressed)) {
+            pressed = down;
+            released = !down;
+            transitions.push_back({control, down, next.frame, next.sequence});
         }
-        transitions.push_back({
-            InputControl::ForKey(static_cast<InputKey>(index)), next.keys[index],
-            next.frame, next.sequence});
+    };
+    for (std::size_t i = 1; i < kInputKeyCount; ++i) {
+        append(InputControl::ForKey(static_cast<InputKey>(i)), previous.keys[i], next.keys[i],
+               events && events->key_presses[i], next.pressed_keys[i], next.released_keys[i]);
     }
-
-    for (std::size_t index{}; index < kInputMouseButtonCount; ++index) {
-        if (previous.mouse_buttons[index] == next.mouse_buttons[index]) continue;
-        if (next.mouse_buttons[index]) {
-            if (suppress_pressed) continue;
-            next.pressed_mouse_buttons[index] = true;
-        } else {
-            next.released_mouse_buttons[index] = true;
-        }
-        transitions.push_back({
-            InputControl::ForMouse(static_cast<InputMouseButton>(index)),
-            next.mouse_buttons[index], next.frame, next.sequence});
+    for (std::size_t i{}; i < kInputMouseButtonCount; ++i) {
+        append(InputControl::ForMouse(static_cast<InputMouseButton>(i)), previous.mouse_buttons[i],
+               next.mouse_buttons[i], events && events->mouse_presses[i],
+               next.pressed_mouse_buttons[i], next.released_mouse_buttons[i]);
     }
 }
 
@@ -165,8 +165,10 @@ public:
             std::vector<InputTransition> transitions;
             const bool regained_focus = state.window_focused && !window_focused_;
             window_focused_ = state.window_focused;
-            // Treat held controls as current state after focus returns, not fresh presses.
-            AppendTransitions(snapshot_, next, transitions, regained_focus);
+            // Baseline held controls on focus return. Fresh messages after
+            // the reset still carry real presses and their original modifiers.
+            AppendTransitions(snapshot_, next, transitions, regained_focus,
+                              state.window_focused ? &state : nullptr);
 
             snapshot_ = next;
             transitions_ = transitions;
@@ -177,7 +179,7 @@ public:
             result.ui_capture = capture_;
             result.transitions = transitions_;
             if (state.window_focused && !result.transitions.empty())
-                CollectDispatchesLocked(*capture_, result.transitions, pending);
+                CollectDispatchesLocked(*capture_, state, result.transitions, pending);
         }
         Dispatch(std::move(pending));
         return result;
@@ -478,10 +480,15 @@ private:
 
     void CollectDispatchesLocked(
         const InputUiCaptureSnapshot& capture,
+        const InputFrameState& state,
         const std::vector<InputTransition>& transitions,
         std::vector<PendingDispatch>& pending) const {
         for (const InputTransition& transition : transitions) {
             if (!transition.pressed) continue;
+            const auto& control = transition.control;
+            const auto pressed = control.kind == InputControlKind::Key
+                ? state.key_presses[control.code] : state.mouse_presses[control.code];
+            const auto modifiers = pressed ? InputModifierMask{*pressed} : snapshot_.modifiers;
             for (const auto& [unused_handle, entry] : hotkeys_) {
                 static_cast<void>(unused_handle);
                 if (!entry->active.load(std::memory_order_acquire) ||
@@ -489,7 +496,7 @@ private:
                     entry->spec.trigger != transition.control ||
                     !MatchesModifiers(
                         entry->spec.modifiers, entry->spec.exact_modifiers,
-                        snapshot_.modifiers) ||
+                        modifiers) ||
                     !AllowsCapture(
                         entry->spec.capture_policy, capture.state, transition.control)) {
                     continue;

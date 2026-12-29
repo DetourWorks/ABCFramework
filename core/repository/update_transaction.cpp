@@ -1,4 +1,6 @@
 #include <abc/brand_config.hpp>
+#include <abc/file_move.hpp>
+#include <abc/path_utf8.hpp>
 #include "abc/update_transaction.hpp"
 
 #include "abc/artifact_bundle.hpp"
@@ -138,24 +140,27 @@ bool ValidatePackageContent(
 bool WriteJournal(
     const std::filesystem::path& journal, std::string_view phase,
     const std::filesystem::path& destination, const std::filesystem::path& backup,
-    const std::filesystem::path& staging) {
+    const std::filesystem::path& staging, bool had_current) {
     std::error_code error;
     std::filesystem::create_directories(journal.parent_path(), error);
     if (error) return false;
-    const Json document{{"schemaVersion", 1}, {"phase", phase},
-                        {"destination", destination.generic_string()},
-                        {"backup", backup.generic_string()},
-                        {"staging", staging.generic_string()}};
+    const Json document{{"schemaVersion", 1}, {"phase", phase}, {"hadCurrent", had_current},
+                        {"destination", GenericPathToUtf8(destination)},
+                        {"backup", GenericPathToUtf8(backup)},
+                        {"staging", GenericPathToUtf8(staging)}};
     const auto temporary = journal.wstring() + L".tmp";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    // A conflicting file or directory still belongs to its original owner.
+    if (!output.is_open()) return false;
     output << document.dump(2) << '\n';
     output.flush();
     output.close();
-    if (!output) return false;
-    std::filesystem::remove(journal, error);
-    error.clear();
-    std::filesystem::rename(temporary, journal, error);
-    return !error;
+    if (output) MoveFileWithSharingRetry(temporary, journal, error, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!output || error) {
+        std::filesystem::remove(temporary, error);
+        return false;
+    }
+    return true;
 }
 
 bool RelativeBelowRoot(
@@ -208,28 +213,31 @@ UpdateTransactionResult CommitPath(
     }
     std::error_code error;
     std::filesystem::create_directories(destination.parent_path(), error);
-    std::filesystem::create_directories(backup.parent_path(), error);
+    if (!error) std::filesystem::create_directories(backup.parent_path(), error);
+    // A backup can predate this transaction. Record ownership before the
+    // first journal write, in case cleanup of a stale backup is interrupted.
+    const bool had_current = !error && std::filesystem::exists(destination, error);
     if (error || !WriteJournal(
-            journal, "prepared", destination_relative, backup_relative, staging_relative)) {
+            journal, "prepared", destination_relative, backup_relative, staging_relative, had_current)) {
+        // No journal was published to reclaim this attempt during recovery.
+        std::filesystem::remove_all(staging, error);
         return Failure(UpdateTransactionError::CommitFailure, "transaction journal prepare failed");
     }
     std::filesystem::remove_all(backup, error);
     if (error) return Failure(UpdateTransactionError::CommitFailure, "old rollback cleanup failed");
-    const bool had_current = std::filesystem::exists(destination, error);
-    if (error) return Failure(UpdateTransactionError::CommitFailure, "active artifact inspection failed");
     if (had_current) {
-        std::filesystem::rename(destination, backup, error);
+        MoveFileWithSharingRetry(destination, backup, error);
         if (error) return Failure(UpdateTransactionError::CommitFailure, "active artifact backup failed");
     }
     if (!WriteJournal(
-            journal, "old-moved", destination_relative, backup_relative, staging_relative)) {
-        if (had_current) std::filesystem::rename(backup, destination, error);
+            journal, "old-moved", destination_relative, backup_relative, staging_relative, had_current)) {
+        if (had_current) MoveFileWithSharingRetry(backup, destination, error);
         return Failure(UpdateTransactionError::CommitFailure, "transaction journal commit failed");
     }
-    std::filesystem::rename(staging, destination, error);
+    MoveFileWithSharingRetry(staging, destination, error);
     if (error) {
         std::error_code restore_error;
-        if (had_current) std::filesystem::rename(backup, destination, restore_error);
+        if (had_current) MoveFileWithSharingRetry(backup, destination, restore_error);
         return Failure(UpdateTransactionError::CommitFailure, "atomic artifact publish failed");
     }
     std::filesystem::remove(journal, error);
@@ -252,15 +260,15 @@ UpdateTransactionResult SwapRollback(
     const bool had_active = std::filesystem::exists(active, error);
     if (had_active) {
         std::filesystem::create_directories(scratch.parent_path(), error);
-        std::filesystem::rename(active, scratch, error);
+        MoveFileWithSharingRetry(active, scratch, error);
         if (error) return Failure(UpdateTransactionError::CommitFailure, "active rollback staging failed");
     }
-    std::filesystem::rename(rollback, active, error);
+    MoveFileWithSharingRetry(rollback, active, error);
     if (error) {
-        if (had_active) std::filesystem::rename(scratch, active, error);
+        if (had_active) MoveFileWithSharingRetry(scratch, active, error);
         return Failure(UpdateTransactionError::CommitFailure, "rollback publish failed");
     }
-    if (had_active) std::filesystem::rename(scratch, rollback, error);
+    if (had_active) MoveFileWithSharingRetry(scratch, rollback, error);
     return {UpdateTransactionError::None, "rollback committed", active,
             had_active ? rollback : std::filesystem::path{}};
 }
@@ -295,7 +303,7 @@ UpdateTransactionResult RepositoryUpdateTransaction::RecoverInterrupted() {
             return Failure(UpdateTransactionError::RecoveryFailure, "transaction journal version is invalid");
         }
         const auto resolve_relative = [&](const char* key, std::filesystem::path& output) {
-            const std::filesystem::path relative = journal.at(key).get<std::string>();
+            const auto relative = Utf8Path(journal.at(key).get_ref<const std::string&>());
             if (!StrictJournalRelativePath(relative)) return false;
             std::filesystem::path confined_relative;
             if (!RelativeBelowRoot(
@@ -311,14 +319,23 @@ UpdateTransactionResult RepositoryUpdateTransaction::RecoverInterrupted() {
             return Failure(UpdateTransactionError::RecoveryFailure, "transaction journal path is invalid");
         }
         const std::string phase = journal.at("phase").get<std::string>();
-        if (phase == "old-moved" && !std::filesystem::exists(destination, error) &&
-            std::filesystem::exists(backup, error)) {
+        if (phase != "old-moved" && phase != "prepared") {
+            return Failure(UpdateTransactionError::RecoveryFailure, "unknown transaction journal phase");
+        }
+        // The process may exit between moving the active artifact and
+        // publishing the old-moved journal. Both phases can require a restore.
+        // Earlier journals have no ownership field. Preserve their recovery behavior.
+        if (journal.value("hadCurrent", true) && !std::filesystem::exists(destination) &&
+            std::filesystem::exists(backup)) {
             std::filesystem::create_directories(destination.parent_path(), error);
-            std::filesystem::rename(backup, destination, error);
-            if (error) return Failure(UpdateTransactionError::RecoveryFailure, "previous artifact restore failed");
+            if (error) return Failure(UpdateTransactionError::RecoveryFailure,
+                "artifact directory creation failed (" + std::to_string(error.value()) + ")");
+            MoveFileWithSharingRetry(backup, destination, error);
+            if (error) return Failure(UpdateTransactionError::RecoveryFailure,
+                "previous artifact restore failed (" + std::to_string(error.value()) + ")");
         }
         std::filesystem::remove_all(staging, error);
-        error.clear();
+        if (error) return Failure(UpdateTransactionError::RecoveryFailure, "transaction staging cleanup failed");
         std::filesystem::remove(options_.journal_file, error);
         if (error) return Failure(UpdateTransactionError::RecoveryFailure, "transaction journal cleanup failed");
         return {UpdateTransactionError::None, "interrupted transaction recovered", destination, backup};

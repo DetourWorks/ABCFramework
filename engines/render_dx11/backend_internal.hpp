@@ -25,9 +25,11 @@ public:
     bool InstallHooks(EmbeddedState&) override;
     void WorkerTick(EmbeddedState&) override;
     void ReleaseHookResources(EmbeddedState&) noexcept override;
+    bool IsCurrentSource(IDXGISwapChain*) const noexcept override;
     void Render(EmbeddedState&, IDXGISwapChain*, UINT, void*, std::uintptr_t) override;
     bool BeforeResize(EmbeddedState&, IDXGISwapChain*, UINT, IUnknown* const*, bool) override;
     void AfterResize(EmbeddedState&, IDXGISwapChain*, bool, HRESULT) override;
+    void FinishResizeEvidenceHandoff(EmbeddedState&, IDXGISwapChain*, bool) noexcept override;
     void HandlePresentResult(EmbeddedState&, IDXGISwapChain*, HRESULT) override;
     bool ReleaseGraphics(EmbeddedState&, RendererLifecycle, bool) override;
     bool GraphicsActive(const EmbeddedState&) const noexcept override;

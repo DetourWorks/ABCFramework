@@ -24,7 +24,7 @@ class ThreadLocalObject final {
 public:
     /* Default: each thread gets a default-constructed T. */
     ThreadLocalObject()
-        : slot_(FlsAlloc(&DestroyValue)), create_([] { return new T{}; }) {
+        : create_([] { return new T{}; }), slot_(FlsAlloc(&DestroyValue)) {
         ThrowIfOutOfSlots();
     }
 
@@ -46,10 +46,9 @@ public:
     template <typename... Args>
         requires(sizeof...(Args) > 0)
     explicit ThreadLocalObject(Args&&... args)
-        : slot_(FlsAlloc(&DestroyValue)),
-          create_([... captured = std::forward<Args>(args)] {
+        : create_([... captured = std::forward<Args>(args)] {
               return new T(captured...);
-          }) {
+          }), slot_(FlsAlloc(&DestroyValue)) {
         ThrowIfOutOfSlots();
     }
 
@@ -123,10 +122,10 @@ private:
         }
     }
 
-    DWORD slot_{FLS_OUT_OF_INDEXES};
-    /* Returns a heap-allocated T owned by the FLS slot.  A pointer rather than a T so that
-     * constructing a thread's value never copies or moves one. */
+    // Capturing arguments or allocating the factory can throw. Acquire the FLS
+    // slot last, after the factory has been constructed successfully.
     std::function<T*()> create_;
+    DWORD slot_{FLS_OUT_OF_INDEXES};
 };
 
 /* Per-thread scalar (integral, enum, or pointer) stored directly in the FLS slot.

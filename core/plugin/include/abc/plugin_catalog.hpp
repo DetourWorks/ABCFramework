@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +37,11 @@ struct PluginCatalogEntry {
     PluginCatalogStatus status{PluginCatalogStatus::InvalidManifest};
     std::vector<PluginCatalogIssue> issues;
     std::optional<PluginCompatibilityResult> compatibility;
+    // Exact input of the dependency plan. Staging checks the private copy
+    // before publication, including when timestamps and file sizes match.
+    std::string manifest_bytes;
+
+    [[nodiscard]] bool MatchesManifestFile(const std::filesystem::path& file) const;
 
     [[nodiscard]] std::string_view Id() const noexcept {
         return manifest ? std::string_view(manifest->id) : std::string_view{};
@@ -44,6 +50,16 @@ struct PluginCatalogEntry {
         return status == PluginCatalogStatus::Valid;
     }
 };
+
+namespace detail {
+struct PluginIdHash final {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view id) const noexcept {
+        return std::hash<std::string_view>{}(id);
+    }
+};
+using PluginIdIndex = std::unordered_map<std::string, std::size_t, PluginIdHash, std::equal_to<>>;
+}  // namespace detail
 
 class PluginCatalogSnapshot final {
 public:
@@ -57,7 +73,18 @@ public:
 
 private:
     std::vector<PluginCatalogEntry> entries_;
-    std::unordered_map<std::string, std::size_t> index_;
+    detail::PluginIdIndex index_;
+};
+
+// One reader per lifecycle or catalog worker. Reuse only validated JSON
+// whose bytes are unchanged since that reader's last directory scan.
+class PluginCatalogReader final {
+public:
+    [[nodiscard]] PluginCatalogSnapshot Read(
+        const std::filesystem::path& plugin_root, const PluginLoadPolicy& load_policy = {});
+
+private:
+    std::unordered_map<std::string, PluginManifest> manifests_;
 };
 
 [[nodiscard]] PluginCatalogSnapshot DiscoverPluginCatalog(

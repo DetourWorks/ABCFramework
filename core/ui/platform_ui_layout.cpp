@@ -1,5 +1,5 @@
 #include <abc/brand_config.hpp>
-#include "abc/platform_ui_layout.hpp"
+#include "platform_ui_layout_internal.hpp"
 #include "abc/reliable_storage.hpp"
 
 #include <Windows.h>
@@ -222,6 +222,9 @@ PlatformUiLayoutParseResult ParsePlatformUiLayout(const std::string_view json) {
         return result;
     }
     try {
+        if (json.find('\0') != std::string_view::npos) {
+            throw std::invalid_argument("the layout contains a raw NUL byte");
+        }
         const nlohmann::json document = nlohmann::json::parse(json.begin(), json.end());
         if (!document.is_object()) throw std::invalid_argument("the layout must be a JSON object");
         const auto schema = document.find("schemaVersion");
@@ -575,6 +578,12 @@ bool WritePlatformUiLayout(
 PlatformUiLayoutSnapshot PreparePlatformUiLayout(
     const std::filesystem::path& runtime_root, const std::filesystem::path& layout_path,
     const std::uint64_t revision) noexcept {
+    return PreparePlatformUiLayout(runtime_root, layout_path, revision, nullptr);
+}
+
+PlatformUiLayoutSnapshot PreparePlatformUiLayout(
+    const std::filesystem::path& runtime_root, const std::filesystem::path& layout_path,
+    const std::uint64_t revision, std::vector<std::size_t>* sticker_sources) noexcept {
     PlatformUiLayoutSnapshot snapshot;
     try {
         snapshot.revision = revision;
@@ -637,21 +646,30 @@ PlatformUiLayoutSnapshot PreparePlatformUiLayout(
         if (snapshot.layout.background.mode != PlatformUiBackgroundMode::Disabled)
             snapshot.background = image(snapshot.layout.background.path);
         snapshot.stickers.reserve(snapshot.layout.stickers.size());
-        std::map<std::string, const UiRgba8Image*> loaded;
+        if (sticker_sources) sticker_sources->resize(snapshot.layout.stickers.size());
+        std::map<std::string, std::size_t> loaded;
         for (const auto& sticker : snapshot.layout.stickers) {
-            if (const auto prior = loaded.find(sticker.path); prior != loaded.end()) {
-                // Repeated stickers share a decode, while their owned pixel copies
-                // still count against the layout's staging bound.
-                if (prior->second->pixels.size() > remaining) {
-                    snapshot.message = "layout images exceed the staging limit";
-                    snapshot.stickers.emplace_back();
-                } else {
-                    snapshot.stickers.push_back(*prior->second);
-                    remaining -= prior->second->pixels.size();
-                }
-            } else {
+            const auto slot = snapshot.stickers.size();
+            if (sticker_sources) (*sticker_sources)[slot] = slot;
+            const auto [prior, inserted] = loaded.try_emplace(sticker.path, slot);
+            if (inserted) {
                 snapshot.stickers.push_back(image(sticker.path));
-                loaded.emplace(sticker.path, &snapshot.stickers.back());
+                continue;
+            }
+            // Charge every placement, even when the renderer can share
+            // its pixels. A rejected slot stays empty and never aliases a view.
+            const auto& first = snapshot.stickers[prior->second];
+            if (first.pixels.size() > remaining) {
+                snapshot.message = "layout images exceed the staging limit";
+                snapshot.stickers.emplace_back();
+                continue;
+            }
+            remaining -= first.pixels.size();
+            if (sticker_sources) {
+                (*sticker_sources)[slot] = prior->second;
+                snapshot.stickers.emplace_back();
+            } else {
+                snapshot.stickers.push_back(first);
             }
         }
         snapshot.available = true;

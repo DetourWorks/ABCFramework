@@ -389,9 +389,10 @@ public:
     bool Flush(std::chrono::milliseconds timeout) {
         const std::uint64_t target = accepted_.load(std::memory_order_acquire);
         StoreMaximum(requested_flush_, target);
-        NotifyWorker();
-
         if (flushed_.load(std::memory_order_acquire) < target) {
+            // A producer can be preempted after claiming the wakeup but before
+            // signalling the event. Control operations must wake the writer directly.
+            ForceNotifyWorker();
             std::unique_lock completion_lock(completion_mutex_);
             const bool completed = completion_condition_.wait_for(
                 completion_lock,
@@ -416,8 +417,10 @@ public:
         state_.store(LoggerState::Stopping, std::memory_order_release);
         running_.store(false, std::memory_order_release);
         worker_.request_stop();
-        NotifyWorker();
+        ForceNotifyWorker();
         worker_.join();
+        // A failed worker can publish Stopped before Stop enters Stopping.
+        state_.store(LoggerState::Stopped, std::memory_order_release);
         return error_count_.load(std::memory_order_acquire) == 0;
     }
 
@@ -681,7 +684,12 @@ private:
         std::wstring_view filename,
         std::wstring_view prefix,
         std::uintmax_t& index) noexcept {
-        if (!filename.starts_with(prefix) || filename.size() == prefix.size()) return false;
+        if (filename.size() <= prefix.size()) return false;
+        const auto length = static_cast<int>(prefix.size());
+        if (!filename.starts_with(prefix) &&
+            CompareStringOrdinal(filename.data(), length, prefix.data(), length, TRUE) != CSTR_EQUAL) {
+            return false;
+        }
         index = 0;
         for (const wchar_t character : filename.substr(prefix.size())) {
             if (character < L'0' || character > L'9') return false;
@@ -737,11 +745,12 @@ private:
     }
 
     RotationOutcome PrepareArchiveMutation(
-        const std::filesystem::path& archive_path) {
+        const std::filesystem::path& archive_path, bool* vacant = nullptr) {
         const DWORD attributes = GetFileAttributesW(archive_path.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const DWORD error = GetLastError();
             if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                if (vacant != nullptr) *vacant = true;
                 return RotationOutcome::Rotated;
             }
             return ReportRotationPathError(
@@ -779,10 +788,15 @@ private:
         return RotationOutcome::Rotated;
     }
 
-    RotationOutcome PrepareRetainedArchives() {
-        for (std::size_t index = 1; index <= retained_archive_count_; ++index) {
-            const RotationOutcome outcome = PrepareArchiveMutation(ArchivePath(path_, index));
-            if (outcome != RotationOutcome::Rotated) return outcome;
+    RotationOutcome PrepareRetainedArchives(std::size_t& occupied) {
+        // A reader can interrupt a rename after some older files have already
+        // moved. Fill that hole on retry instead of discarding a second archive.
+        while (occupied < retained_archive_count_) {
+            bool vacant{};
+            const RotationOutcome outcome =
+                PrepareArchiveMutation(ArchivePath(path_, occupied + 1), &vacant);
+            if (outcome != RotationOutcome::Rotated || vacant) return outcome;
+            ++occupied;
         }
         return RotationOutcome::Rotated;
     }
@@ -804,12 +818,12 @@ private:
                 return RotationOutcome::Fatal;
             }
             while (iterator != end) {
-                const auto archive_path = iterator->path();
+                const auto filename = iterator->path().filename();
                 std::uintmax_t index{};
-                if (ArchiveIndex(
-                        archive_path.filename().native(), prefix, index) &&
-                    index > retained_archive_count_) {
-                    excess_archives.push_back(archive_path);
+                if (ArchiveIndex(filename.native(), prefix, index) && index > retained_archive_count_) {
+                    // Ask the file system to resolve the configured spelling. In a case-sensitive
+                    // directory a differently cased neighbour belongs to a different log.
+                    excess_archives.push_back(directory / (prefix + filename.native().substr(prefix.size())));
                 }
                 iterator.increment(error);
                 if (error) {
@@ -820,6 +834,8 @@ private:
             }
 
             std::sort(excess_archives.begin(), excess_archives.end());
+            excess_archives.erase(std::unique(excess_archives.begin(), excess_archives.end()),
+                                  excess_archives.end());
             for (const auto& archive_path : excess_archives) {
                 const RotationOutcome outcome = PrepareArchiveMutation(archive_path);
                 if (outcome != RotationOutcome::Rotated) return outcome;
@@ -931,8 +947,9 @@ private:
             return RotationOutcome::Fatal;
         }
 
+        std::size_t occupied{};
         if (retained_archive_count_ != 0) {
-            const RotationOutcome preparation = PrepareRetainedArchives();
+            const RotationOutcome preparation = PrepareRetainedArchives(occupied);
             if (preparation != RotationOutcome::Rotated) return preparation;
         }
 
@@ -955,15 +972,17 @@ private:
                 return current_preparation;
             }
 
-            const RotationOutcome removed =
-                RemoveArchiveIfPresent(ArchivePath(path_, retained_archive_count_));
-            if (removed != RotationOutcome::Rotated) {
-                if (!RestoreAppendStream(stream, current_bytes)) {
-                    return RotationOutcome::Fatal;
+            if (occupied == retained_archive_count_) {
+                const RotationOutcome removed = RemoveArchiveIfPresent(ArchivePath(path_, occupied));
+                if (removed != RotationOutcome::Rotated) {
+                    if (!RestoreAppendStream(stream, current_bytes)) {
+                        return RotationOutcome::Fatal;
+                    }
+                    return removed;
                 }
-                return removed;
+                --occupied;
             }
-            for (std::size_t index = retained_archive_count_; index > 1; --index) {
+            for (std::size_t index = occupied + 1; index > 1; --index) {
                 const RotationOutcome archive_move = MoveArchive(
                     ArchivePath(path_, index - 1), ArchivePath(path_, index));
                 if (archive_move != RotationOutcome::Rotated) {

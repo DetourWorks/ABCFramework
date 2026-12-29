@@ -26,6 +26,7 @@
 #include <vector>
 #include <memory>
 #include <stop_token>
+#include <optional>
 
 
 ABC_NAMESPACE_BEGIN
@@ -42,6 +43,9 @@ enum class PlatformUiPerformanceStage : std::uint8_t {
     ServiceGraphSnapshot,
     AdapterServicesSnapshot,
     EngineCompatibilitySnapshot,
+#ifdef ABC_COMPATIBILITY_STAGE_ALIAS
+    ABC_COMPATIBILITY_STAGE_ALIAS = EngineCompatibilitySnapshot,
+#endif
     ModelPublish,
     SettingsRefresh,
     RefreshTotal,
@@ -153,6 +157,9 @@ struct PlatformDiagnostics {
     std::shared_ptr<abc::StructuredLogger> logger;
 };
 
+class RuntimeSession;
+void BindPlatformDispatchers(PlatformDiagnostics& diagnostics, std::weak_ptr<RuntimeSession> session);
+
 struct PlatformWindowAppearance {
     // Standalone hosts stay transparent unless their caller supplies an opaque backdrop.
     std::array<float, 4> clear_color{};
@@ -197,6 +204,11 @@ void RunPlatform(
 // Uploads management-shell resources after the plugin scopes are prepared and
 // before ImGui begins the next frame.
 void PreparePlatformUiResources() noexcept;
+[[nodiscard]] std::optional<PlatformSettingsSnapshot> ReadPlatformSettings(
+    const std::function<PlatformSettingsSnapshot()>& provider) noexcept;
+// Hosts pass the publication already sampled for this frame's input. An empty
+// publication means that the read failed and must not be retried in this frame.
+void DrawPlatformUi(const std::optional<PlatformSettingsSnapshot>& settings);
 void DrawPlatformUi();
 // The renderer consumes the active menu key while this is true, but must not
 // collapse the surface before the settings recorder accepts that key.

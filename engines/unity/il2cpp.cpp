@@ -445,6 +445,9 @@ std::string TypeName(const Il2CppType* type) {
 }
 
 namespace {
+constexpr std::uint32_t kStaticFieldFlag = 0x10;
+constexpr std::uint32_t kLiteralFieldFlag = 0x40;
+
 FieldInfo* FindFieldInHierarchy(Il2CppClass* klass, std::string_view field_name) {
     const std::string name{field_name};
     // il2cpp_class_get_field_from_name only looks at this class, so walk up.
@@ -484,7 +487,6 @@ InstanceFieldResolution ResolveInstanceField(
     result.metadata_available = true;
     if (field_size == 0) return result;
     auto* field = FindFieldInHierarchy(klass, field_name);
-    constexpr std::uint32_t kStaticFieldFlag = 0x10;
     if (field == nullptr || (g_api.il2cpp_field_get_flags(field) & kStaticFieldFlag) != 0)
         return result;
     auto* type = g_api.il2cpp_field_get_type(field);
@@ -513,7 +515,9 @@ std::optional<std::size_t> InstanceFieldOffset(
 }
 
 std::optional<std::uintptr_t> StaticFieldAddress(Il2CppClass* klass, std::string_view field_name) {
-    if (!g_ready || klass == nullptr || g_api.il2cpp_class_get_static_field_data == nullptr) {
+    if (!g_ready || klass == nullptr || !g_api.il2cpp_class_get_static_field_data ||
+        !g_api.il2cpp_class_get_parent || !g_api.il2cpp_class_get_field_from_name ||
+        !g_api.il2cpp_field_get_flags || !g_api.il2cpp_field_get_offset) {
         return std::nullopt;
     }
     const std::string name{field_name};
@@ -523,13 +527,17 @@ std::optional<std::uintptr_t> StaticFieldAddress(Il2CppClass* klass, std::string
         if (field == nullptr) {
             continue;
         }
+        const auto flags = g_api.il2cpp_field_get_flags(field);
+        if ((flags & kStaticFieldFlag) == 0 || (flags & kLiteralFieldFlag) != 0) return std::nullopt;
+        const auto offset = g_api.il2cpp_field_get_offset(field);
+        // Thread-static values have no offset in the class's shared storage.
+        if (offset == static_cast<std::size_t>(-1)) return std::nullopt;
         void* static_data = g_api.il2cpp_class_get_static_field_data(cursor);
         if (static_data == nullptr) {
             // The class has not been initialised by the runtime yet.
             return std::nullopt;
         }
-        return reinterpret_cast<std::uintptr_t>(static_data) +
-               static_cast<std::size_t>(g_api.il2cpp_field_get_offset(field));
+        return reinterpret_cast<std::uintptr_t>(static_data) + offset;
     }
     return std::nullopt;
 }

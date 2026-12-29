@@ -1,4 +1,5 @@
 #include "abc/i18n.hpp"
+#include "abc/path_utf8.hpp"
 
 #include "abc/i18n_embedded_catalog.hpp"
 
@@ -64,9 +65,12 @@ struct ParsedCatalog final {
     std::vector<CatalogDiagnostic> diagnostics;
 };
 
-bool StartsWithAsciiInsensitive(
+bool MatchesLocalePrefix(
     std::string_view value, std::string_view prefix) noexcept {
     if (value.size() < prefix.size()) return false;
+    // A script or region may be followed by another subtag, never a partial match.
+    if (value.size() != prefix.size() &&
+        (value[prefix.size()] != '-' || value.size() == prefix.size() + 1)) return false;
     for (std::size_t index = 0; index < prefix.size(); ++index) {
         const auto actual = static_cast<unsigned char>(value[index]);
         const auto expected = static_cast<unsigned char>(prefix[index]);
@@ -85,6 +89,10 @@ std::optional<std::uint8_t> InspectFormat(
     std::string_view text, std::string* reason = nullptr) {
     std::uint8_t mask{};
     for (std::size_t index = 0; index < text.size();) {
+        if (text[index] == '\0') {
+            if (reason != nullptr) *reason = "message contains an embedded NUL";
+            return std::nullopt;
+        }
         if (text[index] == '{') {
             if (index + 1 < text.size() && text[index + 1] == '{') {
                 index += 2;
@@ -122,21 +130,28 @@ bool ValidPluginMessageKey(const std::string_view key) noexcept {
     });
 }
 
+Json ParseCatalogJson(std::string_view text) {
+    // The JSON reader treats a raw NUL as EOF, even inside a sized input.
+    if (text.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("catalog contains a raw NUL byte");
+    }
+    return Json::parse(text);
+}
+
 ParsedCatalog ParseCatalogDocument(
     std::string_view json, Locale expected_locale, bool require_complete) {
     ParsedCatalog result;
     result.messages.resize(kMessageCount);
     result.argument_masks.resize(kMessageCount);
     try {
-        const Json document = Json::parse(json);
+        const Json document = ParseCatalogJson(json);
         if (!document.is_object()) {
             result.diagnostics.push_back({"", "host catalog root must be an object"});
             return result;
         }
         if (!document.contains("schemaVersion") ||
             !document.at("schemaVersion").is_number_unsigned() ||
-            document.at("schemaVersion").get<std::uint32_t>() !=
-                kHostCatalogSchemaVersion) {
+            document.at("schemaVersion") != kHostCatalogSchemaVersion) {
             result.diagnostics.push_back(
                 {"/schemaVersion", "unsupported host catalog schema version"});
             return result;
@@ -261,19 +276,17 @@ Locale ResolveLocale(
 #if ABC_I18N_ENABLE_ZH_TW
     if (preference == LanguagePreference::ZhTw) return Locale::ZhTw;
 
-    if ((windows_locale_name.size() == 5 &&
-            (StartsWithAsciiInsensitive(windows_locale_name, "zh-TW") ||
-             StartsWithAsciiInsensitive(windows_locale_name, "zh-HK") ||
-             StartsWithAsciiInsensitive(windows_locale_name, "zh-MO"))) ||
-        StartsWithAsciiInsensitive(windows_locale_name, "zh-Hant")) {
+    if (MatchesLocalePrefix(windows_locale_name, "zh-TW") ||
+        MatchesLocalePrefix(windows_locale_name, "zh-HK") ||
+        MatchesLocalePrefix(windows_locale_name, "zh-MO") ||
+        MatchesLocalePrefix(windows_locale_name, "zh-Hant")) {
         return Locale::ZhTw;
     }
 #endif
 
-    if ((windows_locale_name.size() == 5 &&
-            (StartsWithAsciiInsensitive(windows_locale_name, "zh-CN") ||
-             StartsWithAsciiInsensitive(windows_locale_name, "zh-SG"))) ||
-        StartsWithAsciiInsensitive(windows_locale_name, "zh-Hans")) {
+    if (MatchesLocalePrefix(windows_locale_name, "zh-CN") ||
+        MatchesLocalePrefix(windows_locale_name, "zh-SG") ||
+        MatchesLocalePrefix(windows_locale_name, "zh-Hans")) {
         return Locale::ZhCn;
     }
     return Locale::EnUs;
@@ -289,17 +302,15 @@ UserLocaleResolution ResolveUserLocale(LanguagePreference preference) noexcept {
         locale_name.data(), static_cast<int>(locale_name.size()));
     if (length <= 1) return {Locale::EnUs, true};
 
+    // A UTF-16 code unit needs at most three UTF-8 bytes, including when
+    // paired with a second code unit. Keep this noexcept path allocation-free.
+    std::array<char, 3 * LOCALE_NAME_MAX_LENGTH> utf8_name;
     const int utf8_length = WideCharToMultiByte(
         CP_UTF8, WC_ERR_INVALID_CHARS, locale_name.data(), length - 1,
-        nullptr, 0, nullptr, nullptr);
+        utf8_name.data(), static_cast<int>(utf8_name.size()), nullptr, nullptr);
     if (utf8_length <= 0) return {Locale::EnUs, true};
-    std::string utf8_name(static_cast<std::size_t>(utf8_length), '\0');
-    if (WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, locale_name.data(), length - 1,
-            utf8_name.data(), utf8_length, nullptr, nullptr) != utf8_length) {
-        return {Locale::EnUs, true};
-    }
-    return {ResolveLocale(preference, utf8_name), false};
+    return {ResolveLocale(preference,
+        std::string_view(utf8_name.data(), static_cast<std::size_t>(utf8_length))), false};
 }
 
 std::string_view LocaleName(Locale locale) noexcept {
@@ -421,7 +432,7 @@ TranslatorLoadResult LoadHostCatalog(
     const auto load_failure = [&](std::string message) {
         auto result = ParseHostCatalog(requested_locale);
         if (result.translator != nullptr) {
-            result.diagnostics = {{path.string(), std::move(message)}};
+            result.diagnostics = {{PathToUtf8(path), std::move(message)}};
         }
         return result;
     };
@@ -443,7 +454,7 @@ TranslatorLoadResult LoadHostCatalog(
     }
     auto result = ParseHostCatalog(requested_locale, contents);
     for (auto& diagnostic : result.diagnostics) {
-        diagnostic.path = path.string() + diagnostic.path;
+        diagnostic.path = PathToUtf8(path) + diagnostic.path;
     }
     return result;
 }
@@ -464,13 +475,12 @@ PluginCatalogLoadResult ParsePluginCatalog(
 
     std::unordered_map<std::string, std::pair<std::string, std::uint8_t>> messages;
     try {
-        const Json document = Json::parse(localized_catalog_json);
+        const Json document = ParseCatalogJson(localized_catalog_json);
         if (!document.is_object()) {
             result.diagnostics.push_back({"", "plugin catalog root must be an object"});
         } else if (!document.contains("schemaVersion") ||
                    !document.at("schemaVersion").is_number_unsigned() ||
-                   document.at("schemaVersion").get<std::uint32_t>() !=
-                       kHostCatalogSchemaVersion) {
+                   document.at("schemaVersion") != kHostCatalogSchemaVersion) {
             result.diagnostics.push_back(
                 {"/schemaVersion", "unsupported plugin catalog schema version"});
         } else if (!document.contains("locale") || !document.at("locale").is_string() ||
@@ -530,7 +540,7 @@ PluginCatalogLoadResult LoadPluginCatalog(
         (std::string(LocaleName(requested_locale)) + ".json");
     const auto load_failure = [&](std::string message) {
         auto result = ParsePluginCatalog(requested_locale);
-        result.diagnostics = {{path.string(), std::move(message)}};
+        result.diagnostics = {{PathToUtf8(path), std::move(message)}};
         return result;
     };
     std::error_code error;
@@ -549,7 +559,7 @@ PluginCatalogLoadResult LoadPluginCatalog(
     }
     auto result = ParsePluginCatalog(requested_locale, contents);
     for (auto& diagnostic : result.diagnostics) {
-        diagnostic.path = path.string() + diagnostic.path;
+        diagnostic.path = PathToUtf8(path) + diagnostic.path;
     }
     return result;
 }

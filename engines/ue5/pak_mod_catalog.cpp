@@ -421,7 +421,9 @@ void AddAsset(PakModCatalogEntry &row, IndexedAsset asset, const PakModCatalogPo
         if (!rule.primary_extension.empty() && path.ends_with(rule.primary_extension) &&
             std::any_of(
                 rule.primary_path_fragments.begin(), rule.primary_path_fragments.end(),
-                [&](const auto &fragment) { return path.find(fragment) != std::string::npos; }))
+                [&](const auto &fragment) { return path.find(fragment) != std::string::npos; }) &&
+            (!rule.exclude_primary ||
+             !rule.exclude_primary(path, std::string_view(path).substr(begin, end - begin))))
             row.model_vehicles.insert(token);
     }
 }

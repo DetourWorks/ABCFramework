@@ -1,6 +1,9 @@
 #pragma once
 
 #include <abc/brand_config.hpp>
+#if __has_include(<abc/runtime_callbacks.hpp>)
+#include <abc/runtime_callbacks.hpp>
+#endif
 
 #include <Windows.h>
 
@@ -11,6 +14,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 ABC_NAMESPACE_BEGIN
@@ -157,11 +161,26 @@ public:
      * ordering without dragging RuntimeDispatchers in. */
     void SetAffinityExecutors(ServiceAffinityExecutors executors) noexcept;
     [[nodiscard]] DWORD Build() noexcept;
-    [[nodiscard]] DWORD StartAll(
-        std::stop_token stop_token = {}, WaitPump wait_pump = {}) noexcept;
+    [[nodiscard]] DWORD StartAllWithPump(std::stop_token stop_token, WaitPump wait_pump) noexcept;
+    [[nodiscard]] DWORD StartServiceWithPump(
+        std::string_view service_id, std::stop_token stop_token, WaitPump wait_pump) noexcept;
+#ifdef ABC_RUNTIME_BASIC_CALLBACKS
+    [[nodiscard]] DWORD StartAll(std::stop_token stop_token = {}) noexcept {
+        return StartAllWithPump(stop_token, {});
+    }
     [[nodiscard]] DWORD StartService(
-        std::string_view service_id, std::stop_token stop_token = {},
-        WaitPump wait_pump = {}) noexcept;
+        std::string_view service_id, std::stop_token stop_token = {}) noexcept {
+        return StartServiceWithPump(service_id, stop_token, {});
+    }
+#else
+    [[nodiscard]] DWORD StartAll(std::stop_token stop_token = {}, WaitPump wait_pump = {}) noexcept {
+        return StartAllWithPump(stop_token, std::move(wait_pump));
+    }
+    [[nodiscard]] DWORD StartService(std::string_view service_id, std::stop_token stop_token = {},
+        WaitPump wait_pump = {}) noexcept {
+        return StartServiceWithPump(service_id, stop_token, std::move(wait_pump));
+    }
+#endif
     [[nodiscard]] DWORD WaitForAsync(std::stop_token stop_token = {}) noexcept;
     /* Cancels incomplete starts but RETAINS Ready services so the reverse-order StopAll
      * still has something to stop.  A startup that was aborted halfway is exactly when
@@ -169,7 +188,12 @@ public:
     void CancelStartup() noexcept;
     // Returns the first error from this teardown pass; earlier startup errors
     // remain in Snapshot().error and do not turn a clean stop into a new failure.
-    DWORD StopAll(WaitPump wait_pump = {}) noexcept;
+    DWORD StopAllWithPump(WaitPump wait_pump = {}) noexcept;
+#ifdef ABC_RUNTIME_BASIC_CALLBACKS
+    void StopAll() noexcept { static_cast<void>(StopAllWithPump()); }
+#else
+    DWORD StopAll(WaitPump wait_pump = {}) noexcept { return StopAllWithPump(std::move(wait_pump)); }
+#endif
 
     [[nodiscard]] ServiceGraphSnapshot Snapshot() const;
 

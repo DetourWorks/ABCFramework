@@ -348,6 +348,9 @@ void D3d12Surface(const Command& command, const ImDrawCmd& draw_command) noexcep
         constants.tint[3] = 1.0F;
         constants.light[3] = 1.0F;
     }
+    // A clipped first pane still starts a new run. ImGui or another callback
+    // may have replaced the pipeline since the preceding visible pane.
+    if (!command.can_reuse_surface_state) renderer->surface_pipeline_ready = false;
     D3D12_RECT scissor{0, 0, static_cast<LONG>(renderer->width),
         static_cast<LONG>(renderer->height)};
     if (command.clip) {
@@ -357,9 +360,7 @@ void D3d12Surface(const Command& command, const ImDrawCmd& draw_command) noexcep
         scissor.bottom = (std::min)(scissor.bottom, static_cast<LONG>(draw_command.ClipRect.w));
         if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) return;
     }
-    const bool reuse =
-        renderer->uses_host_heap && command.can_reuse_surface_state && renderer->surface_pipeline_ready;
-    if (!reuse) {
+    if (!renderer->surface_pipeline_ready) {
         if (!renderer->uses_host_heap) {
             ID3D12DescriptorHeap* const heaps[]{renderer->srv_heap.Get()};
             list->SetDescriptorHeaps(1, heaps);

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <abc/brand_config.hpp>
+#if __has_include(<abc/product_names.hpp>)
+#include <abc/product_names.hpp>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -32,6 +35,19 @@ enum class PluginResourceKind : std::uint8_t {
     Input,
     Notification,
     Diagnostics,
+    // Preserve the resource IDs published by each host before extraction.
+    // Kinds introduced by the other host follow the original sequence.
+#ifdef ABC_MENU_ITEM_ALIAS
+    MenuItem,
+    ABC_MENU_ITEM_ALIAS = MenuItem,
+    Json,
+    Web,
+    GameStopCleanup,
+    CameraControl,
+    Scene,
+    RuntimeSubscription,
+    MotionControl,
+#else
     Json,
     Scene,
     RuntimeSubscription,
@@ -39,6 +55,13 @@ enum class PluginResourceKind : std::uint8_t {
     GameStopCleanup,
     MotionControl,
     MenuItem,
+    CameraControl,
+#endif
+#ifdef ABC_SCENE_ALIAS
+    ABC_SCENE_ALIAS = Scene,
+    ABC_SUBSCRIPTION_ALIAS = RuntimeSubscription,
+    ABC_MOTION_ALIAS = MotionControl,
+#endif
 };
 
 const char* PluginResourceKindName(PluginResourceKind kind) noexcept;
@@ -73,8 +96,13 @@ public:
         std::string owner, std::uint64_t generation,
         PluginResourceKind kind, std::string label, Revoker revoker = {});
     bool Release(std::uint64_t token) noexcept;
-    bool Release(
+    bool ReleaseOwned(
         std::string_view owner, std::uint64_t generation, std::uint64_t token) noexcept;
+#ifndef ABC_LEDGER_SINGLE_RELEASE
+    bool Release(std::string_view owner, std::uint64_t generation, std::uint64_t token) noexcept {
+        return ReleaseOwned(owner, generation, token);
+    }
+#endif
     /* Revoke everything owned by (owner, generation).  Returns how many were revoked. */
     std::size_t Revoke(std::string_view owner, std::uint64_t generation) noexcept;
     /* Staged shutdown: revoke everything except one category, so a resource can

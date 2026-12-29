@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 ABC_NAMESPACE_BEGIN
@@ -28,8 +27,8 @@ public:
 private:
     std::vector<AvailablePluginVersion> plugins_;
     std::vector<AvailableServiceVersion> services_;
-    std::unordered_map<std::string, std::size_t> plugin_index_;
-    std::unordered_map<std::string, std::size_t> service_index_;
+    detail::PluginIdIndex plugin_index_;
+    detail::PluginIdIndex service_index_;
     std::vector<std::string> duplicate_ids_;
 };
 

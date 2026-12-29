@@ -1,4 +1,5 @@
 #include <abc/brand_config.hpp>
+#include <abc/path_utf8.hpp>
 /* PluginHost implementation.
  *
  * The lifecycle below is the contract in the public plugin ABI, enforced rather than
@@ -23,8 +24,10 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstring>
 #include <cstddef>
+#include <optional>
 #include <utility>
 
 ABC_NAMESPACE_BEGIN
@@ -71,8 +74,23 @@ struct PluginHost::Loaded {
     void* context{};
     bool unloaded{};
     bool stop_callback_pending{};
+    std::optional<std::string> error_before_retry;
     bool stop_callback_failed{};
     bool unload_callback_failed{};
+
+    void ReportRetry(std::string& host_error, std::string error) {
+        // Repeated shutdown attempts must not replace the original callback failure.
+        if (!error_before_retry) error_before_retry.emplace(std::move(record.last_error));
+        record.last_error = std::move(error);
+        host_error = record.last_error;
+    }
+
+    void FinishRetry(std::string& host_error) {
+        if (!error_before_retry) return;
+        if (host_error == record.last_error) host_error.clear();
+        record.last_error = std::move(*error_before_retry);
+        error_before_retry.reset();
+    }
 };
 
 PluginHost::PluginHost(std::shared_ptr<IPluginModuleLoader> module_loader, PluginLoadPolicy load_policy)
@@ -122,7 +140,7 @@ const PluginHost::Loaded* PluginHost::Get(std::string_view id) const {
 std::string PluginHost::Load(const std::filesystem::path& dll_path) {
     last_error_.clear();
     if (!IsLoadableFile(dll_path)) {
-        last_error_ = "plugin file not found: " + dll_path.string();
+        last_error_ = "plugin file not found: " + PathToUtf8(dll_path);
         return {};
     }
 
@@ -235,7 +253,8 @@ std::string PluginHost::Load(const std::filesystem::path& dll_path) {
             return {};
         }
     }
-    if (Get(loaded->record.id) != nullptr) {
+    const auto* previous = Get(loaded->record.id);
+    if (previous != nullptr && !previous->unloaded) {
         last_error_ = "duplicate plugin id: " + loaded->record.id;
         reject();
         return {};
@@ -262,6 +281,10 @@ std::string PluginHost::Load(const std::filesystem::path& dll_path) {
 
     loaded->record.state = PluginState::Loaded;
     const std::string id = loaded->record.id;
+    // Keep the previous stopped record until its replacement has loaded.
+    if (previous != nullptr) {
+        std::erase_if(plugins_, [previous](const auto& item) { return item.get() == previous; });
+    }
     plugins_.push_back(std::move(loaded));
     return id;
 }
@@ -298,6 +321,8 @@ bool PluginHost::Start(std::string_view id) {
         last_error_ = plugin->record.last_error;
         return false;
     }
+    plugin->record.last_error.clear();
+    last_error_.clear();
     plugin->record.state = PluginState::Started;
     return true;
 }
@@ -315,6 +340,8 @@ PluginStopReport PluginHost::Stop(std::string_view id, std::chrono::milliseconds
         return report;
     }
 
+    deadline = (std::max)(deadline, std::chrono::milliseconds::zero());
+    const bool retrying_stop = plugin->record.state == PluginState::Stopping;
     plugin->record.state = PluginState::Stopping;
     if (plugin->scope) {
         // 1. No new ordinary callbacks.  Anything already inside is still running and
@@ -324,13 +351,13 @@ PluginStopReport PluginHost::Stop(std::string_view id, std::chrono::milliseconds
         report.drained = plugin->scope->BeginStop(deadline);
         report.in_flight_at_timeout = plugin->scope->InFlightCallbacks();
         if (!report.drained) {
-            plugin->record.last_error = "plugin callbacks did not drain before stop";
-            last_error_ = plugin->record.last_error;
+            plugin->ReportRetry(last_error_,
+                    "plugin callbacks did not drain before stop: " + plugin->record.id);
             return report;
         }
         // 3. Tear down everything except the task category: on_stop is itself about to
         //    run as a task, and revoking it would revoke the callback we are calling.
-        plugin->scope->RevokeAllExcept(PluginResourceKind::Task);
+        report.revoked = plugin->scope->RevokeAllExcept(PluginResourceKind::Task);
     }
 
     if (plugin->stop_callback_pending && plugin->descriptor.on_stop != nullptr) {
@@ -341,14 +368,16 @@ PluginStopReport PluginHost::Stop(std::string_view id, std::chrono::milliseconds
         if (plugin->scope) {
             lease = plugin->scope->AcquireLifecycleLease(plugin->record.generation);
             if (!lease) {
-                plugin->record.last_error = "plugin stop lifecycle lease is unavailable";
-                last_error_ = plugin->record.last_error;
+                plugin->ReportRetry(last_error_,
+                        "plugin stop lifecycle lease is unavailable: " + plugin->record.id);
                 return report;
             }
         }
         abi::StatusV1 status{};
+        const auto timeout_ms = static_cast<uint32_t>((std::min)(
+            deadline.count(), static_cast<std::int64_t>(UINT32_MAX)));
         const bool called = InvokePlugin([&] { status = plugin->descriptor.on_stop(
-            plugin->context, static_cast<uint32_t>(deadline.count())); },
+            plugin->context, timeout_ms); },
             plugin->record.last_error, "plugin on_stop raised an exception");
         if (!called || status.code != abi::kSTATUS_V1_OK) {
             if (called) {
@@ -365,8 +394,9 @@ PluginStopReport PluginHost::Stop(std::string_view id, std::chrono::milliseconds
     if (plugin->scope) {
         // 4. Anything it registered during on_stop also goes, so the ledger is empty
         //    before Unload is allowed to consider the DLL releasable.
-        report.revoked = plugin->scope->RevokeAll();
+        report.revoked += plugin->scope->RevokeAll();
     }
+    if (retrying_stop) plugin->FinishRetry(last_error_);
     plugin->record.state = PluginState::Stopped;
     report.stopped = true;
     return report;
@@ -379,7 +409,11 @@ bool PluginHost::Unload(std::string_view id, std::chrono::milliseconds deadline)
         return false;
     }
     if (plugin->stop_callback_failed || plugin->unload_callback_failed) return false;
-    const auto unload_deadline = std::chrono::steady_clock::now() + deadline;
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    const auto available = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
+    const auto unload_deadline = deadline >= available ? Clock::time_point::max()
+        : now + (std::max)(deadline, std::chrono::milliseconds::zero());
     if (plugin->record.state != PluginState::Stopped && !Stop(id, deadline).stopped) return false;
 
     // The last gate.  If something is still executing it is almost always a plugin that
@@ -388,16 +422,14 @@ bool PluginHost::Unload(std::string_view id, std::chrono::milliseconds deadline)
     if (plugin->scope) {
         const std::size_t in_flight = plugin->scope->InFlightCallbacks();
         if (in_flight != 0) {
-            last_error_ = "refusing to unload " + plugin->record.id + ": " +
-                          std::to_string(in_flight) + " callback(s) still in flight";
-            plugin->record.last_error = last_error_;
+            plugin->ReportRetry(last_error_, "refusing to unload " + plugin->record.id + ": " +
+                          std::to_string(in_flight) + " callback(s) still in flight");
             return false;
         }
     }
 
     if (plugin->module && !plugin->module->QuiesceThreads(unload_deadline)) {
-        last_error_ = "plugin image threads did not quiesce: " + plugin->record.id;
-        plugin->record.last_error = last_error_;
+        plugin->ReportRetry(last_error_, "plugin image threads did not quiesce: " + plugin->record.id);
         return false;
     }
     if (plugin->descriptor.on_unload != nullptr) {
@@ -414,14 +446,14 @@ bool PluginHost::Unload(std::string_view id, std::chrono::milliseconds deadline)
 
     if (plugin->module != nullptr) {
         if (!plugin->module->Unload(unload_deadline)) {
-            last_error_ = "plugin image threads did not quiesce: " + plugin->record.id;
-            plugin->record.last_error = last_error_;
+            plugin->ReportRetry(last_error_, "plugin image threads did not quiesce: " + plugin->record.id);
             plugin->record.state = PluginState::Failed;
             return false;
         }
         plugin->module.reset();
     }
     plugin->unloaded = true;
+    plugin->FinishRetry(last_error_);
     plugin->record.state = PluginState::Stopped;
     return true;
 }

@@ -1,6 +1,10 @@
 #include <abc/plugin_manager.hpp>
+#include "plugin_publication.hpp"
 #include <abc/plugin_module_loader.hpp>
+#include <abc/ui_service_abi.hpp>
+#include <abc/runtime_session.hpp>
 
+#include <abc/file_move.hpp>
 #include <abc/json.hpp>
 #include "abc/hook_manager.hpp"
 #include "abc/i18n.hpp"
@@ -24,7 +28,6 @@
 #include <cmath>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <numeric>
@@ -33,6 +36,7 @@
 #include <iomanip>
 #include <limits>
 #include <malloc.h>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -43,11 +47,19 @@
 ABC_NAMESPACE_BEGIN
 
 struct PluginCacheOwnerLease final {
-    explicit PluginCacheOwnerLease(HANDLE value) noexcept : value(value) {}
+    PluginCacheOwnerLease() = default;
     ~PluginCacheOwnerLease() {
-        if (value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        std::error_code error;
+        if (value != INVALID_HANDLE_VALUE) {
+            CloseHandle(value);
+            RemovePluginCacheTree(directory, error);
+        } else if (!directory.empty()) {
+            // Never recurse into an unclaimed directory on acquisition failure.
+            std::filesystem::remove(directory, error);
+        }
     }
 
+    std::filesystem::path directory;
     PluginCacheOwnerLease(const PluginCacheOwnerLease&) = delete;
     PluginCacheOwnerLease& operator=(const PluginCacheOwnerLease&) = delete;
 
@@ -64,13 +76,51 @@ std::atomic<std::uint64_t> g_draw_calls{};
 abc::ThreadLocalObject<std::string> g_loading_plugin_id;
 abc::ThreadLocalObject<std::filesystem::path> g_loading_package_directory;
 abc::ThreadLocalScalar<abc::LogThreadDomain> g_log_thread_domain;
-abc::ThreadLocalScalar<abc::PluginScope*> g_callback_scope;
-abc::ThreadLocalScalar<std::uint64_t> g_callback_generation;
-abc::ThreadLocalScalar<bool> g_lifecycle_callback;
+struct CallbackFrame {
+    std::shared_ptr<abc::PluginScope> scope;
+    std::uint64_t generation;
+    bool lifecycle;
+};
+abc::ThreadLocalScalar<const CallbackFrame*> g_callback_frame;
 abc::ThreadLocalScalar<std::unique_lock<std::mutex>*> g_lifecycle_plugin_lock;
 
 constexpr std::chrono::milliseconds kEnablementStopTimeout{5000};
+constexpr auto kPublicationRetryMs = PluginFileWatcherOptions{}.debounce.count();
 constexpr std::wstring_view kPluginCacheOwnerFile{L".owner.lock"};
+
+abc::PluginEnablementStore EnablementFor(const std::filesystem::path& root) {
+    return abc::PluginEnablementStore(root / L"config" / L"plugin-enablement.json");
+}
+
+// The editor can open the published name after the watcher signals but
+// before maintenance reads it. Hold a shared read lease for the load, allowing
+// atomic replacement. A sharing violation needs another read even if closing
+// the handle never signals a directory change. Parse errors wait for an edit.
+bool LoadPublishedEnablement(const std::filesystem::path& root, abc::PluginEnablementStore& store,
+    std::atomic_bool& pending, std::atomic<std::uint64_t>& deadline, std::string& error) {
+    const auto file = root / L"config" / L"plugin-enablement.json";
+    const HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_SHARING_VIOLATION) {
+            // Retry at the publication cadence, even when closing the writer
+            // produces no new notification. Preserve an earlier package retry.
+            const auto now = GetTickCount64();
+            const auto retry = now + PluginConfigWatcherOptions{}.debounce.count();
+            auto due = deadline.load(std::memory_order_acquire);
+            pending.store(true, std::memory_order_release);
+            if (due <= now || due > retry) {
+                deadline.compare_exchange_strong(due, retry, std::memory_order_release);
+            }
+            return false;
+        }
+        // Load handles missing documents and reports permanent failures.
+        return store.Load(&error);
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> lease(handle, CloseHandle);
+    return store.Load(&error);
+}
+
 bool QuiescePluginModule(const std::unique_ptr<IPluginModule>& module,
     std::chrono::steady_clock::time_point deadline) noexcept {
     return !module || module->QuiesceThreads(deadline);
@@ -91,81 +141,19 @@ std::unique_ptr<abc::ScopedPlatformServices> CreatePlatformServices(
         std::move(memory_services), std::move(ledger));
 }
 
-std::optional<DWORD> CacheDirectoryProcessId(const std::filesystem::path& directory) noexcept {
-    const std::string name = directory.filename().string();
-    if (name.empty()) return std::nullopt;
-    std::uint32_t value{};
-    const auto parsed = std::from_chars(name.data(), name.data() + name.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() || value == 0) {
-        return std::nullopt;
-    }
-    return static_cast<DWORD>(value);
-}
-
-bool CacheDirectoryHasOwner(const std::filesystem::path& directory) noexcept {
-    const std::filesystem::path owner_file = directory / kPluginCacheOwnerFile;
-    const HANDLE owner = CreateFileW(
-        owner_file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (owner != INVALID_HANDLE_VALUE) {
-        CloseHandle(owner);
-        return false;
-    }
-    const DWORD error = GetLastError();
-    if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return true;
-    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
-    return true;
-}
-
-void PruneStalePluginCaches(const std::filesystem::path& cache_root) noexcept {
-    std::vector<std::filesystem::path> stale;
-    std::error_code error;
-    for (std::filesystem::directory_iterator iterator(cache_root, error), end;
-         !error && iterator != end; iterator.increment(error)) {
-        const auto process_id = CacheDirectoryProcessId(iterator->path());
-        if (!process_id || !iterator->is_directory(error)) {
-            error.clear();
-            continue;
-        }
-        if (!CacheDirectoryHasOwner(iterator->path())) {
-            stale.push_back(iterator->path());
-        }
-    }
-    for (const std::filesystem::path& directory : stale) {
-        error.clear();
-        std::filesystem::remove_all(directory, error);
-    }
-}
-
 std::unique_ptr<PluginCacheOwnerLease> AcquirePluginCacheOwner(
-    const std::filesystem::path& cache_root,
-    const std::filesystem::path& process_cache) {
-    PruneStalePluginCaches(cache_root);
-    std::error_code error;
-    std::filesystem::remove_all(process_cache, error);
-    error.clear();
-    std::filesystem::create_directories(process_cache, error);
-    if (error) {
+    const std::filesystem::path& plugin_directory) {
+    auto lease = std::make_unique<PluginCacheOwnerLease>();
+    lease->directory = CreatePluginCacheDirectory(plugin_directory);
+    const auto owner_file = lease->directory / kPluginCacheOwnerFile;
+    lease->value = CreateFileW(owner_file.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (lease->value == INVALID_HANDLE_VALUE) {
+        const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
         throw std::filesystem::filesystem_error(
-            "plugin cache directory could not be created", process_cache, error);
+            "plugin cache ownership could not be acquired", owner_file, error);
     }
-    const std::filesystem::path owner_file = process_cache / kPluginCacheOwnerFile;
-    const HANDLE owner = CreateFileW(
-        owner_file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (owner == INVALID_HANDLE_VALUE) {
-        const std::error_code owner_error(
-            static_cast<int>(GetLastError()), std::system_category());
-        std::filesystem::remove_all(process_cache, error);
-        throw std::filesystem::filesystem_error(
-            "plugin cache ownership could not be acquired", owner_file, owner_error);
-    }
-    return std::make_unique<PluginCacheOwnerLease>(owner);
-}
-
-void RemoveEmptyPluginCacheRoot(const std::filesystem::path& cache_root) noexcept {
-    std::error_code error;
-    static_cast<void>(std::filesystem::remove(cache_root, error));
+    return lease;
 }
 
 class ScopedLogThreadDomain final {
@@ -187,37 +175,37 @@ public:
         std::shared_ptr<abc::PluginScope> scope,
         std::uint64_t generation,
         bool lifecycle) noexcept
-        : scope_(std::move(scope)),
-          previous_scope_(g_callback_scope.Get()),
-          previous_generation_(g_callback_generation.Get()),
-          previous_lifecycle_(g_lifecycle_callback.Get()) {
-        g_callback_scope.Set(scope_.get());
-        g_callback_generation.Set(generation);
-        g_lifecycle_callback.Set(lifecycle);
+        : frame_{std::move(scope), generation, lifecycle}, previous_(g_callback_frame.Get()) {
+        g_callback_frame.Set(&frame_);
+    }
+
+    // Update and render already retain the scope in this frame. Pair the same
+    // generation barrier with that owner instead of retaining the barrier twice.
+    [[nodiscard]] bool EnterFrame() noexcept {
+        if (!frame_.scope) return true;
+        entered_ = frame_.scope->TryEnterCallbackFast(frame_.generation);
+        return entered_;
     }
 
     ~ScopedPluginCallback() {
-        g_callback_scope.Set(previous_scope_);
-        g_callback_generation.Set(previous_generation_);
-        g_lifecycle_callback.Set(previous_lifecycle_);
+        g_callback_frame.Set(previous_);
+        if (entered_) frame_.scope->LeaveCallbackFast();
     }
 
     ScopedPluginCallback(const ScopedPluginCallback&) = delete;
     ScopedPluginCallback& operator=(const ScopedPluginCallback&) = delete;
 
 private:
-    std::shared_ptr<abc::PluginScope> scope_;
-    abc::PluginScope* previous_scope_{};
-    std::uint64_t previous_generation_{};
-    bool previous_lifecycle_{};
+    // Restore the enclosing callback before releasing this generation's owner.
+    const CallbackFrame frame_;
+    const CallbackFrame* const previous_;
+    bool entered_{};
 };
 
-abc::PluginScope::CallbackLease AcquireCurrentCallbackLease() noexcept {
-    abc::PluginScope* scope = g_callback_scope.Get();
-    if (scope == nullptr) return {};
-    return g_lifecycle_callback.Get()
-        ? scope->AcquireLifecycleLease(g_callback_generation.Get())
-        : scope->AcquireCallback(g_callback_generation.Get());
+bool MatchesCallback(const abc::PluginScope* scope, std::uint64_t generation, bool lifecycle) noexcept {
+    const auto* frame = g_callback_frame.Get();
+    return frame && frame->scope.get() == scope && frame->generation == generation &&
+        frame->lifecycle == lifecycle;
 }
 
 std::chrono::steady_clock::time_point StopDeadlineAfter(
@@ -317,7 +305,8 @@ std::string SerializeUiWindowState(
 
 PersistentUiState ParseUiWindowState(
     const nlohmann::json& document) {
-    if (!document.is_object() || document.value("schemaVersion", 0U) != 1U ||
+    if (!document.is_object() || !document.contains("schemaVersion") ||
+        !document["schemaVersion"].is_number_integer() || document["schemaVersion"] != 1 ||
         !document.contains("windows") || !document["windows"].is_array() ||
         document["windows"].size() > kMaximumUiPersistentWindows) {
         throw std::runtime_error("UI window state document is invalid");
@@ -416,7 +405,7 @@ struct CallbackMetrics {
     std::uint64_t slow_calls{};
     std::array<double, 512> milliseconds{};
     ActivityWindow activity;
-    mutable std::mutex mutex;
+    mutable std::shared_mutex mutex;
     mutable std::uint64_t cached_calls{};
     mutable CallbackMetricsView cached_statistics;
 
@@ -550,6 +539,8 @@ struct PluginUiProxyContext {
     // on_draw runs for the overlay alone: the plugin's windows are closed, so
     // begin_window opens nothing and the matching end_window draws nothing.
     bool overlay_only{};
+    bool persistent_only{};
+    abc::UiResourceHandle presented{}, focus_next{};
     UiStackEntryKind window_begin_kind{UiStackEntryKind::Window};
     UiStackEntryKind window_end_kind{UiStackEntryKind::Window};
     abc::UiResourceHandle window_resource{};
@@ -621,9 +612,7 @@ PluginUiProxyContext* UiProxyContext(void* user) noexcept {
 abc::PluginScope::CallbackLease AcquireUiCallback(
     const PluginUiProxyContext* context) noexcept {
     if (context == nullptr || context->scope == nullptr ||
-        g_callback_scope.Get() != context->scope.get() ||
-        g_callback_generation.Get() != context->generation ||
-        g_lifecycle_callback.Get() ||
+        !MatchesCallback(context->scope.get(), context->generation, false) ||
         g_log_thread_domain.Get() != abc::LogThreadDomain::Render) {
         return {};
     }
@@ -633,9 +622,7 @@ abc::PluginScope::CallbackLease AcquireUiCallback(
 abc::PluginScope::CallbackLease AcquireUiStateCallback(
     const PluginUiProxyContext* context) noexcept {
     if (context == nullptr || context->scope == nullptr ||
-        g_callback_scope.Get() != context->scope.get() ||
-        g_callback_generation.Get() != context->generation ||
-        g_lifecycle_callback.Get() ||
+        !MatchesCallback(context->scope.get(), context->generation, false) ||
         (g_log_thread_domain.Get() != abc::LogThreadDomain::Render &&
          g_log_thread_domain.Get() != abc::LogThreadDomain::Game)) {
         return {};
@@ -666,7 +653,7 @@ void ABC_CALL ProxySetNextWindowSize(
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
     if (context != nullptr && context->scope != nullptr && !callback) return;
-    if (context != nullptr && context->service != nullptr &&
+    if (context != nullptr && !context->overlay_only && context->service != nullptr &&
         context->service->set_next_window_size != nullptr) {
         context->service->set_next_window_size(
             context->service->user, width, height, condition);
@@ -1221,7 +1208,7 @@ void ABC_CALL ProxySetNextWindowSizeConstraints(
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
     if (context != nullptr && context->scope != nullptr && !callback) return;
-    if (context != nullptr &&
+    if (context != nullptr && !context->overlay_only &&
         HasUiField<decltype(abi::UiServiceV1::set_next_window_size_constraints)>(
             context->service,
             offsetof(abi::UiServiceV1, set_next_window_size_constraints)) &&
@@ -1498,16 +1485,42 @@ void ABC_CALL ProxyDrawScreenText(void* user, float x, float y, abi::StringViewV
 #endif
 
 
-#if ABC_SDK_UI_HAS_COMBO
-int ABC_CALL ProxyCombo(void* user, abi::StringViewV1 label,
-    const abi::StringViewV1* items, std::size_t item_count, std::size_t* selected_index) {
+#if ABC_SDK_UI_HAS_COMBO || ABC_SDK_UI_HAS_ITEM_DRAWING
+template <typename Field, typename... Args>
+int ForwardUiOperation(void* user, std::size_t offset,
+    Field abi::UiServiceV1::* operation, Args... args) {
     const auto* context = UiProxyContext(user);
     auto callback = AcquireUiCallback(context);
     const auto* service = context != nullptr ? context->service : nullptr;
-    if ((context != nullptr && context->scope != nullptr && !callback) ||
-        !HasUiOperation(service, offsetof(abi::UiServiceV1, combo), &abi::UiServiceV1::combo))
+    if ((context && context->scope && !callback) || !HasUiOperation(service, offset, operation))
         return 0;
-    return service->combo(service->user, label, items, item_count, selected_index);
+    return (service->*operation)(service->user, args...);
+}
+#endif
+
+#if ABC_SDK_UI_HAS_COMBO
+int ABC_CALL ProxyCombo(void* user, abi::StringViewV1 label,
+    const abi::StringViewV1* items, std::size_t item_count, std::size_t* selected_index) {
+    return ForwardUiOperation(user, offsetof(abi::UiServiceV1, combo),
+        &abi::UiServiceV1::combo, label, items, item_count, selected_index);
+}
+#endif
+
+#if ABC_SDK_UI_HAS_ITEM_DRAWING
+int ABC_CALL ProxyItemHoverFraction(void* user, float* fraction) {
+    return ForwardUiOperation(user, offsetof(abi::UiServiceV1, item_hover_fraction),
+        &abi::UiServiceV1::item_hover_fraction, fraction);
+}
+
+int ABC_CALL ProxyDrawItemPrimitives(void* user,
+    const abi::UiScreenPrimitiveV1* primitives, std::size_t count) {
+    return ForwardUiOperation(user, offsetof(abi::UiServiceV1, draw_item_primitives),
+        &abi::UiServiceV1::draw_item_primitives, primitives, count);
+}
+
+int ABC_CALL ProxyItemPointer(void* user, float* x, float* y, std::int32_t* pressed) {
+    return ForwardUiOperation(user, offsetof(abi::UiServiceV1, item_pointer),
+        &abi::UiServiceV1::item_pointer, x, y, pressed);
 }
 #endif
 
@@ -1636,6 +1649,17 @@ abi::UiServiceV1 MakeUiProxy(PluginUiProxyContext* context) noexcept {
     if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, combo), &abi::UiServiceV1::combo))
         proxy.combo = ProxyCombo;
 #endif
+#if ABC_SDK_UI_HAS_ITEM_DRAWING
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, item_hover_fraction),
+                       &abi::UiServiceV1::item_hover_fraction))
+        proxy.item_hover_fraction = ProxyItemHoverFraction;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, draw_item_primitives),
+                       &abi::UiServiceV1::draw_item_primitives))
+        proxy.draw_item_primitives = ProxyDrawItemPrimitives;
+    if (HasUiOperation(context->service, offsetof(abi::UiServiceV1, item_pointer),
+                       &abi::UiServiceV1::item_pointer))
+        proxy.item_pointer = ProxyItemPointer;
+#endif
     proxy.struct_size = static_cast<std::uint32_t>(advertised_size);
     return proxy;
 }
@@ -1684,8 +1708,13 @@ std::string StatusMessage(std::string_view stage, const abi::StatusV1& status) {
 }
 
 void HostLog(abi::CoreLogLevelV1 level, const char* message) {
-    auto callback = AcquireCurrentCallbackLease();
-    if (g_callback_scope.Get() != nullptr && !callback) return;
+    const auto* frame = g_callback_frame.Get();
+    abc::PluginScope::CallbackLease callback;
+    if (frame && frame->scope) {
+        callback = frame->lifecycle ? frame->scope->AcquireLifecycleLease(frame->generation)
+                                    : frame->scope->AcquireCallback(frame->generation);
+        if (!callback) return;
+    }
     if (g_manager != nullptr) g_manager->Log(level, message == nullptr ? "" : message);
 }
 
@@ -1819,9 +1848,8 @@ struct PluginServiceContext {
 abc::PluginScope::CallbackLease AcquireServiceCallback(
     const PluginServiceContext* context) noexcept {
     if (context == nullptr || context->scope == nullptr) return {};
-    const bool is_active_lifecycle_callback = g_lifecycle_callback.Get() &&
-        g_callback_scope.Get() == context->scope.get() &&
-        g_callback_generation.Get() == context->generation;
+    const bool is_active_lifecycle_callback =
+        MatchesCallback(context->scope.get(), context->generation, true);
     return is_active_lifecycle_callback
         ? context->scope->AcquireLifecycleLease(context->generation)
         : context->scope->AcquireCallback(context->generation);
@@ -1836,9 +1864,7 @@ bool ValidServiceContext(const PluginServiceContext* context) noexcept {
 
 bool IsActiveDrawResourceCallback(const PluginServiceContext& context) noexcept {
     return context.scope != nullptr &&
-        g_callback_scope.Get() == context.scope.get() &&
-        g_callback_generation.Get() == context.generation &&
-        !g_lifecycle_callback.Get() &&
+        MatchesCallback(context.scope.get(), context.generation, false) &&
         g_log_thread_domain.Get() == abc::LogThreadDomain::Render;
 }
 
@@ -1852,8 +1878,7 @@ bool IsLifecycleOrWorkerCallback(const PluginServiceContext& context) noexcept {
     if (domain == abc::LogThreadDomain::Lifecycle ||
         domain == abc::LogThreadDomain::Worker) return true;
     return domain == abc::LogThreadDomain::Unknown &&
-        ((g_lifecycle_callback.Get() && g_callback_scope.Get() == context.scope.get() &&
-          g_callback_generation.Get() == context.generation) ||
+        (MatchesCallback(context.scope.get(), context.generation, true) ||
          (context.platform != nullptr && context.platform->IsWorkerThread()));
 }
 
@@ -1948,6 +1973,23 @@ bool ValidGenerationHandle(
 
 abc::UiResourceHandle UiHandle(const abi::GenerationHandleV1 handle) noexcept {
     return {handle.id};
+}
+
+std::optional<abc::UiResourceSnapshot> FindUiResource(
+    const PluginServiceContext& context, const abi::GenerationHandleV1 handle,
+    const abc::UiResourceKind kind) {
+    if (!ValidGenerationHandle(context, handle)) return std::nullopt;
+    // All three services share the same lease table and opaque handle format.
+    auto state = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+    if (!state || state->kind != kind) return std::nullopt;
+    return state;
+}
+
+bool ReleaseUiResource(
+    PluginServiceContext& context, const abi::GenerationHandleV1 handle,
+    const abc::UiResourceKind kind) {
+    return FindUiResource(context, handle, kind) &&
+        context.ui_resources->Release(context.scope, UiHandle(handle));
 }
 
 abi::GenerationHandleV1 GenerationHandle(
@@ -2873,8 +2915,7 @@ abi::StatusV1 ABC_CALL RegisterWindowV1(
 abi::StatusV1 ABC_CALL ReleaseWindowV1(
     void* user, const abi::GenerationHandleV1 handle) {
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
-        if (!ValidGenerationHandle(context, handle) ||
-            !context.ui_resources->Release(context.scope, UiHandle(handle))) {
+        if (!ReleaseUiResource(context, handle, abc::UiResourceKind::Window)) {
             return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "window handle is not live");
         }
         return StatusV1(abi::kSTATUS_V1_OK);
@@ -2889,6 +2930,15 @@ abi::StatusV1 ABC_CALL SetWindowOpenV1(
                 ? context.ui_resources->CloseWindow(context.scope, UiHandle(handle))
                 : context.ui_resources->OpenWindow(context.scope, UiHandle(handle)))) {
             return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "window handle is not live");
+        }
+        // Only an explicit request from this generation's persistent HUD
+        // may open its single report while the rest of the UI stays hidden.
+        if (IsActiveDrawResourceCallback(context) && context.ui_proxy_context &&
+            context.capabilities.HasCapability("ui-overlay-persistent") &&
+            context.ui_resources->WindowGroupState(context.scope).window_count == 1) {
+            auto& proxy = *context.ui_proxy_context;
+            proxy.focus_next = open ? UiHandle(handle) : abc::UiResourceHandle{};
+            if (proxy.persistent_only) proxy.presented = proxy.focus_next;
         }
         return StatusV1(abi::kSTATUS_V1_OK);
     });
@@ -2970,9 +3020,13 @@ abi::StatusV1 ABC_CALL BeginWindowV1(
         {
             ScopedUiProxyWindowKind scoped_kind(
                 *context.ui_proxy_context, UiStackEntryKind::ScopedWindow, UiHandle(handle));
-            result = ui->begin_window(
-                ui->user, {title.data(), title.size()}, &open,
-                ToHostUiWindowFlags(window->flags | flags));
+            auto& proxy = *context.ui_proxy_context;
+            auto host_flags = ToHostUiWindowFlags(window->flags | flags);
+            if (!proxy.overlay_only && proxy.focus_next == UiHandle(handle)) {
+                host_flags |= abc::kPresentHostWindow;
+                proxy.focus_next = {};
+            }
+            result = ui->begin_window(ui->user, {title.data(), title.size()}, &open, host_flags);
         }
         if (context.ui_stack->entries.size() != stack_size + 1U ||
             !context.ui_stack->HasTop(UiStackEntryKind::ScopedWindow, UiHandle(handle))) {
@@ -3007,7 +3061,8 @@ abi::StatusV1 ABC_CALL EndWindowV1(
         if (ui == nullptr || ui->end_window == nullptr) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "window rendering is not active");
         }
-        if (HasUiField<decltype(abi::UiServiceV1::get_window_size)>(
+        if (!context.ui_proxy_context->overlay_only &&
+            HasUiField<decltype(abi::UiServiceV1::get_window_size)>(
                 ui, offsetof(abi::UiServiceV1, get_window_size)) &&
             ui->get_window_size != nullptr) {
             float width{};
@@ -3056,8 +3111,7 @@ abi::StatusV1 ABC_CALL RequestFontV1(
 abi::StatusV1 ABC_CALL ReleaseFontV1(
     void* user, const abi::GenerationHandleV1 handle) {
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
-        if (!ValidGenerationHandle(context, handle) ||
-            !context.ui_resources->Release(context.scope, UiHandle(handle))) {
+        if (!ReleaseUiResource(context, handle, abc::UiResourceKind::Font)) {
             return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "font handle is not live");
         }
         return StatusV1(abi::kSTATUS_V1_OK);
@@ -3080,10 +3134,7 @@ abi::StatusV1 ABC_CALL FontStateV1(
         return StatusV1(abi::kSTATUS_V1_INVALID_ARGUMENT, "font state is invalid");
     }
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
-        if (!ValidGenerationHandle(context, handle)) {
-            return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "font handle is not live");
-        }
-        const auto font = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+        const auto font = FindUiResource(context, handle, abc::UiResourceKind::Font);
         if (!font) return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "font handle is not live");
         *state = {sizeof(*state), ToFontStateFlags(font->state), font->effective_font_size_pixels,
             font->font_scale, font->device_generation,
@@ -3098,10 +3149,7 @@ abi::StatusV1 ABC_CALL PushFontV1(
         if (!IsActiveDrawResourceCallback(context)) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "font rendering is not active");
         }
-        if (!ValidGenerationHandle(context, handle)) {
-            return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "font handle is not live");
-        }
-        const auto font = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+        const auto font = FindUiResource(context, handle, abc::UiResourceKind::Font);
         if (!font) return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "font handle is not live");
         if (font->state == abc::UiResourceState::Failed) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "font atlas build failed");
@@ -3281,8 +3329,7 @@ abi::StatusV1 ABC_CALL ReadGpuTextureV1(void* user,
 abi::StatusV1 ABC_CALL ReleaseTextureV1(
     void* user, const abi::GenerationHandleV1 handle) {
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
-        if (!ValidGenerationHandle(context, handle) ||
-            !context.ui_resources->Release(context.scope, UiHandle(handle))) {
+        if (!ReleaseUiResource(context, handle, abc::UiResourceKind::Texture)) {
             return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
         }
         return StatusV1(abi::kSTATUS_V1_OK);
@@ -3305,10 +3352,7 @@ abi::StatusV1 ABC_CALL TextureStateV1(
         return StatusV1(abi::kSTATUS_V1_INVALID_ARGUMENT, "texture state is invalid");
     }
     return InvokeUiResourceService(user, [&](PluginServiceContext& context) {
-        if (!ValidGenerationHandle(context, handle)) {
-            return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
-        }
-        const auto texture = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+        const auto texture = FindUiResource(context, handle, abc::UiResourceKind::Texture);
         if (!texture) return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
         *state = {sizeof(*state), ToTextureStateFlags(texture->state), texture->texture_width,
             texture->texture_height, texture->device_generation, texture->staged_bytes};
@@ -3323,10 +3367,7 @@ abi::StatusV1 ABC_CALL DrawTextureV1(
         if (!IsActiveDrawResourceCallback(context)) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "texture rendering is not active");
         }
-        if (!ValidGenerationHandle(context, handle)) {
-            return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
-        }
-        const auto texture = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+        const auto texture = FindUiResource(context, handle, abc::UiResourceKind::Texture);
         if (!texture) return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
         if (texture->state == abc::UiResourceState::Failed) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "texture decode or upload failed");
@@ -3349,10 +3390,7 @@ abi::StatusV1 ABC_CALL DrawTextureOverlayV1(
         if (!IsActiveDrawResourceCallback(context)) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "texture rendering is not active");
         }
-        if (!ValidGenerationHandle(context, handle)) {
-            return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
-        }
-        const auto texture = context.ui_resources->ResourceState(context.scope, UiHandle(handle));
+        const auto texture = FindUiResource(context, handle, abc::UiResourceKind::Texture);
         if (!texture) return StatusV1(abi::kSTATUS_V1_NOT_FOUND, "texture handle is not live");
         if (texture->state == abc::UiResourceState::Failed) {
             return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "texture decode or upload failed");
@@ -4112,6 +4150,20 @@ bool RecoverPluginUiStack(
             case UiStackEntryKind::Table:
                 end_table();
                 break;
+            case UiStackEntryKind::TabItem:
+                if (HasUiField<decltype(abi::UiServiceV1::end_tab_item)>(
+                        proxy.service, offsetof(abi::UiServiceV1, end_tab_item)) &&
+                    proxy.service->end_tab_item != nullptr) {
+                    try { proxy.service->end_tab_item(proxy.service->user); } catch (...) {}
+                }
+                break;
+            case UiStackEntryKind::TabBar:
+                if (HasUiField<decltype(abi::UiServiceV1::end_tab_bar)>(
+                        proxy.service, offsetof(abi::UiServiceV1, end_tab_bar)) &&
+                    proxy.service->end_tab_bar != nullptr) {
+                    try { proxy.service->end_tab_bar(proxy.service->user); } catch (...) {}
+                }
+                break;
             case UiStackEntryKind::Menu:
                 end_menu();
                 break;
@@ -4159,17 +4211,35 @@ bool RecoverPluginUiStack(
     return unbalanced;
 }
 
+enum class ActivationWait { None, Dependency, Service };
+
 }  // namespace
+
+#if ABC_SDK_HAS_UE5
+bool ScopedPlatformServices::IsCurrentGameCallback(const PluginScope& scope) noexcept {
+    const auto* frame = g_callback_frame.Get();
+    return g_log_thread_domain.Get() == LogThreadDomain::Game && frame &&
+        frame->scope.get() == &scope && frame->generation == scope.Generation();
+}
+#endif
 
 struct PluginManager::LoadedPlugin {
     std::unique_ptr<IPluginModule> module;
     abi::PluginDescriptorV1 descriptor_v1{};
     void* plugin_context{};
-    bool waiting_for_service{};
+    ActivationWait activation_wait{};
+    [[nodiscard]] bool Waiting() const noexcept { return activation_wait != ActivationWait::None; }
     bool loaded{};
     bool activation_rollback_failed{};
     bool started{};
     bool faulted{};
+    // Lifecycle only. A queued update can become locked after the watcher
+    // handed it off. Retiring this generation also cancels its retry.
+    std::uint64_t publication_retry_ms{};
+    std::filesystem::path pending_provider;
+    [[nodiscard]] bool UsesLiveManifest() const noexcept {
+        return publication_retry_ms || !pending_provider.empty() || view.restored_after_failed_reload;
+    }
     bool capability_audit_logged{};
     bool localization_catalog_loaded{};
     // Reason the host last parked this generation in the waiting-for-service state. The
@@ -4190,6 +4260,15 @@ struct PluginManager::LoadedPlugin {
     std::shared_ptr<abc::PluginScope> scope;
     std::atomic<std::uint64_t> reconciled_window_generation{0};
     std::atomic<std::uint64_t> reconciled_persistence_epoch{0};
+
+    void MarkFaulted() {
+        faulted = true;
+#if ABC_SDK_HAS_UE5
+        // A faulted generation gets no more Game callbacks to yield ownership.
+        if (scope && service_context.platform)
+            static_cast<void>(service_context.platform->RequestCameraControl(*scope, 0));
+#endif
+    }
 };
 
 struct UiResourceWorkerGate final {
@@ -4302,20 +4381,24 @@ private:
 };
 
 struct UiResourceWorkerStagingAdmission final {
-    std::shared_ptr<abc::IPluginUiResourceRegistry> registry;
-    std::shared_ptr<abc::PluginScope> scope;
-    abc::UiResourceHandle handle;
+    abc::IPluginUiResourceRegistry& registry;
+    const UiResourceWorkerGateLease& worker;
+    const UiResourceWorkerGate::Pending& target;
     std::size_t base_bytes{};
 
     [[nodiscard]] static bool Reserve(void* user, const std::size_t byte_count) noexcept {
         const auto* admission = static_cast<const UiResourceWorkerStagingAdmission*>(user);
-        if (admission == nullptr || admission->registry == nullptr || admission->scope == nullptr ||
-            !admission->handle ||
-            byte_count > (std::numeric_limits<std::size_t>::max)() - admission->base_bytes) {
+        if (!admission || byte_count > (std::numeric_limits<std::size_t>::max)() - admission->base_bytes) {
             return false;
         }
-        return admission->registry->ReserveResourceStaging(
-            admission->scope, admission->handle, admission->base_bytes + byte_count);
+        const auto bytes = admission->base_bytes + byte_count;
+        const auto& target = admission->target;
+        if (admission->registry.ReserveResourceStaging(target.scope, target.handle, bytes)) return true;
+        // A duplicate may have been released during file or image inspection.
+        // Only look up another lease on failure, never retry the same handle.
+        const auto live = admission->worker.CurrentLive();
+        return live && live->handle != target.handle &&
+            admission->registry.ReserveResourceStaging(live->scope, live->handle, bytes);
     }
 
     [[nodiscard]] abc::UiResourceAllocationAdmission Callback() noexcept {
@@ -4340,14 +4423,12 @@ PluginManager::PluginManager(
       root_(std::filesystem::absolute(root)),
       plugin_directory_(plugin_directory.is_absolute() ? std::move(plugin_directory)
                                                         : root_ / plugin_directory),
-      cache_directory_(plugin_directory_ / L".cache" / std::to_wstring(GetCurrentProcessId())),
       memory_services_(abc::NormalizeCoreMemoryServices(std::move(memory_services))),
       callback_budgets_(callback_budgets),
       logger_(std::move(logger)),
-      shadow_store_(cache_directory_ / L"packages", {host_options_.atomic_shadow_publish}),
        file_watcher_(plugin_directory_),
       enablement_file_watcher_(root_ / L"config", L"plugin-enablement.json"),
-      enablement_store_(root_ / L"config" / L"plugin-enablement.json"),
+      enablement_store_(EnablementFor(root_)),
        ui_window_state_file_(root_ / L"state" / L"ui-window-state.json"),
        ui_resource_worker_dispatcher_(std::move(ui_resource_worker_dispatcher)),
        ui_resource_worker_gate_(std::make_shared<UiResourceWorkerGate>()),
@@ -4384,7 +4465,11 @@ PluginManager::PluginManager(
             return post(affinity, scope->Owner(), scope->Generation(), std::move(work));
         });
 #endif
-    cache_owner_ = AcquirePluginCacheOwner(plugin_directory_ / L".cache", cache_directory_);
+    cache_owner_ = AcquirePluginCacheOwner(plugin_directory_);
+    shadow_store_.emplace(cache_owner_->directory / L"packages",
+        PluginShadowStoreOptions{host_options_.atomic_shadow_publish});
+    if (host_options_.reclaim_cache_on_startup)
+        ReclaimStalePluginCaches(plugin_directory_ / L".cache", {}, {});
     g_manager = this;
 #if ABC_SDK_HAS_MCP && ABC_ENABLE_MCP
     static_cast<void>(mcp_service_->Start());
@@ -4412,7 +4497,6 @@ PluginManager::~PluginManager() {
     } else {
         static_cast<void>(platform_services_.release());
     }
-    std::error_code error;
     // A quarantined plugin may still own a thread executing inside its DLL. Keep
     // both its service context and module mapping alive until process teardown.
     const bool process_quarantined = !quarantined_plugins_.empty();
@@ -4425,12 +4509,8 @@ PluginManager::~PluginManager() {
         static_cast<void>(cache_owner_.release());
     } else {
         cache_owner_.reset();
-        error.clear();
-        if (host_options_.atomic_shadow_publish)
-            std::filesystem::remove_all(cache_directory_, error);
-        else
-            RemovePluginCacheTree(cache_directory_, error);
-        RemoveEmptyPluginCacheRoot(plugin_directory_ / L".cache");
+        std::error_code error;
+        std::filesystem::remove(plugin_directory_ / L".cache", error);
     }
     if (g_manager == this) g_manager = nullptr;
 }
@@ -4448,13 +4528,45 @@ std::uint64_t PluginManager::ExtensionsRevision() const noexcept {
     return revision;
 }
 
-std::vector<PluginExtensionServiceView> PluginManager::ExtensionServices() const {
+std::vector<PluginExtensionServiceView> PluginManager::ExtensionServices(bool* complete) const {
     std::vector<PluginExtensionServiceView> result;
+    if (complete) *complete = true;
     for (const auto& extension : host_options_.extensions) {
-        auto services = extension->Services();
-        result.insert(result.end(), std::make_move_iterator(services.begin()), std::make_move_iterator(services.end()));
+        std::vector<PluginExtensionServiceView> services;
+        try {
+            services = extension->Services();
+        } catch (...) {
+            // A product provider can be unavailable while others still serve the shell.
+            if (complete) *complete = false;
+            continue;
+        }
+        if (result.empty()) result = std::move(services);
+        else result.insert(result.end(), std::make_move_iterator(services.begin()),
+            std::make_move_iterator(services.end()));
     }
     return result;
+}
+
+void BindPluginDispatchers(PluginManager& plugins, std::weak_ptr<RuntimeSession> session) {
+    // A deferred activation retries the same DLL generation. Rollback closed its
+    // queue, so reopen it before the retry can register work in the fresh scope.
+    plugins.SetGenerationInitializer([session](std::string_view owner, std::uint64_t generation) {
+        const auto runtime = session.lock();
+        if (!runtime) return false;
+        runtime->Dispatchers().SetGeneration(std::string(owner), generation);
+        return true;
+    });
+    plugins.SetQueuedCallbackCanceller([session](std::string_view owner, std::uint64_t generation) {
+        if (const auto runtime = session.lock()) {
+            static_cast<void>(runtime->Dispatchers().CancelOwnerGeneration(owner, generation));
+        }
+    });
+    plugins.SetGameStopInvoker(
+        [session](std::function<void()> operation, std::chrono::milliseconds timeout) -> std::uint32_t {
+            const auto runtime = session.lock();
+            if (!runtime) return ERROR_NOT_READY;
+            return runtime->Dispatchers().Invoke(ExecutionDomain::Game, std::move(operation), timeout);
+        });
 }
 
 void PluginManager::SetGenerationInitializer(std::function<bool(std::string_view, std::uint64_t)> initializer) {
@@ -4594,19 +4706,26 @@ std::vector<PluginStopDiagnostic> PluginManager::StopDiagnostics() const {
     return stop_diagnostics_;
 }
 
-bool PluginManager::LoadCatalogEntry(const abc::PluginCatalogEntry& entry, std::string* failure) {
-    if (failure) failure->clear();
+bool PluginManager::LoadCatalogEntry(const abc::PluginCatalogEntry& entry, ActivationFailure* failure) {
+    if (failure) *failure = {};
     if (!entry.manifest) return false;
     abc::PluginShadowResult staged;
-    RunPluginLoadStep([&] { staged = shadow_store_.Stage(entry); });
+    RunPluginLoadStep([&] {
+        // Enabling a package stages the current publication. Acknowledge it
+        // before staging so edits made by Load or Start remain observable.
+        if (entry.MatchesManifestFile(entry.manifest_file)) {
+            file_watcher_.ResetPackageBaseline(entry.package_root);
+        }
+        staged = shadow_store_->Stage(entry);
+    });
     return LoadStagedCatalogEntry(entry, std::move(staged), failure);
 }
 
 bool PluginManager::LoadStagedCatalogEntry(
-    const abc::PluginCatalogEntry& entry, abc::PluginShadowResult staged, std::string* failure) {
+    const abc::PluginCatalogEntry& entry, abc::PluginShadowResult staged, ActivationFailure* failure) {
     if (!staged.Ok()) {
         const std::string message = "package shadow failed for " + std::string(entry.Id()) + ": " + staged.error;
-        if (failure) *failure = message;
+        if (failure) *failure = {message};
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR, message);
         return false;
     }
@@ -4616,16 +4735,47 @@ bool PluginManager::LoadStagedCatalogEntry(
     return LoadBinary(source, binary, package, std::move(*staged.shadow), failure);
 }
 
+// A valid plan can describe a newer package than the DLL on the host.
+// Failure blocks a generation. A successful check with a reason means the
+// host may keep it loaded, but must defer activation until its providers start.
+bool PluginManager::CheckProviders(const abc::PluginManifest& manifest, std::string& reason) const {
+    reason.clear();
+    for (const auto& dependency : manifest.dependencies) {
+        if (dependency.optional) continue;
+        const auto provider = std::find_if(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
+            return plugin->view.id == dependency.id && !plugin->faulted;
+        });
+        if (provider == plugins_.end()) {
+            reason = "required dependency is not active: " + dependency.id;
+            return false;
+        }
+        const auto& version = (*provider)->shadow_generation.manifest.version;
+        if (!dependency.version_range.Matches(version)) {
+            reason = "dependency version conflict: " + dependency.id + " expected " +
+                dependency.version_expression + " actual " + version.ToString();
+            return false;
+        }
+        if (!(*provider)->started && reason.empty()) {
+            reason = "waiting for required dependency: " + dependency.id;
+        }
+    }
+    return true;
+}
+
 bool PluginManager::Activate(LoadedPlugin& plugin) {
     const ScopedLogThreadDomain log_domain(abc::LogThreadDomain::Lifecycle);
     if (plugin.scope == nullptr || plugin.activation_rollback_failed) return false;
     if (generation_initializer_) {
         bool initialized{};
-        try { initialized = generation_initializer_(plugin.view.id, plugin.view.generation); } catch (...) {}
+        // SetGeneration may synchronously destroy old task captures. Keep the
+        // native UI available to them, just as during Load and Stop callbacks.
+        RunPluginLoadStep([&] {
+            try { initialized = generation_initializer_(plugin.view.id, plugin.view.generation); } catch (...) {}
+        });
         if (!initialized) {
             static_cast<void>(plugin.scope->BeginStop(std::chrono::milliseconds::zero()));
             static_cast<void>(plugin.scope->RevokeAll());
-            plugin.waiting_for_service = false;
+            plugin.activation_wait = ActivationWait::None;
             plugin.faulted = true;
             plugin.view.status_reason = "plugin generation dispatcher is unavailable";
             return false;
@@ -4691,9 +4841,11 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         plugin.service_context.localization_locale = translator_ == nullptr
             ? abc::Locale::EnUs
             : translator_->locale();
-        abc::PluginCatalogLoadResult localization = abc::LoadPluginCatalog(
-            plugin.service_context.localization_locale,
-            plugin.shadow_generation.package_root);
+        abc::PluginCatalogLoadResult localization;
+        RunPluginLoadStep([&] {
+            localization = abc::LoadPluginCatalog(
+                plugin.service_context.localization_locale, plugin.shadow_generation.package_root);
+        });
         plugin.service_context.localization_catalog = std::move(localization.catalog);
         plugin.service_context.localization_fallback_logged.store(
             false, std::memory_order_relaxed);
@@ -4909,8 +5061,8 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
         const std::string detail = StatusMessage("on_load", load_status);
         plugin.view.status_reason = detail;
         if (!RollbackActivation(plugin)) return false;
-        plugin.waiting_for_service = load_status.code == abi::kSTATUS_V1_UNAVAILABLE;
-        if (plugin.waiting_for_service) {
+        if (load_status.code == abi::kSTATUS_V1_UNAVAILABLE) {
+            plugin.activation_wait = ActivationWait::Service;
             if (plugin.waiting_detail != detail) {
                 plugin.waiting_detail = detail;
                 Log(abi::kCORE_LOG_LEVEL_V1_INFO,
@@ -4918,6 +5070,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
             }
             return true;
         }
+        plugin.activation_wait = ActivationWait::None;
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
             "ABI v1 plugin rejected activation: plugin=" + plugin.view.id +
                 " " + detail);
@@ -4944,7 +5097,7 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
             plugin.view.status_reason = detail;
             if (!RollbackActivation(plugin)) return false;
             if (start_status.code == abi::kSTATUS_V1_UNAVAILABLE) {
-                plugin.waiting_for_service = true;
+                plugin.activation_wait = ActivationWait::Service;
                 if (plugin.waiting_detail != detail) {
                     plugin.waiting_detail = detail;
                     Log(abi::kCORE_LOG_LEVEL_V1_INFO,
@@ -4952,14 +5105,14 @@ bool PluginManager::Activate(LoadedPlugin& plugin) {
                 }
                 return true;
             }
-            plugin.waiting_for_service = false;
+            plugin.activation_wait = ActivationWait::None;
             Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
                 "ABI v1 plugin rejected activation: plugin=" + plugin.view.id +
                     " " + detail);
             return false;
         }
     }
-    plugin.waiting_for_service = false;
+    plugin.activation_wait = ActivationWait::None;
     plugin.waiting_detail.clear();
     plugin.view.status_reason.clear();
     plugin.started = true;
@@ -4996,11 +5149,22 @@ bool PluginManager::RollbackActivation(LoadedPlugin& plugin) {
     const auto& scope = plugin.scope;
     scope->FreezeCallbackSources();
     if (queued_callback_canceller_) {
-        try { queued_callback_canceller_(plugin.view.id, plugin.view.generation); } catch (...) {}
+        RunPluginLoadStep([&] {
+            try { queued_callback_canceller_(plugin.view.id, plugin.view.generation); } catch (...) {}
+        });
     }
-    const auto quarantine = [&](const char* reason) {
+    bool drained{};
+    const auto quarantine = [&](const char* reason, bool timed_out = false) {
+        const auto in_flight = scope->InFlightCallbacks();
+        const auto resources = scope->Resources().size();
+        {
+            std::scoped_lock lock(stop_diagnostics_mutex_);
+            stop_diagnostics_.push_back({plugin.view.id, plugin.view.generation, drained,
+                timed_out || StopRemaining(deadline) == std::chrono::milliseconds::zero(),
+                in_flight, resources, reason});
+        }
         plugin.activation_rollback_failed = true;
-        plugin.waiting_for_service = false;
+        plugin.activation_wait = ActivationWait::None;
         plugin.faulted = true;
         plugin.view.status_reason = reason;
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
@@ -5018,12 +5182,11 @@ bool PluginManager::RollbackActivation(LoadedPlugin& plugin) {
     });
     if (!extensions_revoked) return quarantine("extension revocation failed during activation rollback");
     if (!revoked) return quarantine("platform hook revocation failed during activation rollback");
-    bool drained{};
     RunPluginLoadStep([&] { drained = scope->BeginStop(StopRemaining(deadline)); });
     if (!drained) return quarantine("callback barrier timed out during activation rollback");
     const auto cleanup = RunGameStopCleanups(plugin, deadline);
     if (cleanup.code != abi::kSTATUS_V1_OK) {
-        return quarantine("game cleanup failed during activation rollback");
+        return quarantine("game cleanup failed during activation rollback", cleanup.code == abi::kSTATUS_V1_TIMEOUT);
     }
     RunPluginLoadStep([&] { extensions_revoked = RevokeExtensions(
         plugin, deadline, PluginExtensionRevokePhase::Final); });
@@ -5039,15 +5202,19 @@ bool PluginManager::RollbackActivation(LoadedPlugin& plugin) {
     if (!quiesced) return quarantine("plugin callback frames did not quiesce during activation rollback");
     // The ABI promises no on_unload after an unsuccessful on_load.
     if (plugin.loaded) {
-        auto lease = scope->AcquireLifecycleLease(plugin.view.generation);
-        if (!lease) return quarantine("lifecycle lease unavailable during activation rollback");
-        ScopedPluginCallback callback_scope(scope, plugin.view.generation, true);
-        RunPluginLoadStep([&] {
-            try { plugin.descriptor_v1.on_unload(plugin.plugin_context); } catch (...) {
-                Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
-                    "exception while rolling back ABI v1 plugin " + plugin.view.id);
-            }
-        });
+        bool unloaded{};
+        {
+            auto lease = scope->AcquireLifecycleLease(plugin.view.generation);
+            if (!lease) return quarantine("lifecycle lease unavailable during activation rollback");
+            ScopedPluginCallback callback_scope(scope, plugin.view.generation, true);
+            RunPluginLoadStep([&] {
+                try {
+                    plugin.descriptor_v1.on_unload(plugin.plugin_context);
+                    unloaded = true;
+                } catch (...) {}
+            });
+        }
+        if (!unloaded) return quarantine("on_unload raised an exception during activation rollback");
     }
     plugin.loaded = false;
     plugin.started = false;
@@ -5060,7 +5227,7 @@ bool PluginManager::RollbackActivation(LoadedPlugin& plugin) {
 void PluginManager::QuarantineActivation(
     std::unique_ptr<LoadedPlugin> plugin, std::string reason) {
     plugin->activation_rollback_failed = true;
-    plugin->waiting_for_service = false;
+    plugin->activation_wait = ActivationWait::None;
     plugin->faulted = true;
     plugin->view.state = "quarantined";
     plugin->view.status_reason = std::move(reason);
@@ -5100,7 +5267,11 @@ abi::StatusV1 PluginManager::RunGameStopCleanups(
     // Game ingress borrows the same execution gate; release it for the bounded
     // invocation while lifecycle admission remains closed to competing mutation.
     RunPluginLoadStep([&] {
-        invoked = game_stop_invoker_(std::move(operation), StopRemaining(deadline));
+        try {
+            invoked = game_stop_invoker_(std::move(operation), StopRemaining(deadline));
+        } catch (...) {
+            invoked = ERROR_UNHANDLED_EXCEPTION;
+        }
     });
     if (invoked == ERROR_TIMEOUT) return StatusV1(abi::kSTATUS_V1_TIMEOUT, "game cleanup timed out");
     if (invoked != ERROR_SUCCESS) return StatusV1(abi::kSTATUS_V1_UNAVAILABLE, "game cleanup dispatcher refused invocation");
@@ -5111,17 +5282,27 @@ bool PluginManager::LoadBinary(
     const std::filesystem::path& source,
     const std::filesystem::path& binary,
     const std::filesystem::path& package_directory,
-    abc::PluginShadowGeneration shadow_generation, std::string* failure) {
-    const auto discard_shadow = [&] { shadow_store_.Retire(shadow_generation); };
-    if (failure) failure->clear();
+    abc::PluginShadowGeneration shadow_generation, ActivationFailure* failure) {
+    const auto discard_shadow = [&] {
+        RunPluginLoadStep([&] { shadow_store_->Retire(shadow_generation); });
+    };
+    if (failure) *failure = {};
     const auto reject = [&](std::string message) {
         if (failure) {
-            if (!failure->empty()) failure->append("; ");
-            failure->append(message);
+            if (!failure->message.empty()) failure->message.append("; ");
+            failure->message.append(message);
         }
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR, std::move(message));
     };
 
+    std::string provider_reason;
+    if (!CheckProviders(shadow_generation.manifest, provider_reason)) {
+        if (failure) failure->dependency_blocked = true;
+        reject(std::move(provider_reason));
+        discard_shadow();
+        return false;
+    }
+    const std::uint64_t generation = next_plugin_generation_++;
     const auto manifest_version = shadow_generation.manifest.version.ToString();
     if (host_options_.load_policy) {
         auto error = host_options_.load_policy(shadow_generation.manifest.id, manifest_version);
@@ -5186,7 +5367,7 @@ bool PluginManager::LoadBinary(
         loaded_module = host_options_.module_loader->Load(binary);
     });
     if (!loaded_module.Ok()) {
-        reject("load failed for " + source.string() + ": " + loaded_module.error +
+        reject("load failed for " + Utf8(source) + ": " + loaded_module.error +
                 " code=" + std::to_string(loaded_module.win32_error));
         discard_shadow();
         return false;
@@ -5196,14 +5377,16 @@ bool PluginManager::LoadBinary(
         const bool rollback_failed = rejected && rejected->activation_rollback_failed;
         auto& candidate = rejected ? rejected->module : module;
         bool quiesced{};
+        bool timed_out{};
         if (!rollback_failed) {
             const auto deadline = StopDeadlineAfter(kEnablementStopTimeout);
             RunPluginLoadStep([&] {
                 quiesced = QuiescePluginModule(candidate, deadline) && candidate->Unload(deadline);
+                timed_out = !quiesced && StopRemaining(deadline) == std::chrono::milliseconds::zero();
             });
         }
         if (quiesced) {
-            if (rejected) shadow_store_.Retire(rejected->shadow_generation);
+            if (rejected) RunPluginLoadStep([&] { shadow_store_->Retire(rejected->shadow_generation); });
             else discard_shadow();
             return;
         }
@@ -5216,13 +5399,17 @@ bool PluginManager::LoadBinary(
             rejected->view.name = shadow_generation.plugin_id;
             rejected->view.source = source;
             rejected->view.package_directory = package_directory;
-            rejected->view.generation = shadow_generation.generation;
+            rejected->view.generation = generation;
             rejected->shadow = binary;
             rejected->shadow_generation = std::move(shadow_generation);
         }
         const std::string reason = rollback_failed
             ? rejected->view.status_reason
             : "rejected plugin image threads did not quiesce";
+        if (!rollback_failed) {
+            std::scoped_lock lock(stop_diagnostics_mutex_);
+            stop_diagnostics_.push_back({rejected->view.id, generation, true, timed_out, 0, 0, reason});
+        }
         QuarantineActivation(std::move(rejected), reason);
     };
     const auto entry_v1 = reinterpret_cast<abi::PluginEntryV1Fn>(
@@ -5235,7 +5422,7 @@ bool PluginManager::LoadBinary(
         abi::StatusV1 entry_status = StatusV1(abi::kSTATUS_V1_FAILED);
         RunPluginLoadStep([&] {
             try { entry_status = entry_v1(&descriptor); } catch (...) {
-                reject("exception in ABI v1 plugin entry: " + source.string());
+                reject("exception in ABI v1 plugin entry: " + Utf8(source));
             }
         });
 #if ABC_SDK_HAS_PLUGIN_OVERLAY
@@ -5259,7 +5446,7 @@ bool PluginManager::LoadBinary(
             descriptor.version.data != nullptr && descriptor.version.size != 0 &&
             descriptor.on_load != nullptr && descriptor.on_unload != nullptr;
         if (!valid) {
-            reject("invalid ABI v1 plugin metadata: " + source.string() +
+            reject("invalid ABI v1 plugin metadata: " + Utf8(source) +
                     " entry_code=" + std::to_string(entry_status.code) +
                     " struct_size=" + std::to_string(descriptor.struct_size) +
                     " api=" + std::to_string(descriptor.api_major) + "." +
@@ -5279,7 +5466,7 @@ bool PluginManager::LoadBinary(
         plugin->view.source = source;
         plugin->view.package_directory = package_directory;
         plugin->view.visibility_control = descriptor.on_draw != nullptr;
-        plugin->view.generation = shadow_generation.generation;
+        plugin->view.generation = generation;
         if (plugin->view.id != shadow_generation.plugin_id) {
             reject("plugin identity mismatch: manifest=" + shadow_generation.plugin_id +
                     " descriptor=" + plugin->view.id);
@@ -5329,7 +5516,14 @@ bool PluginManager::LoadBinary(
             unload_module(std::move(plugin));
             return false;
         }
-        if (!Activate(*plugin)) {
+        if (!provider_reason.empty()) {
+            // No callbacks or dispatcher registration until the last required
+            // provider is ready. Activate recreates a frozen scope on retry.
+            plugin->activation_wait = ActivationWait::Dependency;
+            plugin->view.status_reason = std::move(provider_reason);
+            static_cast<void>(plugin->scope->BeginStop(std::chrono::milliseconds::zero()));
+            static_cast<void>(plugin->scope->RevokeAll());
+        } else if (!Activate(*plugin)) {
             reject("ABI v1 plugin rejected activation: " + plugin->view.id +
                 (plugin->view.status_reason.empty() ? std::string{} : " " + plugin->view.status_reason));
             unload_module(std::move(plugin));
@@ -5341,56 +5535,173 @@ bool PluginManager::LoadBinary(
         plugins_generation_.fetch_add(1, std::memory_order_release);
         return true;
     }
-    reject("plugin does not export the current ABI entry: " + source.string());
+    reject("plugin does not export the current ABI entry: " + Utf8(source));
     unload_module();
     return false;
 }
 
-void PluginManager::LoadAll() {
-    file_watcher_.Stop();
-    enablement_file_watcher_.Stop();
-    {
-        std::scoped_lock lock(pending_package_changes_mutex_);
-        pending_package_changes_.clear();
+void PluginManager::PublishInactive(
+    const abc::PluginCatalogEntry& entry, std::string state, std::string reason) {
+    if (!entry.manifest) return;
+    if (std::any_of(quarantined_plugins_.begin(), quarantined_plugins_.end(),
+            [&](const auto& plugin) { return plugin->view.id == entry.Id(); })) {
+        disabled_plugins_.erase(entry.manifest->id);
+        return;
     }
+    // There is no live generation left for a deferred publication to upgrade.
+    if (state == "disabled" && !deferred_package_changes_.empty()) {
+        std::erase(deferred_package_changes_, Utf8(entry.package_root.filename()));
+    }
+    PluginView view;
+    view.id = entry.manifest->id;
+    view.name = entry.manifest->name;
+    view.author = entry.manifest->author;
+    view.version = entry.manifest->version.ToString();
+    view.source = entry.entry_file;
+    view.package_directory = entry.package_root;
+    view.visible = false;
+    view.enabled = false;
+    view.state = std::move(state);
+    view.status_reason = std::move(reason);
+    disabled_plugins_[view.id] = std::move(view);
+}
+
+namespace {
+// A new or returning package has no live generation to hold a retry timer.
+// Keep its name with deferred publications until the writer closes, even if
+// the close itself does not signal the directory watcher.
+void DeferNewPublication(std::vector<std::string>& deferred,
+    std::atomic<std::uint64_t>& deadline, const std::string& name) {
+    if (std::ranges::find(deferred, name) == deferred.end()) deferred.push_back(name);
+    deadline.store((std::min)(deadline.load(std::memory_order_relaxed),
+        GetTickCount64() + kPublicationRetryMs), std::memory_order_release);
+}
+
+bool HasGeneration(const auto& plugins, const std::string& name) {
+    return std::ranges::any_of(plugins, [&](const auto& plugin) {
+        return Utf8(plugin->view.package_directory.filename()) == name;
+    });
+}
+// Recompute the normal deadline when consuming an immediate wake, including
+// when a catalog callback fails before the maintenance pass can finish.
+std::uint64_t MaintenanceDeadline(const auto& plugins, const auto& deferred, std::uint64_t due) {
+    const auto now = GetTickCount64();
+    std::uint64_t next = now + 5000;
+    if (std::ranges::any_of(deferred, [&](const auto& name) {
+            return !HasGeneration(plugins, name);
+        })) {
+        next = due > now ? due : now + kPublicationRetryMs;
+    }
+    for (const auto& plugin : plugins) {
+        if (plugin->publication_retry_ms) next = (std::min)(next, plugin->publication_retry_ms);
+    }
+    return next;
+}
+
+bool ConsumeEnablementWake(std::atomic_bool& pending, std::atomic<std::uint64_t>& deadline,
+    const auto& plugins, const auto& deferred) {
+    if (!pending.exchange(false, std::memory_order_acq_rel)) return false;
+    std::uint64_t immediate{};
+    deadline.compare_exchange_strong(immediate, MaintenanceDeadline(plugins, deferred, 0),
+        std::memory_order_release);
+    return true;
+}
+}  // namespace
+
+void PluginManager::LoadAll() {
+    RefreshCatalog(false);
+}
+
+void PluginManager::ReloadAll() {
+    RefreshCatalog(true);
+}
+
+void PluginManager::RefreshCatalog(const bool reload) {
+    deferred_package_changes_.clear();
     abc::PluginCatalogSnapshot catalog;
-    abc::PluginDependencyPlan plan;
-    std::map<std::string, abc::PluginEnablementDecision, std::less<>> enablement;
     RunPluginLoadStep([&] {
+        // Joining the watcher can wait for an entire package scan.
+        file_watcher_.Stop();
+        enablement_file_watcher_.Stop();
         std::error_code error;
         std::filesystem::create_directories(plugin_directory_, error);
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
-        plan = abc::ResolvePluginDependencies(catalog);
-        enablement = enablement_store_.Resolve(catalog);
+        // Observe edits made during staging and callbacks. An already-applied
+        // notification from the stopped watcher is covered by the fresh read.
+        ConsumeEnablementWake(pending_enablement_reload_, next_periodic_maintenance_ms_,
+            plugins_, deferred_package_changes_);
+        if (!file_watcher_.StartQueued()) {
+            Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin file watcher failed to start");
+        }
+        // Load() recreates a missing document. Its directory must already
+        // exist when registering for edits during discovery and activation.
+        std::filesystem::create_directories(root_ / L"config", error);
+        if (!enablement_file_watcher_.Start([this] { QueueEnablementReload(); })) {
+            Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin enablement file watcher failed to start");
+        }
+        catalog = catalog_reader_.Read(plugin_directory_, host_options_.load_policy);
+        std::string state_error;
+        if (!LoadPublishedEnablement(root_, enablement_store_, pending_enablement_reload_,
+                next_periodic_maintenance_ms_, state_error) &&
+            !state_error.empty()) {
+            Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "plugin enablement reload failed: " + state_error);
+        }
     });
-    disabled_plugins_.clear();
-    const auto disabled_view = [&](const abc::PluginCatalogEntry& entry,
-                                   std::string state, std::string reason) {
-        if (!entry.manifest) return;
-        PluginView view;
-        view.id = entry.manifest->id;
-        view.name = entry.manifest->name;
-        view.author = entry.manifest->author;
-        view.version = entry.manifest->version.ToString();
-        view.source = entry.entry_file;
-        view.package_directory = entry.package_root;
-        view.visible = false;
-        view.enabled = false;
-        view.state = std::move(state);
-        view.status_reason = std::move(reason);
-        disabled_plugins_[view.id] = std::move(view);
-    };
-    bool loaded = true;
     for (const abc::PluginCatalogEntry& entry : catalog.Entries()) {
         if (entry.LoadCandidate()) continue;
-        const std::string id = entry.manifest ? entry.manifest->id : entry.package_root.filename().string();
+        const std::string id = entry.manifest ? entry.manifest->id : Utf8(entry.package_root.filename());
         for (const abc::PluginCatalogIssue& issue : entry.issues) {
             Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
                 "catalog rejected " + id + " [" + issue.code + "] " + issue.message);
         }
     }
+    bool loaded{};
+    if (reload && !plugins_.empty()) {
+        // Full discovery drops stale inactive rows just as a cold load does.
+        // Only live generations need protection during a partial publication.
+        std::erase_if(disabled_plugins_, [&](const auto& item) { return !catalog.Find(item.first); });
+        // Validate the same catalog as a single-package reload before stopping
+        // live generations. Include removed directories as well as new packages.
+        std::vector<std::string> packages;
+        packages.reserve(catalog.Entries().size() + plugins_.size() + disabled_plugins_.size());
+        for (const auto& entry : catalog.Entries()) packages.push_back(Utf8(entry.package_root.filename()));
+        for (const auto& plugin : plugins_) packages.push_back(Utf8(plugin->view.package_directory.filename()));
+        for (const auto& [id, view] : disabled_plugins_) packages.push_back(Utf8(view.package_directory.filename()));
+        std::sort(packages.begin(), packages.end());
+        packages.erase(std::unique(packages.begin(), packages.end()), packages.end());
+        {
+            std::scoped_lock lock(stop_diagnostics_mutex_);
+            std::erase_if(stop_diagnostics_, [](const auto& entry) { return entry.reason.empty(); });
+        }
+        loaded = ApplyPackageChanges(catalog, packages);
+    } else {
+        disabled_plugins_.clear();
+        loaded = plugins_.empty() && quarantined_plugins_.empty()
+            ? LoadInitialCatalog(catalog)
+            : ReconcileEnablement(catalog);
+    }
+    if (!loaded) Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "one or more plugin packages were not activated");
+}
+
+bool PluginManager::LoadInitialCatalog(const abc::PluginCatalogSnapshot& catalog) {
+    abc::PluginDependencyPlan plan;
+    std::map<std::string, abc::PluginEnablementDecision, std::less<>> enablement;
+    RunPluginLoadStep([&] {
+        plan = abc::ResolvePluginDependencies(catalog);
+        enablement = enablement_store_.Resolve(catalog);
+    });
+    bool loaded = true;
     for (const abc::PluginDependencyNode& node : plan.nodes) {
         if (node.state == abc::PluginDependencyState::Ready) continue;
+        if (const auto* entry = catalog.Find(node.id)) {
+            const auto decision = enablement.find(node.id);
+            if (decision != enablement.end() && !decision->second.enabled) {
+                PublishInactive(*entry, "disabled", decision->second.reason);
+            } else {
+                PublishInactive(*entry, "dependency-blocked",
+                    node.diagnostics.empty() ? "dependency plan is blocked" : node.diagnostics.front());
+                loaded = false;
+            }
+        }
         for (const std::string& diagnostic : node.diagnostics) {
             Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "dependency blocked " + node.id + ": " + diagnostic);
         }
@@ -5400,48 +5711,82 @@ void PluginManager::LoadAll() {
         const abc::PluginCatalogEntry* entry = catalog.Find(id);
         const auto decision = enablement.find(id);
         if (entry != nullptr && decision != enablement.end() && !decision->second.enabled) {
-            disabled_view(*entry, "disabled", decision->second.reason);
+            PublishInactive(*entry, "disabled", decision->second.reason);
             continue;
         }
         if (entry != nullptr) candidates.push_back(entry);
         else loaded = false;
     }
+    if (plan.load_order.empty()) {
+        Log(abi::kCORE_LOG_LEVEL_V1_INFO, "plugin directory is ready: " + Utf8(plugin_directory_));
+    }
+    // An exclusively held manifest is absent from load_order. Closing its
+    // handle need not produce a directory notification.
+    for (const auto& entry : catalog.Entries()) {
+        if (entry.LoadCandidate() || entry.issues.empty() || entry.issues.front().code != "manifest-read") continue;
+        bool busy{};
+        RunPluginLoadStep([&] { busy = detail::PluginPublicationBusy(entry.package_root); });
+        if (busy) DeferNewPublication(deferred_package_changes_, next_periodic_maintenance_ms_,
+            Utf8(entry.package_root.filename()));
+    }
+    return LoadCandidates(candidates) && loaded;
+}
+
+bool PluginManager::LoadCandidates(const std::vector<const abc::PluginCatalogEntry*>& candidates,
+    const std::unordered_map<std::string, std::filesystem::path>& restored_sources) {
+    bool loaded = true;
+    // Restart a rolled-back consumer from its working package, including the
+    // original resources. Keep that package intact until the group commits.
+    // The dependency plan can bring in a package that was not in the
+    // notification. Check every actual staging source, including those added
+    // by a simultaneous configuration edit. Never probe a retained shadow.
+    using StageResult = std::optional<abc::PluginShadowResult>;
+    const auto stage = [&](const abc::PluginCatalogEntry& entry) -> StageResult {
+        const auto old = restored_sources.find(entry.manifest->id);
+        if (old == restored_sources.end()) {
+            if (detail::PluginPublicationBusy(entry.package_root)) return std::nullopt;
+            return shadow_store_->Stage(entry);
+        }
+        auto source = entry;
+        source.package_root = old->second;
+        return shadow_store_->Stage(source);
+    };
     // Package copies are independent. Keep DLL entry, host services and
     // dependency-ordered activation on Lifecycle, while staging later packages.
     constexpr std::size_t kParallelStages = 4;
-    std::array<std::future<abc::PluginShadowResult>, kParallelStages> stages;
+    std::array<std::future<StageResult>, kParallelStages> stages;
     const auto launch = [&](std::size_t index) {
         stages[index % kParallelStages] = std::async(
-            std::launch::async, [this, entry = candidates[index]] {
-                return shadow_store_.Stage(*entry);
-            });
+            std::launch::async, [&stage, entry = candidates[index]] { return stage(*entry); });
     };
-    for (std::size_t i = 0; i < (std::min)(candidates.size(), kParallelStages); ++i)
-        launch(i);
+    if (candidates.size() > 1) {
+        for (std::size_t i = 0; i < (std::min)(candidates.size(), kParallelStages); ++i) launch(i);
+    }
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        abc::PluginShadowResult staged;
-        RunPluginLoadStep([&] { staged = stages[i % kParallelStages].get(); });
+        StageResult staged;
+        RunPluginLoadStep([&] {
+            staged = candidates.size() == 1 ? stage(*candidates[i]) : stages[i % kParallelStages].get();
+        });
         if (i + kParallelStages < candidates.size()) launch(i + kParallelStages);
-        loaded = LoadStagedCatalogEntry(*candidates[i], std::move(staged)) && loaded;
+        if (!staged) {
+            DeferNewPublication(deferred_package_changes_, next_periodic_maintenance_ms_,
+                Utf8(candidates[i]->package_root.filename()));
+            // Keep the validated identity addressable for an immediate manual
+            // retry, just as when enabling a package while it is being written.
+            PublishInactive(*candidates[i], "dependency-blocked", "Plugin package is still being published");
+            loaded = false;
+            continue;
+        }
+        ActivationFailure failure;
+        if (!LoadStagedCatalogEntry(*candidates[i], std::move(*staged), &failure)) {
+            PublishInactive(*candidates[i], failure.dependency_blocked ? "dependency-blocked" : "faulted",
+                std::move(failure.message));
+            loaded = false;
+        } else if (restored_sources.contains(candidates[i]->manifest->id)) {
+            plugins_.back()->view.restored_after_failed_reload = true;
+        }
     }
-
-    if (plan.load_order.empty()) {
-        Log(abi::kCORE_LOG_LEVEL_V1_INFO, "plugin directory is ready: " + plugin_directory_.string());
-    }
-    if (!file_watcher_.Start([this](std::vector<std::string> package_names) {
-            QueuePackageChanges(std::move(package_names));
-        })) {
-        Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin file watcher failed to start");
-    }
-    if (!enablement_file_watcher_.Start([this] { QueueEnablementReload(); })) {
-        Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin enablement file watcher failed to start");
-    }
-    if (!loaded) Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "one or more plugin packages were not activated");
-}
-
-void PluginManager::ReloadAll() {
-    UnloadAll();
-    LoadAll();
+    return loaded;
 }
 
 bool PluginManager::Reload(std::string_view plugin_id) {
@@ -5449,30 +5794,154 @@ bool PluginManager::Reload(std::string_view plugin_id) {
         return plugin->view.id == plugin_id;
     });
     std::filesystem::path package_directory;
+    std::optional<abc::PluginCatalogSnapshot> returned;
     if (loaded != plugins_.end()) {
         package_directory = (*loaded)->view.package_directory;
-    } else {
-        const auto disabled = disabled_plugins_.find(std::string(plugin_id));
-        if (disabled == disabled_plugins_.end()) return false;
+    } else if (const auto disabled = disabled_plugins_.find(std::string(plugin_id));
+               disabled != disabled_plugins_.end()) {
         package_directory = disabled->second.package_directory;
+    } else {
+        // A provider restart can remove the consumer row while its directory
+        // is away. A manual retry can beat the watcher's settled notification.
+        if (plugins_.empty() && disabled_plugins_.empty()) return false;
+        RunPluginLoadStep([&] {
+            returned = catalog_reader_.Read(plugin_directory_, host_options_.load_policy);
+        });
+        const auto* entry = returned->Find(plugin_id);
+        if (!entry) return false;
+        // A rejected rename must not replace the working generation by its
+        // uncommitted ID. Only an unowned directory can reappear this way.
+        const auto owns = [&](const auto& plugin) {
+            return plugin->view.id == plugin_id || plugin->view.package_directory == entry->package_root;
+        };
+        if (std::ranges::any_of(plugins_, owns) || std::ranges::any_of(quarantined_plugins_, owns) ||
+            std::ranges::any_of(disabled_plugins_, [&](const auto& item) {
+                return item.second.package_directory == entry->package_root;
+            })) return false;
+        package_directory = entry->package_root;
     }
     const std::string package_name = Utf8(package_directory.filename());
     if (package_name.empty()) return false;
-    if (!ReloadPackages({package_name})) return false;
-    const auto views = Plugins();
+    std::vector<std::string> packages{package_name};
+    std::vector<std::filesystem::path> publications{package_directory};
+    std::erase(deferred_package_changes_, package_name);
+    if (!deferred_package_changes_.empty()) {
+        // Match the dependency group parked by ApplyPackageChanges. A repaired
+        // provider can share a consumer with another pending provider. Find
+        // those consumers in activation order, then walk back to their inputs.
+        std::unordered_set<std::string> required{std::string(plugin_id)};
+        for (const auto& plugin : plugins_) {
+            const auto& manifest = plugin->shadow_generation.manifest;
+            if (std::ranges::any_of(manifest.dependencies, [&](const auto& dep) {
+                    return !dep.optional && required.contains(dep.id);
+                })) required.insert(manifest.id);
+        }
+        for (auto i = plugins_.rbegin(); i != plugins_.rend(); ++i) {
+            const auto& plugin = **i;
+            if (!required.contains(plugin.view.id)) continue;
+            for (const auto& dep : plugin.shadow_generation.manifest.dependencies) {
+                if (!dep.optional) required.insert(dep.id);
+            }
+            const auto name = Utf8(plugin.view.package_directory.filename());
+            if (std::erase(deferred_package_changes_, name)) {
+                packages.push_back(name);
+                publications.push_back(plugin.view.package_directory);
+            }
+        }
+    }
+    std::optional<abc::PluginEnablementStore> incoming;
+    RunPluginLoadStep([&] {
+        for (const auto& package : publications) file_watcher_.ResetPackageBaseline(package);
+        if (returned) {
+            ConsumeEnablementWake(pending_enablement_reload_, next_periodic_maintenance_ms_,
+                plugins_, deferred_package_changes_);
+            incoming = ReadEnablementChange();
+        }
+    });
+    if (returned) {
+        if (incoming) enablement_store_ = std::move(*incoming);
+        if (!ApplyPackageChanges(*returned, packages, incoming.has_value())) return false;
+    } else if (!ReloadPackages(packages)) return false;
+    const auto views = PluginsSummary();
     return std::any_of(views.begin(), views.end(), [&](const auto& plugin) {
         return plugin.id == plugin_id;
     });
+}
+
+// A partial write or a rejected upgrade must not change the dependencies of
+// the live generation. An explicit package retry still uses the new manifest.
+std::optional<abc::PluginCatalogSnapshot> PluginManager::RunningCatalog(
+    const abc::PluginCatalogSnapshot& catalog,
+    const std::unordered_set<std::string>* changed_packages) const {
+    std::optional<std::vector<abc::PluginCatalogEntry>> entries;
+    const bool use_live = std::ranges::any_of(plugins_, [](const auto& plugin) {
+        return plugin->UsesLiveManifest();
+    });
+    for (std::size_t i = 0; i < catalog.Entries().size(); ++i) {
+        const auto& entry = catalog.Entries()[i];
+        const bool incomplete = entry.status == abc::PluginCatalogStatus::InvalidManifest ||
+            entry.status == abc::PluginCatalogStatus::InvalidPackage;
+        if (!incomplete && (!use_live || !entry.LoadCandidate() ||
+            (changed_packages && changed_packages->contains(Utf8(entry.package_root.filename()))))) continue;
+        const auto active = std::find_if(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
+            return (incomplete || plugin->UsesLiveManifest()) &&
+                plugin->view.package_directory == entry.package_root;
+        });
+        if (active == plugins_.end()) continue;
+        const auto* other = catalog.Find((*active)->view.id);
+        if (other && other != &entry) continue;
+        if (!entries) entries = catalog.Entries();
+        auto& running = (*entries)[i];
+        running.manifest = (*active)->shadow_generation.manifest;
+        running.manifest_bytes = (*active)->shadow_generation.manifest_bytes;
+        running.entry_file = (*active)->view.source;
+        running.status = abc::PluginCatalogStatus::Valid;
+        running.issues.clear();
+    }
+    // A switch can precede the directory watcher's settled notification. Use
+    // the live dependency graph to retain unaffected owners and persist vetoes
+    // for their consumers. Package notifications still handle actual removals.
+    if (!changed_packages) {
+        for (const auto& plugin : plugins_) {
+            const auto& view = plugin->view;
+            if (catalog.Find(view.id) || std::ranges::any_of(catalog.Entries(), [&](const auto& entry) {
+                    return entry.package_root == view.package_directory || entry.Id() == view.id;
+                })) continue;
+            if (!entries) entries = catalog.Entries();
+            auto& owner = entries->emplace_back();
+            owner.package_root = view.package_directory;
+            owner.manifest_file = owner.package_root / L"manifest.json";
+            owner.entry_file = view.source;
+            owner.manifest = plugin->shadow_generation.manifest;
+            owner.manifest_bytes = plugin->shadow_generation.manifest_bytes;
+            owner.status = abc::PluginCatalogStatus::Valid;
+        }
+    }
+    if (!entries) return std::nullopt;
+    return abc::PluginCatalogSnapshot(std::move(*entries));
 }
 
 bool PluginManager::SetEnabled(std::string_view plugin_id, bool enabled) {
     abc::PluginCatalogSnapshot catalog;
     std::string error;
     bool updated{};
+    const abc::PluginCatalogEntry* replacement{};
     RunPluginLoadStep([&] {
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
-        updated = enablement_store_.SetPluginEnabled(
-            catalog, plugin_id, enabled, &error);
+        catalog = catalog_reader_.Read(plugin_directory_, host_options_.load_policy);
+        // A switch naming the new ID explicitly retries a rejected rename.
+        // Other switches must still resolve against the working generation.
+        const auto* target = catalog.Find(plugin_id);
+        if (target && std::ranges::any_of(plugins_, [&](const auto& plugin) {
+                return plugin->UsesLiveManifest() &&
+                    plugin->view.id != plugin_id && plugin->view.package_directory == target->package_root;
+            })) replacement = target;
+        const auto running = enabled || replacement ? std::nullopt : RunningCatalog(catalog);
+        // Merge a user's last published edits, even during the watcher debounce.
+        // Never overwrite an unreadable document with an old in-memory copy.
+        auto pending = EnablementFor(root_);
+        if (!pending.Load(&error)) return;
+        updated = pending.SetPluginEnabled(running ? *running : catalog, plugin_id, enabled, &error);
+        if (updated) enablement_store_ = std::move(pending);
     });
     if (!updated) {
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
@@ -5480,15 +5949,22 @@ bool PluginManager::SetEnabled(std::string_view plugin_id, bool enabled) {
                 " enabled=" + (enabled ? "true" : "false") + " " + error);
         return false;
     }
-    const bool reconciled = ReconcileEnablement(catalog);
-    const auto views = Plugins();
+    if (replacement) RunPluginLoadStep([&] {
+        if (replacement->MatchesManifestFile(replacement->manifest_file))
+            file_watcher_.ResetPackageBaseline(replacement->package_root);
+    });
+    const bool reconciled = replacement
+        ? ApplyPackageChanges(catalog, {Utf8(replacement->package_root.filename())}, true)
+        : ReconcileEnablement(catalog, plugin_id);
+    const auto views = PluginsSummary();
     const auto found = std::find_if(views.begin(), views.end(), [&](const auto& plugin) {
         return plugin.id == plugin_id;
     });
     const bool target_quarantined = std::any_of(
         quarantined_plugins_.begin(), quarantined_plugins_.end(),
         [&](const auto& plugin) { return plugin->view.id == plugin_id; });
-    const bool succeeded = !target_quarantined && found != views.end() && found->enabled == enabled;
+    const bool succeeded = !target_quarantined && found != views.end() &&
+        found->enabled == enabled && (!enabled || found->state != "faulted");
     if (succeeded) {
         Log(abi::kCORE_LOG_LEVEL_V1_INFO,
             "plugin enablement applied: id=" + std::string(plugin_id) +
@@ -5511,25 +5987,37 @@ bool PluginManager::SetEnabled(std::string_view plugin_id, bool enabled) {
     return succeeded;
 }
 
+namespace {
+// Both a switch and a manual reload can consume a new enablement document.
+// A stopped importer releases only its required providers. Unrelated pending
+// edits must still wait for their own group to become ready.
+std::vector<std::string> TakeReleasedUpdates(const auto& plugins,
+    const abc::PluginCatalogSnapshot& disk, const auto& decisions,
+    std::vector<std::string>& deferred) {
+    std::vector<std::string> updates;
+    if (deferred.empty()) return updates;
+    std::unordered_set<std::string> released;
+    for (auto i = plugins.rbegin(); i != plugins.rend(); ++i) {
+        const auto& plugin = **i;
+        const auto decision = decisions.find(plugin.view.id);
+        if (decision == decisions.end() ||
+            (decision->second.enabled && !released.contains(plugin.view.id))) continue;
+        for (const auto& dep : plugin.shadow_generation.manifest.dependencies) {
+            if (!dep.optional) released.insert(dep.id);
+        }
+        if (!decision->second.enabled || !disk.Find(plugin.view.id)) continue;
+        const auto name = Utf8(plugin.view.package_directory.filename());
+        if (std::erase(deferred, name)) updates.push_back(name);
+    }
+    return updates;
+}
+}  // namespace
+
 bool PluginManager::ReconcileEnablement(
-    const abc::PluginCatalogSnapshot& catalog) {
+    const abc::PluginCatalogSnapshot& disk_catalog, std::string_view requested) {
+    const auto running = RunningCatalog(disk_catalog);
+    const auto& catalog = running ? *running : disk_catalog;
     const auto decisions = enablement_store_.Resolve(catalog);
-    const auto publish_view = [&](const abc::PluginCatalogEntry& entry,
-                                  std::string state, std::string reason) {
-        if (!entry.manifest) return;
-        PluginView view;
-        view.id = entry.manifest->id;
-        view.name = entry.manifest->name;
-        view.author = entry.manifest->author;
-        view.version = entry.manifest->version.ToString();
-        view.source = entry.entry_file;
-        view.package_directory = entry.package_root;
-        view.visible = false;
-        view.enabled = false;
-        view.state = std::move(state);
-        view.status_reason = std::move(reason);
-        disabled_plugins_[view.id] = std::move(view);
-    };
     const auto active = [&](std::string_view id) {
         return std::any_of(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
             return plugin->view.id == id;
@@ -5541,92 +6029,111 @@ bool PluginManager::ReconcileEnablement(
             [&](const auto& plugin) { return plugin->view.id == id; });
     };
 
-    // Reconcile desired state against the generations that actually exist. This
-    // intentionally does not rely on a before/after boolean delta: repeating an
-    // enable request must retry a generation whose previous activation failed.
+    // Requesting an already enabled plugin retries its activation and required
+    // providers. Editing a different switch must leave prior faults isolated.
+    std::unordered_set<std::string> retry;
+    const auto request = [&](const auto& self, std::string_view id) -> void {
+        const auto* entry = catalog.Find(id);
+        if (!entry || !retry.emplace(id).second) return;
+        for (const auto& dependency : entry->manifest->dependencies) {
+            if (!dependency.optional) self(self, dependency.id);
+        }
+    };
+    const auto target = decisions.find(requested);
+    if (target != decisions.end() && target->second.enabled) request(request, requested);
     const abc::PluginDependencyPlan plan = abc::ResolvePluginDependencies(catalog);
-    std::unordered_set<std::string> retained;
+    // A manual provider retry also recovers failed activations downstream. Walk
+    // in load order so a healthy intermediate does not hide a failed consumer.
+    // Never restart a live generation or a sibling sharing another provider here.
+    if (!retry.empty() && std::ranges::any_of(disabled_plugins_, [](const auto& item) {
+            return item.second.state == "faulted";
+        })) {
+        std::unordered_set<std::string> downstream{std::string(requested)};
+        for (const auto& id : plan.load_order) {
+            if (!decisions.at(id).enabled) continue;
+            const auto& dependencies = catalog.Find(id)->manifest->dependencies;
+            if (std::ranges::none_of(dependencies, [&](const auto& dep) {
+                    return !dep.optional && downstream.contains(dep.id);
+                })) continue;
+            downstream.insert(id);
+            if (disabled_plugins_.contains(id)) retry.insert(id);
+        }
+    }
+    std::unordered_map<std::string, const abc::PluginManifest*> retained;
     for (const auto& plugin : plugins_) {
         const auto decision = decisions.find(plugin->view.id);
         const auto* node = plan.Find(plugin->view.id);
         const auto* entry = catalog.Find(plugin->view.id);
-        if (decision != decisions.end() && decision->second.enabled &&
+        if ((!plugin->faulted || !retry.contains(plugin->view.id)) &&
+            decision != decisions.end() && decision->second.enabled &&
             node != nullptr && node->state == abc::PluginDependencyState::Ready &&
             entry != nullptr) {
-            retained.insert(plugin->view.id);
+            retained.emplace(plugin->view.id, &*entry->manifest);
         }
     }
+    // A watcher notification may still be in flight. A running generation
+    // needs its original providers until its own stop has completed.
+    const auto missing_provider = [&](const abc::PluginManifest& manifest) {
+        return std::any_of(manifest.dependencies.begin(), manifest.dependencies.end(),
+            [&](const auto& dependency) {
+                return !dependency.optional && !retained.contains(dependency.id);
+            });
+    };
     bool narrowed = true;
     while (narrowed) {
         narrowed = false;
-        const std::vector<std::string> candidates(retained.begin(), retained.end());
-        for (const std::string& id : candidates) {
-            const auto* entry = catalog.Find(id);
-            const bool missing_dependency = entry == nullptr || !entry->manifest ||
-                std::any_of(
-                    entry->manifest->dependencies.begin(),
-                    entry->manifest->dependencies.end(),
-                    [&](const abc::PluginDependencyManifest& dependency) {
-                        return !dependency.optional && !retained.contains(dependency.id);
-                    });
-            if (missing_dependency && retained.erase(id) != 0) narrowed = true;
-        }
-    }
-    std::unordered_set<std::string> unload_ids;
-    std::vector<std::string> fallback_stop_order;
-    for (auto plugin = plugins_.rbegin(); plugin != plugins_.rend(); ++plugin) {
-        if (!retained.contains((*plugin)->view.id)) {
-            unload_ids.insert((*plugin)->view.id);
-            fallback_stop_order.push_back((*plugin)->view.id);
-        }
-    }
-
-    const auto manifest_entry = [&](std::string_view id) {
-        const auto found = std::find_if(
-            catalog.Entries().begin(), catalog.Entries().end(),
-            [&](const abc::PluginCatalogEntry& entry) {
-                return entry.manifest && entry.manifest->id == id;
-            });
-        return found == catalog.Entries().end() ? nullptr : &*found;
-    };
-    std::unordered_set<std::string> protected_dependencies;
-    std::function<void(std::string_view)> protect_required_dependencies =
-        [&](std::string_view consumer_id) {
-            const auto* entry = manifest_entry(consumer_id);
-            if (entry == nullptr || !entry->manifest) return;
-            for (const auto& dependency : entry->manifest->dependencies) {
-                if (dependency.optional ||
-                    !protected_dependencies.insert(dependency.id).second) {
-                    continue;
-                }
-                protect_required_dependencies(dependency.id);
+        for (const auto& plugin : plugins_) {
+            const auto& id = plugin->view.id;
+            const auto found = retained.find(id);
+            if (found == retained.end()) continue;
+            if (missing_provider(plugin->shadow_generation.manifest) || missing_provider(*found->second)) {
+                retained.erase(found);
+                narrowed = true;
             }
-        };
-    for (const auto& plugin : quarantined_plugins_) {
-        protect_required_dependencies(plugin->view.id);
+        }
     }
 
+    // A package may have changed or disappeared on disk since a failed
+    // stop. Only its loaded generation describes the dependencies still in use.
+    std::unordered_set<std::string> protected_dependencies;
+    const auto protect_required_dependencies = [&](const auto& self, const LoadedPlugin& plugin) -> void {
+        for (const auto& dependency : plugin.shadow_generation.manifest.dependencies) {
+            if (dependency.optional || !protected_dependencies.insert(dependency.id).second) continue;
+            const auto found = std::find_if(plugins_.begin(), plugins_.end(), [&](const auto& candidate) {
+                return candidate->view.id == dependency.id;
+            });
+            if (found != plugins_.end()) self(self, **found);
+        }
+    };
+    for (const auto& plugin : quarantined_plugins_) {
+        protect_required_dependencies(protect_required_dependencies, *plugin);
+    }
+
+    const auto updates = TakeReleasedUpdates(plugins_, disk_catalog, decisions, deferred_package_changes_);
     bool stopped = true;
-    const auto stop_one = [&](const std::string& id) {
-        if (unload_ids.erase(id) == 0) return;
+    // The new catalog describes the next load order. Only reverse activation
+    // order also covers consumers removed or replaced on disk during use.
+    for (std::size_t index = plugins_.size(); index > 0; --index) {
+        const auto& id = plugins_[index - 1]->view.id;
+        if (retained.contains(id)) continue;
         if (protected_dependencies.contains(id)) {
             stopped = false;
-            return;
+            continue;
         }
-        const auto found = std::find_if(
-            plugins_.begin(), plugins_.end(),
-            [&](const auto& plugin) { return plugin->view.id == id; });
-        if (found == plugins_.end()) return;
-        const std::size_t index = static_cast<std::size_t>(
-            std::distance(plugins_.begin(), found));
-        if (!UnloadIndicesWithDeadline(
-                {index}, true, kEnablementStopTimeout)) {
+        if (!UnloadIndicesWithDeadline({index - 1}, true, kEnablementStopTimeout)) {
             stopped = false;
-            protect_required_dependencies(id);
+            protect_required_dependencies(protect_required_dependencies, *quarantined_plugins_.back());
         }
-    };
-    for (const std::string& id : plan.stop_order) stop_one(id);
-    for (const std::string& id : fallback_stop_order) stop_one(id);
+    }
+
+    // A new ID can take over an inactive package before the watcher settles.
+    // Only a valid replacement supersedes the prior row. Keep failed entries
+    // retryable during a partial write or temporary directory move.
+    std::erase_if(disabled_plugins_, [&](const auto& item) {
+        return !disk_catalog.Find(item.first) && std::ranges::any_of(disk_catalog.Entries(), [&](const auto& entry) {
+            return entry.LoadCandidate() && entry.package_root == item.second.package_directory;
+        });
+    });
 
     // Refresh every catalog view, including entries whose resolved boolean did
     // not change but whose explanation changed from a default to an override or
@@ -5636,45 +6143,47 @@ bool PluginManager::ReconcileEnablement(
         if (entry == nullptr) continue;
         if (quarantined(id) || active(id)) {
             disabled_plugins_.erase(id);
-        } else if (decision.enabled) {
-            disabled_plugins_.erase(id);
-        } else {
-            publish_view(*entry, "disabled", decision.reason);
+        } else if (!decision.enabled) {
+            // A removed dependent participates in the persisted switch but
+            // should not reappear in the UI as an installed package.
+            if (id != requested && running && std::ranges::none_of(disk_catalog.Entries(), [&](const auto& disk) {
+                    return disk.package_root == entry->package_root;
+                })) continue;
+            PublishInactive(*entry, "disabled", decision.reason);
+        } else if (const auto prior = disabled_plugins_.find(id); prior != disabled_plugins_.end() &&
+                   (prior->second.state != "faulted" || retry.contains(id))) {
+            disabled_plugins_.erase(prior);
         }
     }
 
-    bool loaded = true;
+    // Finish all requested stops and clear explicit retry faults first. Apply
+    // released updates before new consumers can bind to an older generation.
+    bool loaded = updates.empty() || ApplyPackageChanges(disk_catalog, updates);
     for (const std::string& id : plan.load_order) {
         const auto decision = decisions.find(id);
-        if (decision == decisions.end() || !decision->second.enabled || active(id)) continue;
-        const abc::PluginCatalogEntry* entry = catalog.Find(id);
+        if (decision == decisions.end() || !decision->second.enabled || active(id) ||
+            disabled_plugins_.contains(id)) continue;
+        const abc::PluginCatalogEntry* entry = disk_catalog.Find(id);
         if (entry == nullptr || !entry->manifest || quarantined(id)) {
             loaded = false;
             continue;
         }
 
-        std::string missing_dependency;
-        for (const auto& dependency : entry->manifest->dependencies) {
-            const auto dependency_decision = decisions.find(dependency.id);
-            if (!dependency.optional &&
-                (dependency_decision == decisions.end() ||
-                 !dependency_decision->second.enabled || !active(dependency.id))) {
-                missing_dependency = dependency.id;
-                break;
-            }
-        }
-        if (!missing_dependency.empty()) {
-            publish_view(
-                *entry, "dependency-blocked",
-                "required dependency is not active: " + missing_dependency);
+        bool publishing{};
+        RunPluginLoadStep([&] { publishing = detail::PluginPublicationBusy(entry->package_root); });
+        if (publishing) {
+            DeferNewPublication(deferred_package_changes_, next_periodic_maintenance_ms_,
+                Utf8(entry->package_root.filename()));
+            PublishInactive(*entry, "dependency-blocked", "Plugin package is still being published");
             loaded = false;
             continue;
         }
-
-        std::string activation_failure;
-        if (!LoadCatalogEntry(*entry, &activation_failure) || !active(id)) {
-            publish_view(*entry, "faulted", activation_failure.empty()
-                ? "plugin activation failed" : std::move(activation_failure));
+        if (!deferred_package_changes_.empty())
+            std::erase(deferred_package_changes_, Utf8(entry->package_root.filename()));
+        ActivationFailure failure;
+        if (!LoadCatalogEntry(*entry, &failure)) {
+            PublishInactive(*entry, failure.dependency_blocked ? "dependency-blocked" : "faulted",
+                failure.message.empty() ? "plugin activation failed" : std::move(failure.message));
             loaded = false;
         } else {
             disabled_plugins_.erase(id);
@@ -5697,7 +6206,7 @@ bool PluginManager::ReconcileEnablement(
             const std::string reason = node != nullptr && !node->diagnostics.empty()
                 ? node->diagnostics.front()
                 : "plugin did not publish an active generation";
-            publish_view(*entry, "dependency-blocked", reason);
+            PublishInactive(*entry, "dependency-blocked", reason);
         }
         loaded = false;
     }
@@ -5710,12 +6219,22 @@ void PluginManager::UnloadAll() {
 }
 
 bool PluginManager::StopForRuntime(std::chrono::milliseconds timeout) {
+    // Quarantined generations still prevent a successful stop. Keep their original
+    // failure snapshots, including callbacks that may have returned since then.
+    // No pending publication may start another generation after stop. LoadAll
+    // takes a fresh baseline if this manager is subsequently reused.
+    RunPluginLoadStep([&] {
+        file_watcher_.Stop();
+        enablement_file_watcher_.Stop();
+    });
+    pending_enablement_reload_.store(false, std::memory_order_release);
+    deferred_package_changes_.clear();
     std::vector<std::size_t> indices;
     indices.reserve(plugins_.size());
     for (std::size_t index = 0; index < plugins_.size(); ++index) indices.push_back(index);
     {
         std::scoped_lock lock(stop_diagnostics_mutex_);
-        stop_diagnostics_.clear();
+        std::erase_if(stop_diagnostics_, [](const auto& entry) { return entry.reason.empty(); });
     }
     const bool stopped = UnloadIndicesWithDeadline(indices, true, timeout);
     return stopped && quarantined_plugins_.empty();
@@ -5736,6 +6255,7 @@ bool PluginManager::UnloadIndicesWithDeadline(
     ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
     const auto deadline = StopDeadlineAfter(timeout);
     bool all_stopped = true;
+    std::future<void> retirement;
     for (const std::size_t index : ordered) {
         if (index >= plugins_.size()) continue;
         auto& plugin = *plugins_[index];
@@ -5746,6 +6266,19 @@ bool PluginManager::UnloadIndicesWithDeadline(
         bool timed_out{};
         bool drained = scope == nullptr;
         std::string quarantine_reason;
+        // A failed consumer may still call into its required providers.
+        // Unload runs in reverse activation order, so retaining each direct
+        // provider also protects the rest of the chain.
+        for (const auto& consumer : quarantined_plugins_) {
+            const auto& required = consumer->shadow_generation.manifest.dependencies;
+            if (std::any_of(required.begin(), required.end(), [&](const auto& dependency) {
+                    return !dependency.optional && dependency.id == plugin.view.id;
+                })) {
+                quarantine = true;
+                quarantine_reason = "required by quarantined plugin: " + consumer->view.id;
+                break;
+            }
+        }
 
         // Freeze every generation before inspecting the remaining deadline.
         // Even a generation reached after the global deadline must have its
@@ -5753,7 +6286,9 @@ bool PluginManager::UnloadIndicesWithDeadline(
         if (scope != nullptr) {
             scope->FreezeCallbackSources();
             if (queued_callback_canceller_) {
-                try { queued_callback_canceller_(plugin.view.id, generation); } catch (...) {}
+                RunPluginLoadStep([&] {
+                    try { queued_callback_canceller_(plugin.view.id, generation); } catch (...) {}
+                });
             }
         }
 
@@ -5803,6 +6338,16 @@ bool PluginManager::UnloadIndicesWithDeadline(
             }
         }
 
+#if ABC_SDK_HAS_UNITY
+        // Unity's lifecycle contract keeps resources through Game cleanup,
+        // then retains only config schemas for the final save in on_stop.
+        if (!quarantine && scope != nullptr) {
+            RunPluginLoadStep([&] {
+                static_cast<void>(scope->RevokeAllExcept(abc::PluginResourceKind::Config));
+            });
+        }
+#endif
+
         if (!quarantine && plugin.started &&
             plugin.descriptor_v1.on_stop != nullptr) {
             auto stop_lease = scope == nullptr
@@ -5812,8 +6357,7 @@ bool PluginManager::UnloadIndicesWithDeadline(
                 quarantine = true;
                 quarantine_reason = "lifecycle lease unavailable";
             } else {
-                std::promise<abi::StatusV1> completed;
-                std::future<abi::StatusV1> completion = completed.get_future();
+                auto result = std::make_shared<abi::StatusV1>(StatusV1(abi::kSTATUS_V1_FAILED));
                 const auto stop = plugin.descriptor_v1.on_stop;
                 void* context = plugin.plugin_context;
                 const auto remaining = StopRemaining(deadline);
@@ -5822,24 +6366,29 @@ bool PluginManager::UnloadIndicesWithDeadline(
                     : static_cast<std::uint32_t>(
                           (std::min)(remaining.count(),
                               static_cast<std::int64_t>(UINT32_MAX)));
-                std::thread stop_thread([
-                    scope, generation, stop, context, stop_deadline,
-                    lease = std::move(stop_lease), promise = std::move(completed)]() mutable {
-                    abi::StatusV1 result = StatusV1(abi::kSTATUS_V1_FAILED);
-                    ScopedPluginCallback callback_scope(scope, generation, true);
-                    try { result = stop(context, stop_deadline); } catch (...) {}
-                    try { promise.set_value(result); } catch (...) {}
+                // Returning from on_stop does not finish thread-local cleanup.
+                // Wait for the thread itself, outside the render gate, and keep
+                // the same deadline and generation ownership through its exit.
+                DWORD waited{};
+                RunPluginLoadStep([&] {
+                    std::thread stop_thread([scope, generation, stop, context, stop_deadline,
+                        lease = std::move(stop_lease), result] {
+                        ScopedPluginCallback callback_scope(scope, generation, true);
+                        try { *result = stop(context, stop_deadline); } catch (...) {}
+                    });
+                    const auto budget = StopRemaining(deadline);
+                    const DWORD wait_ms = budget == std::chrono::milliseconds::max() ? INFINITE :
+                        static_cast<DWORD>((std::min)(budget.count(), static_cast<std::int64_t>(INFINITE - 1)));
+                    waited = WaitForSingleObject(stop_thread.native_handle(), wait_ms);
+                    if (waited == WAIT_OBJECT_0) stop_thread.join();
+                    else stop_thread.detach();
                 });
-                std::future_status stop_completion{};
-                RunPluginLoadStep([&] { stop_completion = completion.wait_for(remaining); });
-                if (stop_completion != std::future_status::ready) {
-                    stop_thread.detach();
+                if (waited != WAIT_OBJECT_0) {
                     quarantine = true;
-                    timed_out = true;
-                    quarantine_reason = "on_stop timed out";
+                    timed_out = waited == WAIT_TIMEOUT;
+                    quarantine_reason = timed_out ? "on_stop timed out" : "on_stop thread wait failed";
                 } else {
-                    const abi::StatusV1 status = completion.get();
-                    stop_thread.join();
+                    const auto& status = *result;
                     if (status.code != abi::kSTATUS_V1_OK) {
                         quarantine = true;
                         quarantine_reason =
@@ -5886,40 +6435,38 @@ bool PluginManager::UnloadIndicesWithDeadline(
                 : scope->AcquireLifecycleLease(generation);
             if (plugin.loaded) {
                 ScopedPluginCallback callback_scope(scope, generation, true);
-                if (unload_lease || scope == nullptr) {
+                if (!unload_lease && scope != nullptr) {
+                    quarantine = true;
+                    quarantine_reason = "lifecycle lease unavailable for on_unload";
+                } else {
                     RunPluginLoadStep([&] {
                         try { plugin.descriptor_v1.on_unload(plugin.plugin_context); } catch (...) {
-                            Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "exception while unloading " + plugin.view.id);
+                            quarantine = true;
+                            quarantine_reason = "on_unload raised an exception";
                         }
                     });
                 }
             }
+        }
+        if (!quarantine) {
             plugin.loaded = false;
             plugin.started = false;
             plugin.plugin_context = nullptr;
-            unload_lease = {};
-            bool quiesced{};
-            RunPluginLoadStep([&] { quiesced = QuiescePluginModule(plugin.module, deadline); });
-            if (!quiesced) {
-                quarantine = true;
-                timed_out = true;
-                quarantine_reason = "plugin image threads did not quiesce";
-            }
-        }
-
-        if (!quarantine) {
+            // Match PluginHost: the pre-callback drain protects on_unload.
+            // Unload owns the final drain and retains the image on failure.
             bool module_unloaded{};
             RunPluginLoadStep([&] { module_unloaded = plugin.module == nullptr || plugin.module->Unload(deadline); });
             if (!module_unloaded) {
                 quarantine = true;
                 timed_out = StopRemaining(deadline) == std::chrono::milliseconds::zero();
-                quarantine_reason = "plugin module unload failed";
+                quarantine_reason = timed_out ? "plugin image threads did not quiesce"
+                                              : "plugin module unload failed";
             }
         }
 
         if (quarantine) {
             all_stopped = false;
-            plugin.faulted = true;
+            plugin.MarkFaulted();
             plugin.view.state = "quarantined";
             plugin.view.status_reason = quarantine_reason;
             const std::size_t in_flight = scope == nullptr ? 0 : scope->InFlightCallbacks();
@@ -5943,10 +6490,30 @@ bool PluginManager::UnloadIndicesWithDeadline(
             stop_diagnostics_.push_back({
                 plugin.view.id, generation, drained, false, 0, resources_before, {}});
         }
-        if (retire_shadow_generations) shadow_store_.Retire(plugin.shadow_generation);
+        // Removing a resource tree can take several frames. The generation
+        // is frozen and unloaded, so unrelated windows can keep drawing.
+        if (retire_shadow_generations) {
+            RunPluginLoadStep([&] {
+                // Overlap one retired package's file I/O with the next stop.
+                // The worker never owns a live module or a callback scope.
+                if (retirement.valid()) retirement.get();
+                if (ordered.size() >= 3 && index != ordered.back()) {
+                    try {
+                        retirement = std::async(std::launch::async,
+                            [this, old = plugin.shadow_generation] { shadow_store_->Retire(old); });
+                        return;
+                    } catch (...) {
+                        // A worker allocation failure must not interrupt shutdown.
+                    }
+                }
+                shadow_store_->Retire(plugin.shadow_generation);
+            });
+        }
         plugins_.erase(plugins_.begin() + static_cast<std::ptrdiff_t>(index));
         plugins_generation_.fetch_add(1, std::memory_order_release);
     }
+    // The last provider may have been quarantined instead of retired.
+    if (retirement.valid()) RunPluginLoadStep([&] { retirement.get(); });
     return all_stopped;
 }
 
@@ -5958,6 +6525,9 @@ void PluginManager::LoadPersistentUiWindowState() {
                 "UI window state existence check failed", ui_window_state_file_, error);
             return;
         }
+        // A failed import leaves an empty model. Do not overwrite the original
+        // (possibly newer) document on the next idle save or shutdown.
+        ui_window_state_last_document_ = SerializeUiWindowState({}, {}, {});
         const std::uintmax_t byte_count = std::filesystem::file_size(ui_window_state_file_, error);
         if (error || byte_count > kMaximumUiWindowStateFileBytes) {
             throw std::runtime_error("UI window state file is unavailable or too large");
@@ -6006,14 +6576,24 @@ void PluginManager::SavePersistentUiWindowState(const bool force) noexcept {
             std::scoped_lock favorites_lock(favorite_plugins_mutex_);
             favorites = favorite_plugins_;
         }
-        const std::string document = SerializeUiWindowState(
-            ui_resources_->ExportPersistentWindowState(), plugin_windows, favorites);
+        const auto windows = ui_resources_->ExportPersistentWindowState();
+        if (windows.size() > kMaximumUiPersistentWindows ||
+            plugin_windows.size() > kMaximumPersistentPluginWindows ||
+            favorites.size() > kMaximumPersistentPluginFavorites) {
+            ui_window_state_last_save_ = now;
+            throw std::runtime_error("UI window state exceeds the record limit");
+        }
+        const std::string document = SerializeUiWindowState(windows, plugin_windows, favorites);
         if (document == ui_window_state_last_document_) {
             ui_window_state_last_save_ = now;
             return;
         }
 
         std::error_code error;
+        if (document.size() > kMaximumUiWindowStateFileBytes) {
+            ui_window_state_last_save_ = now;
+            throw std::runtime_error("UI window state exceeds the file size limit");
+        }
         std::filesystem::create_directories(ui_window_state_file_.parent_path(), error);
         if (error) throw std::filesystem::filesystem_error(
             "UI window state directory create failed", ui_window_state_file_.parent_path(), error);
@@ -6025,14 +6605,12 @@ void PluginManager::SavePersistentUiWindowState(const bool force) noexcept {
         output.flush();
         output.close();
         if (!output) throw std::runtime_error("UI window state write failed");
-        if (!MoveFileExW(
-                temporary.c_str(), ui_window_state_file_.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            const DWORD error_code = GetLastError();
-            std::filesystem::remove(temporary, error);
-            throw std::system_error(
-                static_cast<int>(error_code), std::system_category(),
-                "UI window state publish failed");
+        MoveFileWithSharingRetry(temporary, ui_window_state_file_, error,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (error) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            throw std::system_error(error, "UI window state publish failed");
         }
         ui_window_state_last_document_ = document;
         ui_window_state_last_save_ = now;
@@ -6064,12 +6642,12 @@ bool PluginManager::PerformanceDiagnosticsEnabled() const noexcept {
 }
 
 bool PluginManager::HasPendingMaintenance() const noexcept {
-    if (pending_enablement_reload_.load(std::memory_order_acquire) ||
-        pending_package_changes_nonempty_.load(std::memory_order_acquire)) {
+    if (pending_ui_service_.load(std::memory_order_acquire) ||
+        file_watcher_.HasChanges()) {
         return true;
     }
     if (ExtensionsRevision() !=
-        observed_adapter_service_revision_atomic_.load(std::memory_order_acquire)) {
+        observed_adapter_service_revision_.load(std::memory_order_acquire)) {
         return true;
     }
     return static_cast<std::uint64_t>(GetTickCount64()) >=
@@ -6086,7 +6664,7 @@ PluginMaintenanceTiming PluginManager::MaintenancePluginState() {
         try {
             const auto observed_at = std::chrono::system_clock::now();
             for (const auto& plugin : plugins_) {
-                if (plugin->started && !plugin->faulted && !plugin->waiting_for_service &&
+                if (plugin->started && !plugin->faulted && !plugin->Waiting() &&
                     (pending_usage_.size() < 256 || pending_usage_.contains(plugin->view.id)))
                     pending_usage_.insert_or_assign(plugin->view.id, observed_at);
             }
@@ -6097,30 +6675,42 @@ PluginMaintenanceTiming PluginManager::MaintenancePluginState() {
             pending_usage_.clear();
         } catch (...) {}
     }
+    // Poll before retrying so a queued disable wins. A service published inside
+    // PollForChanges must remain pending for a generation created by that poll.
+    const auto revision = ExtensionsRevision();
+    const bool adapters_changed = revision != observed_adapter_service_revision_.load(std::memory_order_relaxed);
+    auto first_new_generation = next_plugin_generation_;
+    const auto* service = pending_ui_service_.exchange(nullptr, std::memory_order_acq_rel);
+    if (service && service != ui_service_) BindUiService(service);
+    if (adapters_changed) {
+        observed_adapter_service_revision_.store(revision, std::memory_order_release);
+    } else if (service) {
+        // Only the UI notification predates replacements that already used it.
+        first_new_generation = first_generation_with_ui_;
+    }
+    if (service || adapters_changed) last_waiting_service_retry_ = {};
     PluginMaintenanceTiming timing{};
     if (!PerformanceDiagnosticsEnabled()) {
-        RetryWaitingForAdapterServices();
         PollForChanges();
+        RetryWaitingForAdapterServices(first_new_generation);
     } else {
-        const auto retry_started = std::chrono::steady_clock::now();
-        RetryWaitingForAdapterServices();
         const auto poll_started = std::chrono::steady_clock::now();
         PollForChanges();
+        const auto retry_started = std::chrono::steady_clock::now();
+        RetryWaitingForAdapterServices(first_new_generation);
         const auto completed = std::chrono::steady_clock::now();
-        timing = {poll_started - retry_started, completed - poll_started};
+        timing = {completed - retry_started, retry_started - poll_started};
     }
     // Periodic waiting-service retry is every 5s and usage telemetry every 60s.
-    next_periodic_maintenance_ms_.store(
-        static_cast<std::uint64_t>(GetTickCount64()) + 5000ULL,
-        std::memory_order_release);
+    // A new notification may have arrived during a lifecycle callback.
+    auto due = next_periodic_maintenance_ms_.load(std::memory_order_acquire);
+    auto next = MaintenanceDeadline(plugins_, deferred_package_changes_, due);
+    if (pending_enablement_reload_.load(std::memory_order_acquire)) next = (std::min)(next, due);
+    next_periodic_maintenance_ms_.compare_exchange_strong(due, next, std::memory_order_release);
     return timing;
 }
 
-void PluginManager::RetryWaitingForAdapterServices() {
-    const std::uint64_t revision = ExtensionsRevision();
-    const bool revision_changed = revision != observed_adapter_service_revision_;
-    observed_adapter_service_revision_ = revision;
-    observed_adapter_service_revision_atomic_.store(revision, std::memory_order_release);
+void PluginManager::RetryWaitingForAdapterServices(const std::uint64_t first_new_generation) {
     if (ui_service_ == nullptr) return;
 
     // The caller drives this from a 10 ms maintenance loop, so the common case has to stay
@@ -6129,26 +6719,37 @@ void PluginManager::RetryWaitingForAdapterServices() {
     // exists at all; the plugin scan only runs when the slow period is actually due.
     const auto now = std::chrono::steady_clock::now();
     constexpr std::chrono::seconds kWaitingRetryPeriod{5};
-    if (!revision_changed && last_waiting_service_retry_ != std::chrono::steady_clock::time_point{} &&
+    if (last_waiting_service_retry_ != std::chrono::steady_clock::time_point{} &&
         now - last_waiting_service_retry_ < kWaitingRetryPeriod) {
         return;
     }
     last_waiting_service_retry_ = now;
 
     const bool waiting = std::ranges::any_of(
-        plugins_, [](const auto& plugin) { return plugin->waiting_for_service; });
+        plugins_, [](const auto& plugin) { return plugin->Waiting(); });
     if (!waiting) return;
-    RetryWaitingPlugins();
+    RetryWaitingPlugins(first_new_generation);
 }
 
-void PluginManager::RetryWaitingPlugins() {
+void PluginManager::RetryWaitingPlugins(const std::uint64_t first_new_generation) {
     for (std::size_t index = 0; index < plugins_.size();) {
         auto& plugin = plugins_[index];
-        if (!plugin->waiting_for_service || Activate(*plugin)) {
+        // A new generation that already tried Load/Start saw the current
+        // service. A dependent parked before Load still needs its first
+        // attempt when a provider starts earlier in this same pass.
+        if (!plugin->Waiting() || (plugin->activation_wait == ActivationWait::Service &&
+                plugin->view.generation >= first_new_generation)) {
             ++index;
             continue;
         }
-        plugin->waiting_for_service = false;
+        // Providers precede their consumers in activation order. A provider
+        // may still be waiting, or may have failed earlier in this retry.
+        if (CheckProviders(plugin->shadow_generation.manifest, plugin->view.status_reason) &&
+            (!plugin->view.status_reason.empty() || Activate(*plugin))) {
+            ++index;
+            continue;
+        }
+        plugin->activation_wait = ActivationWait::None;
         Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
             "ABI v1 deferred activation failed: " + plugin->view.id);
         if (plugin->activation_rollback_failed) {
@@ -6237,24 +6838,21 @@ void PluginManager::GameUpdate(double delta_seconds) {
             ReconcileWindowVisibility(*plugin);
             continue;
         }
-        auto callback = plugin->scope != nullptr
-            ? plugin->scope->AcquireCallback(plugin->view.generation)
-            : abc::PluginScope::CallbackLease{};
-        if (plugin->scope != nullptr && !callback) continue;
         ScopedPluginCallback callback_scope(
             plugin->scope, plugin->view.generation, false);
+        if (!callback_scope.EnterFrame()) continue;
         const auto started = std::chrono::steady_clock::now();
         bool fault{};
         try { plugin->descriptor_v1.on_update(plugin->plugin_context, delta_seconds); } catch (...) {
             fault = true;
-            plugin->faulted = true;
+            plugin->MarkFaulted();
             plugin->view.status_reason = "Update callback raised an exception";
             Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "exception in ABI v1 update: " + plugin->view.id);
         }
-        const double elapsed = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - started).count();
+        const auto end = MonitorClock::now();
+        const double elapsed = std::chrono::duration<double, std::milli>(end - started).count();
         plugin->update_metrics.Record(
-            elapsed, fault, callback_budgets_.update_slow_milliseconds, MonitorClock::now());
+            elapsed, fault, callback_budgets_.update_slow_milliseconds, end);
         if (callback_evidence_observer_) {
             try {
                 callback_evidence_observer_({
@@ -6272,193 +6870,734 @@ void PluginManager::GameUpdate(double delta_seconds) {
 }
 
 bool PluginManager::ReloadPackages(const std::vector<std::string>& package_names) {
+    // Consume only the notification already queued before the read. A newer
+    // document can also be visible before its own watcher has signalled.
+    ConsumeEnablementWake(pending_enablement_reload_, next_periodic_maintenance_ms_,
+        plugins_, deferred_package_changes_);
+    abc::PluginCatalogSnapshot catalog;
+    bool changed{};
+    RunPluginLoadStep([&] {
+        catalog = catalog_reader_.Read(plugin_directory_, host_options_.load_policy);
+        if (auto incoming = ReadEnablementChange()) {
+            enablement_store_ = std::move(*incoming);
+            changed = true;
+        }
+    });
+    const bool applied = ApplyPackageChanges(catalog, package_names, changed);
+    if (changed) {
+        Log(applied ? abi::kCORE_LOG_LEVEL_V1_INFO : abi::kCORE_LOG_LEVEL_V1_WARNING,
+            std::string("plugin enablement config applied: reconciliation=") + (applied ? "succeeded" : "failed"));
+    }
+    return applied;
+}
+
+bool PluginManager::ApplyPackageChanges(const abc::PluginCatalogSnapshot& catalog,
+    const std::vector<std::string>& requested_packages, const bool apply_enablement) {
+    std::vector<std::string> combined;
+    if (apply_enablement && !deferred_package_changes_.empty()) {
+        const auto running = RunningCatalog(catalog);
+        const auto decisions = enablement_store_.Resolve(running ? *running : catalog);
+        combined = TakeReleasedUpdates(plugins_, catalog, decisions, deferred_package_changes_);
+        if (!combined.empty()) combined.insert(combined.end(), requested_packages.begin(), requested_packages.end());
+    }
+    const auto& package_names = combined.empty() ? requested_packages : combined;
     std::string summary;
     for (const std::string& package_name : package_names) {
         if (!summary.empty()) summary += ',';
         summary += package_name;
     }
     std::unordered_set<std::string> changed(package_names.begin(), package_names.end());
+    // Reload All replaces the watcher baseline. An already queued update can
+    // also be locked between notification and consumption. In either case a
+    // closing handle is not a new publication. Keep the live generation and
+    // use the existing maintenance deadline to revisit just that package.
+    std::unordered_set<std::string> busy;
+    const auto now_ms = GetTickCount64();
+    // If an upgrade switches providers, the current manifest does not yet
+    // link the consumer to a notification for the new provider.
+    std::unordered_set<std::string> active_ids;
+    for (const auto& plugin : plugins_) {
+        active_ids.insert(plugin->view.id);
+        if (!plugin->pending_provider.empty() && changed.contains(Utf8(plugin->pending_provider.filename())))
+            changed.insert(Utf8(plugin->view.package_directory.filename()));
+    }
+    // A replacement can bring in previously inactive providers. Check the
+    // mandatory chain before resolving enablement or stopping the old graph.
+    // Keep the retry on the live consumer so unrelated switches cannot lose it.
+    // A locked writer can close silently. An empty file needs a subsequent
+    // publication, so wait for that change instead of repeatedly rescanning it.
+    std::unordered_map<std::string, bool> provider_locked;
+    const auto empty_image = [](const abc::PluginCatalogEntry& entry) {
+        std::error_code error;
+        return std::filesystem::file_size(entry.entry_file, error) == 0;
+    };
+    const auto incoming_entry = [&](const PluginView& live) {
+        const auto* entry = catalog.Find(live.id);
+        // A replacement can change its ID in place. Check the incoming
+        // manifest before retiring the generation that still owns the path.
+        if (!entry || entry->package_root != live.package_directory) {
+            const auto& entries = catalog.Entries();
+            const auto incoming = std::ranges::find_if(entries, [&](const auto& candidate) {
+                return candidate.LoadCandidate() && candidate.package_root == live.package_directory;
+            });
+            if (incoming != entries.end()) entry = &*incoming;
+        }
+        return entry;
+    };
+    std::optional<decltype(enablement_store_.Resolve(catalog))> incoming_decisions;
+    const auto pending_provider = [&](const abc::PluginCatalogEntry* entry, bool& locked) -> std::filesystem::path {
+        if (!entry || entry->manifest->dependencies.empty()) return {};
+        // A disabled replacement needs no provider files. Resolve the complete
+        // incoming graph so defaults, dependency vetoes and implicit enables
+        // agree with the load plan even while a provider is being written.
+        if (!incoming_decisions) incoming_decisions = enablement_store_.Resolve(catalog);
+        if (!incoming_decisions->at(entry->manifest->id).enabled) return {};
+        std::vector<const abc::PluginCatalogEntry*> pending{entry};
+        std::unordered_set<std::string> visited;
+        while (!pending.empty()) {
+            const auto* current = pending.back();
+            pending.pop_back();
+            for (const auto& dep : current->manifest->dependencies) {
+                if (dep.optional || active_ids.contains(dep.id) || !visited.insert(dep.id).second) continue;
+                const auto* provider = catalog.Find(dep.id);
+                if (!provider) {
+                    // Find only indexes loadable packages. A new provider can
+                    // publish its manifest before copying its entry file.
+                    for (const auto& candidate : catalog.Entries()) {
+                        if (candidate.status == abc::PluginCatalogStatus::InvalidPackage &&
+                            candidate.Id() == dep.id) return candidate.package_root;
+                    }
+                    continue;
+                }
+                const auto name = Utf8(provider->package_root.filename());
+                auto [observed, first] = provider_locked.try_emplace(name, false);
+                if (first) {
+                    observed->second = detail::PluginPublicationBusy(provider->package_root);
+                    if (observed->second || empty_image(*provider)) busy.insert(name);
+                }
+                if (busy.contains(name)) {
+                    locked = observed->second;
+                    return provider->package_root;
+                }
+                pending.push_back(provider);
+            }
+        }
+        return {};
+    };
+    const auto moved_entry = [&](const PluginView& view) -> const abc::PluginCatalogEntry* {
+        const auto* next = catalog.Find(view.id);
+        if (!next || next->package_root == view.package_directory) return nullptr;
+        for (const auto& entry : catalog.Entries()) {
+            if (entry.package_root == view.package_directory) return nullptr;
+        }
+        return next;
+    };
+    // Optional imports do not constrain activation order. Find all running
+    // consumers before checking writers, including earlier entries and cycles.
+    std::unordered_set<std::string> replacing;
+    for (const auto& plugin : plugins_) {
+        if (changed.contains(Utf8(plugin->view.package_directory.filename())))
+            replacing.insert(plugin->view.id);
+    }
+    for (const auto& entry : catalog.Entries()) {
+        if (entry.LoadCandidate() && changed.contains(Utf8(entry.package_root.filename())))
+            replacing.insert(entry.manifest->id);
+    }
+    std::size_t previous_size{};
+    while (previous_size != replacing.size()) {
+        previous_size = replacing.size();
+        for (const auto& plugin : plugins_) {
+            if (replacing.contains(plugin->view.id)) continue;
+            const auto imports_replacement = [&](const auto& dep) { return replacing.contains(dep.id); };
+            const auto* next = catalog.Find(plugin->view.id);
+            if (std::ranges::any_of(plugin->shadow_generation.manifest.dependencies, imports_replacement) ||
+                (next && std::ranges::any_of(next->manifest->dependencies, imports_replacement)))
+                replacing.insert(plugin->view.id);
+        }
+    }
+    auto unowned = changed;
+    for (const auto& plugin : plugins_) {
+        const auto& path = plugin->view.package_directory;
+        auto package = Utf8(path.filename());
+        // A directory move publishes the same ID under a new name. Validate
+        // that source before draining the old generation and its consumers.
+        const auto* moved = moved_entry(plugin->view);
+        if (moved) {
+            const bool requested = changed.erase(package) != 0;
+            unowned.erase(package);
+            package = Utf8(moved->package_root.filename());
+            if (requested) {
+                changed.insert(package);
+                unowned.insert(package);
+            }
+        }
+        if (!unowned.erase(package) && !replacing.contains(plugin->view.id)) continue;
+        bool locked{};
+        RunPluginLoadStep([&] {
+            const auto& source = moved ? moved->package_root : path;
+            locked = detail::PluginPublicationBusy(source);
+            // A closed but truncated image is still an incomplete publication.
+            // Only check packages being replaced. A live provider can continue
+            // serving an independently reloaded consumer until its own update.
+            if (!locked) {
+                const auto* incoming = moved ? moved : incoming_entry(plugin->view);
+                if (moved && moved->MatchesManifestFile(moved->manifest_file))
+                    file_watcher_.ResetPackageBaseline(source);
+                plugin->pending_provider = incoming && empty_image(*incoming)
+                    ? source : pending_provider(incoming, locked);
+            } else if (moved) plugin->pending_provider = source;
+            else plugin->pending_provider.clear();
+        });
+        if (locked || !plugin->pending_provider.empty()) busy.insert(package);
+        if (locked) {
+            plugin->publication_retry_ms = now_ms + kPublicationRetryMs;
+            next_periodic_maintenance_ms_.store((std::min)(plugin->publication_retry_ms,
+                next_periodic_maintenance_ms_.load(std::memory_order_relaxed)), std::memory_order_release);
+        } else {
+            plugin->publication_retry_ms = 0;
+        }
+    }
+    for (const auto& entry : catalog.Entries()) {
+        if (unowned.empty()) break;
+        const auto name = Utf8(entry.package_root.filename());
+        if (!unowned.erase(name) || provider_locked.contains(name)) continue;
+        bool locked{};
+        RunPluginLoadStep([&] { locked = detail::PluginPublicationBusy(entry.package_root); });
+        if (locked) {
+            busy.insert(name);
+            DeferNewPublication(deferred_package_changes_, next_periodic_maintenance_ms_, name);
+        }
+    }
+    // Reject partial writes before draining callbacks. A removed directory has
+    // no catalog entry and still follows the normal unload path.
+    bool rejected = false;
+    std::unordered_set<std::string> incomplete;
+    std::unordered_set<std::string> rejected_providers;
+    std::vector<const abc::PluginCatalogEntry*> arrivals;
+    for (const auto& entry : catalog.Entries()) {
+        const auto package = Utf8(entry.package_root.filename());
+        if (entry.LoadCandidate() && !busy.contains(package)) continue;
+        const bool requested = changed.erase(package) != 0;
+        bool owned = false;
+        for (const auto& plugin : plugins_) {
+            if (plugin->view.package_directory != entry.package_root &&
+                moved_entry(plugin->view) != &entry) continue;
+            owned = true;
+            incomplete.insert(plugin->view.id);
+            if (requested) rejected_providers.insert(plugin->view.id);
+        }
+        // New packages can be discovered by a watcher or a consumer upgrade.
+        // Keep either addressable while the writer finishes, without exposing
+        // a pending rename or replacing an existing generation's status.
+        if (!owned && entry.LoadCandidate() && !active_ids.contains(entry.manifest->id)) {
+            const auto prior = disabled_plugins_.find(entry.manifest->id);
+            if (prior == disabled_plugins_.end()) {
+                if (std::ranges::none_of(disabled_plugins_, [&](const auto& item) {
+                        return item.second.package_directory == entry.package_root;
+                    })) arrivals.push_back(&entry);
+            } else if (prior->second.state == "disabled" && prior->second.package_directory == entry.package_root) {
+                // A known disabled package has no generation to retry either.
+                // Recheck its choice below in case a new consumer now needs it.
+                arrivals.push_back(&entry);
+            }
+        }
+        if (requested) {
+            rejected = true;
+            Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin package reload rejected: " + package +
+                (busy.contains(package) ? " package is still being published" :
+                    entry.issues.empty() ? std::string{} : " " + entry.issues.front().message));
+        }
+    }
+    // Resolve against the live manifest during partial writes. Keep the disk
+    // catalog as the only source of new binaries. Stop disabled generations in
+    // the same transaction so unrelated failures can still use their shadows.
+    const auto running = RunningCatalog(catalog, &changed);
+    const auto& effective = running ? *running : catalog;
+    const auto decisions = incoming_decisions && !running
+        ? std::move(*incoming_decisions) : enablement_store_.Resolve(effective);
+    for (const auto* entry : arrivals) {
+        const auto& decision = decisions.at(entry->manifest->id);
+        if (decision.enabled) PublishInactive(*entry, "dependency-blocked", "Plugin package is still being published");
+        else PublishInactive(*entry, "disabled", decision.reason);
+    }
     std::unordered_set<std::string> affected;
     for (const auto& plugin : plugins_) {
-        if (changed.contains(Utf8(plugin->view.package_directory.filename()))) {
-            affected.insert(plugin->view.id);
-        }
-    }
-    for (const auto& [id, plugin] : disabled_plugins_) {
-        if (changed.contains(Utf8(plugin.package_directory.filename()))) {
+        const auto& id = plugin->view.id;
+        const auto decision = decisions.find(id);
+        if (decision != decisions.end() && !decision->second.enabled) {
             affected.insert(id);
+            incomplete.erase(id);
         }
     }
-
-    abc::PluginCatalogSnapshot catalog;
-    RunPluginLoadStep([&] {
-        catalog = abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
-    });
-    for (const abc::PluginCatalogEntry& entry : catalog.Entries()) {
-        if (entry.manifest && changed.contains(Utf8(entry.package_root.filename()))) {
-            affected.insert(entry.manifest->id);
+    if (apply_enablement) {
+        // An enablement notification may also concern a package whose files
+        // did not change. Attempt each requested activation at most once.
+        for (const auto& entry : effective.Entries()) {
+            if (!entry.LoadCandidate() || busy.contains(Utf8(entry.package_root.filename()))) continue;
+            const auto& id = entry.manifest->id;
+            const auto prior = disabled_plugins_.find(id);
+            if (prior != disabled_plugins_.end() && prior->second.state == "faulted" && decisions.at(id).enabled)
+                continue;
+            if (std::none_of(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
+                    return plugin->view.id == id;
+                })) affected.insert(id);
         }
     }
-    bool expanded = true;
-    while (expanded) {
-        expanded = false;
-        for (const abc::PluginCatalogEntry& entry : catalog.Entries()) {
-            if (!entry.manifest || affected.contains(entry.manifest->id)) continue;
-            const bool depends_on_affected = std::any_of(
-                entry.manifest->dependencies.begin(), entry.manifest->dependencies.end(),
-                [&](const abc::PluginDependencyManifest& dependency) {
-                    return affected.contains(dependency.id);
-                });
-            if (depends_on_affected) {
-                affected.insert(entry.manifest->id);
-                expanded = true;
+    // A consumer update can arrive before the watcher reports a provider
+    // directory being moved. Do not stop a working generation just to load
+    // its shadow again. Explicit provider removal still drains its consumers.
+    for (const auto& plugin : plugins_) {
+        const auto* next = catalog.Find(plugin->view.id);
+        if (!next || affected.contains(plugin->view.id)) continue;
+        for (const auto& dep : next->manifest->dependencies) {
+            if (dep.optional || effective.Find(dep.id)) continue;
+            const auto live = std::ranges::find_if(plugins_, [&](const auto& p) { return p->view.id == dep.id; });
+            if (live != plugins_.end() && !changed.contains(Utf8((*live)->view.package_directory.filename()))) {
+                incomplete.insert(plugin->view.id);
+                break;
             }
         }
     }
+    if (!incomplete.empty()) {
+        // Running generations are in activation order. A consumer cannot be
+        // restarted without its providers, nor a provider without its consumers.
+        std::vector<std::filesystem::path> waiting;
+        for (const auto& plugin : plugins_) {
+            const auto& manifest = plugin->shadow_generation.manifest;
+            for (const auto& dep : manifest.dependencies) {
+                if (dep.optional || !incomplete.contains(dep.id)) continue;
+                incomplete.insert(manifest.id);
+                // The next provider publication will retry every mandatory
+                // importer. Park settled edits until that group can restart.
+                if (rejected_providers.contains(dep.id) && rejected_providers.insert(manifest.id).second &&
+                    !plugin->view.restored_after_failed_reload && catalog.Find(manifest.id)) {
+                    waiting.push_back(plugin->view.package_directory);
+                }
+            }
+        }
+        if (!waiting.empty()) RunPluginLoadStep([&] {
+            for (const auto& path : waiting) file_watcher_.ResetPackageBaseline(path);
+        });
+        for (auto i = plugins_.rbegin(); i != plugins_.rend(); ++i) {
+            const auto& plugin = **i;
+            if (!incomplete.contains(plugin.view.id)) continue;
+            for (const auto& dep : plugin.shadow_generation.manifest.dependencies) {
+                if (!dep.optional) incomplete.insert(dep.id);
+            }
+            const auto package = Utf8(plugin.view.package_directory.filename());
+            // The batch uses the published name after a move. Keep the live
+            // name in the retry queue so Reload() can find the whole group.
+            const auto* moved = moved_entry(plugin.view);
+            if (catalog.Find(plugin.view.id) &&
+                changed.erase(moved ? Utf8(moved->package_root.filename()) : package)) {
+                if (std::ranges::find(deferred_package_changes_, package) == deferred_package_changes_.end())
+                    deferred_package_changes_.push_back(package);
+                rejected = true;
+                Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin dependency update deferred: " + package);
+            }
+        }
+    }
+    if (changed.empty() && affected.empty()) return false;
+    // A config-only stop must not restart optional importers. Track actual
+    // package replacements separately, even in a mixed watcher batch.
+    std::unordered_set<std::string> reloading;
+    for (const auto& plugin : plugins_) {
+        if (changed.contains(Utf8(plugin->view.package_directory.filename()))) {
+            reloading.insert(plugin->view.id);
+        }
+    }
+    for (const auto& [id, plugin] : disabled_plugins_) {
+        if (changed.contains(Utf8(plugin.package_directory.filename()))) reloading.insert(id);
+    }
+    for (const auto& entry : catalog.Entries()) {
+        if (entry.LoadCandidate() && changed.contains(Utf8(entry.package_root.filename()))) {
+            reloading.insert(entry.manifest->id);
+        }
+    }
+    affected.insert(reloading.begin(), reloading.end());
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        const auto include_consumer = [&](const abc::PluginManifest& manifest) {
+            if (reloading.contains(manifest.id)) return;
+            if (!busy.empty()) {
+                const auto* entry = catalog.Find(manifest.id);
+                if (entry && busy.contains(Utf8(entry->package_root.filename()))) return;
+            }
+            for (const auto& dep : manifest.dependencies) {
+                if (reloading.contains(dep.id) && (!dep.optional ||
+                    (!incomplete.contains(manifest.id) && catalog.Find(manifest.id)))) {
+                    reloading.insert(manifest.id);
+                    affected.insert(manifest.id);
+                    expanded = true;
+                    return;
+                }
+                if (!dep.optional && affected.contains(dep.id) && affected.insert(manifest.id).second)
+                    expanded = true;
+            }
+        };
+        for (const auto& entry : effective.Entries()) {
+            // A partial replacement may already declare a different ID or
+            // dependency. Only its running generation can hold providers.
+            if (!entry.LoadCandidate()) continue;
+            include_consumer(*entry.manifest);
+            // A replacement can introduce an installed provider that was
+            // previously disabled by default. Start just the missing ones.
+            if (!affected.contains(entry.manifest->id) || !decisions.at(entry.manifest->id).enabled) continue;
+            for (const auto& dependency : entry.manifest->dependencies) {
+                if (dependency.optional || affected.contains(dependency.id)) continue;
+                const auto provider = decisions.find(dependency.id);
+                if (provider == decisions.end() || !provider->second.enabled) continue;
+                if (std::none_of(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
+                        return plugin->view.id == dependency.id;
+                    })) {
+                    affected.insert(dependency.id);
+                    expanded = true;
+                }
+            }
+        }
+        for (const auto& plugin : plugins_) include_consumer(plugin->shadow_generation.manifest);
+        for (const auto& plugin : quarantined_plugins_) include_consumer(plugin->shadow_generation.manifest);
+    }
 
-    const auto reject_quarantined_reload = [&] {
-        if (!std::any_of(quarantined_plugins_.begin(), quarantined_plugins_.end(),
-                [&](const auto& plugin) { return affected.contains(plugin->view.id); })) return false;
-        Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
-            "plugin package reload stopped by quarantined generation: " + summary);
-        return true;
+    // A generation that refused to stop still owns its shadow and may use
+    // its original providers. Keep these out of the reload, even on retry.
+    const auto exclude_quarantined = [&] {
+        const auto exclude = [&](const auto& self, const LoadedPlugin& plugin) -> void {
+            if (!affected.erase(plugin.view.id)) return;
+            rejected = true;
+            Log(abi::kCORE_LOG_LEVEL_V1_ERROR,
+                "plugin package reload stopped by quarantined generation: " + plugin.view.id);
+            for (const auto& dep : plugin.shadow_generation.manifest.dependencies) {
+                if (dep.optional || !affected.contains(dep.id)) continue;
+                const auto provider = std::find_if(plugins_.begin(), plugins_.end(),
+                    [&](const auto& loaded) { return loaded->view.id == dep.id; });
+                if (provider != plugins_.end()) self(self, **provider);
+            }
+        };
+        for (const auto& plugin : quarantined_plugins_) exclude(exclude, *plugin);
     };
-    if (reject_quarantined_reload()) return false;
+    exclude_quarantined();
+    if (affected.empty() && rejected) return false;
     struct RollbackCandidate {
         std::string id;
         std::filesystem::path source;
-        std::filesystem::path shadow;
         std::filesystem::path package_directory;
         abc::PluginShadowGeneration shadow_generation;
     };
     std::vector<RollbackCandidate> rollback_candidates;
+    std::unordered_map<std::string, std::filesystem::path> restored_sources;
     std::vector<std::size_t> unload_indices;
+    std::vector<const abc::PluginCatalogEntry*> included_packages;
     for (std::size_t index = 0; index < plugins_.size(); ++index) {
         if (!affected.contains(plugins_[index]->view.id)) continue;
         const auto& plugin = *plugins_[index];
+        // A rejected DLL can still roll back after a move. The module comes
+        // from the retained shadow, but its next retry belongs to the new path.
+        const auto* moved = moved_entry(plugin.view);
+        const auto& directory = moved ? moved->package_root : plugin.view.package_directory;
+        const auto package = Utf8(directory.filename());
+        if (!changed.contains(package)) {
+            if (running && plugin.view.restored_after_failed_reload) {
+                const auto* entry = running->Find(plugin.view.id);
+                if (entry && entry->package_root == plugin.view.package_directory)
+                    restored_sources.emplace(plugin.view.id, plugin.shadow_generation.package_root);
+            } else if (reloading.contains(plugin.view.id)) {
+                if (const auto* entry = catalog.Find(plugin.view.id)) {
+                    included_packages.push_back(entry);
+                    std::erase(deferred_package_changes_, package);
+                }
+            }
+        }
         rollback_candidates.push_back({
-            plugin.view.id, plugin.view.source, plugin.shadow,
-            plugin.view.package_directory, plugin.shadow_generation});
+            plugin.view.id, moved ? moved->entry_file : plugin.view.source,
+            directory, plugin.shadow_generation});
         unload_indices.push_back(index);
     }
+    // Dependency expansion can activate a newly published consumer or provider
+    // before its own watcher notification settles. Consume that revision before
+    // stop or load callbacks can publish a different one.
+    for (const auto& id : affected) {
+        if (active_ids.contains(id)) continue;
+        const auto* entry = catalog.Find(id);
+        if (!entry || !decisions.at(id).enabled) continue;
+        const auto package = Utf8(entry->package_root.filename());
+        if (changed.contains(package) || busy.contains(package)) continue;
+        included_packages.push_back(entry);
+        std::erase(deferred_package_changes_, package);
+    }
+    if (!included_packages.empty()) RunPluginLoadStep([&] {
+        for (const auto* entry : included_packages) {
+            if (entry->MatchesManifestFile(entry->manifest_file))
+                file_watcher_.ResetPackageBaseline(entry->package_root);
+        }
+    });
     UnloadIndices(unload_indices, false);
-    if (reject_quarantined_reload()) return false;
-    const auto decisions = enablement_store_.Resolve(catalog);
-    const auto publish_disabled = [&](const abc::PluginCatalogEntry& entry,
-                                      std::string reason) {
-        if (!entry.manifest) return;
-        PluginView view;
-        view.id = entry.manifest->id;
-        view.name = entry.manifest->name;
-        view.author = entry.manifest->author;
-        view.version = entry.manifest->version.ToString();
-        view.source = entry.entry_file;
-        view.package_directory = entry.package_root;
-        view.visible = false;
-        view.enabled = false;
-        view.state = "disabled";
-        view.status_reason = std::move(reason);
-        disabled_plugins_[view.id] = std::move(view);
-    };
-    for (const std::string& id : affected) disabled_plugins_.erase(id);
+    if (!quarantined_plugins_.empty()) {
+        exclude_quarantined();
+        std::erase_if(rollback_candidates, [&](const auto& old) { return !affected.contains(old.id); });
+        if (affected.empty() && rejected) return false;
+    }
+    for (const auto& id : affected) disabled_plugins_.erase(id);
 
-    const abc::PluginDependencyPlan plan = abc::ResolvePluginDependencies(catalog);
-    bool replacements_ok = true;
+    if (running) {
+        for (const auto& id : affected) {
+            const auto decision = decisions.find(id);
+            if (decision == decisions.end() || decision->second.enabled || catalog.Find(id)) continue;
+            if (const auto* entry = running->Find(id)) PublishInactive(*entry, "disabled", decision->second.reason);
+        }
+    }
+    const abc::PluginDependencyPlan plan = abc::ResolvePluginDependencies(effective);
+    std::vector<const abc::PluginCatalogEntry*> candidates;
+    bool blocked = false;
+    for (const auto& node : plan.nodes) {
+        if (node.state == abc::PluginDependencyState::Ready || !affected.contains(node.id)) continue;
+        if (const auto* entry = catalog.Find(node.id)) {
+            const auto decision = decisions.find(node.id);
+            if (decision != decisions.end() && !decision->second.enabled) {
+                PublishInactive(*entry, "disabled", decision->second.reason);
+            } else {
+                PublishInactive(*entry, "dependency-blocked",
+                    node.diagnostics.empty() ? "dependency plan is blocked" : node.diagnostics.front());
+                blocked = true;
+            }
+        }
+    }
     for (const std::string& id : plan.load_order) {
         if (!affected.contains(id)) continue;
-        const abc::PluginCatalogEntry* entry = catalog.Find(id);
+        const auto* entry = restored_sources.contains(id) ? effective.Find(id) : catalog.Find(id);
         const auto decision = decisions.find(id);
         if (entry != nullptr && decision != decisions.end() && !decision->second.enabled) {
-            publish_disabled(*entry, decision->second.reason);
+            PublishInactive(*entry, "disabled", decision->second.reason);
             continue;
         }
-        if (entry != nullptr) replacements_ok = LoadCatalogEntry(*entry) && replacements_ok;
+        if (entry) candidates.push_back(entry);
     }
+    if (!LoadCandidates(candidates, restored_sources)) rejected = true;
 
-    for (const RollbackCandidate& candidate : rollback_candidates) {
+    // Only a lost live generation can require rollback. A first activation
+    // failure keeps its diagnostic and must not undo a working provider update.
+    std::unordered_set<std::string> restore;
+    const auto skip_restore = [&](const RollbackCandidate& candidate) {
         std::error_code error;
-        if (!std::filesystem::exists(candidate.package_directory, error) ||
-            disabled_plugins_.contains(candidate.id)) {
+        if (!std::filesystem::exists(candidate.package_directory, error)) return true;
+        const auto decision = decisions.find(candidate.id);
+        if (decision != decisions.end()) return !decision->second.enabled;
+        // A different ID may now own this directory. A disabled replacement
+        // is a committed result, and an explicit veto on the retired ID still
+        // applies if the new DLL fails to load.
+        const auto& overrides = enablement_store_.State().plugins;
+        const auto previous = overrides.find(candidate.id);
+        if (previous != overrides.end() && !previous->second) return true;
+        return std::ranges::any_of(disabled_plugins_, [&](const auto& item) {
+            return item.second.package_directory == candidate.package_directory &&
+                item.second.state == "disabled";
+        });
+    };
+    for (const RollbackCandidate& candidate : rollback_candidates) {
+        if (skip_restore(candidate)) {
             continue;
         }
+        // The retiring ID need not reappear after a package replacement.
+        // A failed activation has no live generation and still rolls back.
+        const bool retired = !decisions.contains(candidate.id);
         const bool active = std::any_of(plugins_.begin(), plugins_.end(), [&](const auto& plugin) {
-            return plugin->view.id == candidate.id;
+            return plugin->view.id == candidate.id ||
+                (retired && plugin->view.package_directory == candidate.package_directory);
         });
-        replacements_ok = active && replacements_ok;
+        if (!active) restore.insert(candidate.id);
     }
 
-    if (!replacements_ok) {
-        std::vector<std::size_t> replacement_indices;
-        for (std::size_t index = 0; index < plugins_.size(); ++index) {
-            if (affected.contains(plugins_[index]->view.id)) replacement_indices.push_back(index);
+    if (!restore.empty()) {
+        // Preserve every successful activation, as in LoadAll. A failed
+        // package can only restore its own shadow, subject to the providers
+        // that actually started. Do not downgrade another live package to
+        // satisfy a retired manifest.
+        exclude_quarantined();
+        // A rejected manifest may have been the only reason for starting a
+        // default-off provider. Resolve with the previous manifests so shared
+        // providers and explicit activations stay live across the rollback.
+        if (!enablement_store_.State().default_enabled) {
+            auto entries = effective.Entries();
+            for (auto& entry : entries) {
+                const auto old = std::ranges::find(rollback_candidates, entry.package_root,
+                    &RollbackCandidate::package_directory);
+                if (old != rollback_candidates.end() && restore.contains(old->id))
+                    entry.manifest = old->shadow_generation.manifest;
+            }
+            const auto retained = enablement_store_.Resolve(abc::PluginCatalogSnapshot(std::move(entries)));
+            std::vector<std::size_t> unused;
+            for (std::size_t i = 0; i < plugins_.size(); ++i) {
+                const auto& id = plugins_[i]->view.id;
+                if (active_ids.contains(id) || !affected.contains(id)) continue;
+                const auto choice = retained.find(id);
+                if (choice != retained.end() && !choice->second.configured && !choice->second.enabled)
+                    unused.push_back(i);
+            }
+            if (!unused.empty()) {
+                std::vector<std::string> stopped;
+                for (const auto i : unused) stopped.push_back(plugins_[i]->view.id);
+                UnloadIndices(unused);
+                exclude_quarantined();
+                for (const auto& id : stopped) {
+                    if (const auto* entry = catalog.Find(id))
+                        PublishInactive(*entry, "disabled", retained.at(id).reason);
+                }
+            }
         }
-        UnloadIndices(replacement_indices);
+        std::string rollback_packages;
         bool rollback_ok = true;
         for (const RollbackCandidate& candidate : rollback_candidates) {
-            std::error_code error;
-            if (!std::filesystem::exists(candidate.package_directory, error) ||
-                disabled_plugins_.contains(candidate.id)) {
-                shadow_store_.Retire(candidate.shadow_generation);
+            if (!affected.contains(candidate.id) || !restore.contains(candidate.id) || skip_restore(candidate)) {
+                RunPluginLoadStep([&] { shadow_store_->Retire(candidate.shadow_generation); });
                 continue;
             }
-            const bool restored = LoadBinary(
-                candidate.source, candidate.shadow_generation.entry_file,
-                candidate.package_directory, candidate.shadow_generation);
-            rollback_ok = restored && rollback_ok;
+            if (!rollback_packages.empty()) rollback_packages += ',';
+            rollback_packages += Utf8(candidate.package_directory.filename());
+            ActivationFailure failure;
+            if (LoadBinary(candidate.source, candidate.shadow_generation.entry_file,
+                    candidate.package_directory, candidate.shadow_generation, &failure)) {
+                plugins_.back()->view.restored_after_failed_reload = true;
+                // A rejected rename can publish the replacement under a
+                // different ID. A restored package owns just one catalog row.
+                std::erase_if(disabled_plugins_, [&](const auto& item) {
+                    return item.first == candidate.id || item.second.package_directory == candidate.package_directory;
+                });
+            } else {
+                rollback_ok = false;
+                // Keep the installed package's load error when only its old
+                // shadow has incompatible requirements.
+                if (failure.dependency_blocked && disabled_plugins_.contains(candidate.id)) continue;
+                if (const auto* entry = catalog.Find(candidate.id)) {
+                    PublishInactive(*entry, failure.dependency_blocked ? "dependency-blocked" : "faulted",
+                        std::move(failure.message));
+                }
+            }
         }
-        Log(rollback_ok ? abi::kCORE_LOG_LEVEL_V1_WARNING : abi::kCORE_LOG_LEVEL_V1_ERROR,
-            std::string(rollback_ok ? "plugin package reload rolled back: "
-                                    : "plugin package rollback failed: ") + summary);
+        // A restored provider can unblock a new install later in load order.
+        for (const auto* entry : candidates) {
+            const auto& id = entry->manifest->id;
+            if (active_ids.contains(id) || !affected.contains(id)) continue;
+            const auto pending = disabled_plugins_.find(id);
+            if (pending == disabled_plugins_.end() || pending->second.state != "dependency-blocked") continue;
+            if (std::ranges::find(deferred_package_changes_, Utf8(entry->package_root.filename())) !=
+                deferred_package_changes_.end()) continue;
+            std::string reason;
+            if (!CheckProviders(*entry->manifest, reason)) {
+                PublishInactive(*entry, "dependency-blocked", std::move(reason));
+                continue;
+            }
+            if (LoadCandidates({entry})) disabled_plugins_.erase(id);
+        }
+        if (!rollback_packages.empty()) {
+            Log(rollback_ok ? abi::kCORE_LOG_LEVEL_V1_WARNING : abi::kCORE_LOG_LEVEL_V1_ERROR,
+                std::string(rollback_ok ? "plugin package reload rolled back: "
+                                        : "plugin package rollback failed: ") + rollback_packages);
+        }
         return false;
     }
 
-    for (const RollbackCandidate& candidate : rollback_candidates) {
-        shadow_store_.Retire(candidate.shadow_generation);
+    if (!rollback_candidates.empty()) {
+        RunPluginLoadStep([&] {
+            for (const RollbackCandidate& candidate : rollback_candidates) {
+                shadow_store_->Retire(candidate.shadow_generation);
+            }
+        });
     }
-    Log(abi::kCORE_LOG_LEVEL_V1_INFO, "plugin package change applied: " + summary);
-    return true;
+    if (blocked) {
+        Log(abi::kCORE_LOG_LEVEL_V1_WARNING, "plugin package change blocked by dependencies: " + summary);
+        return false;
+    }
+    if (!rejected) Log(abi::kCORE_LOG_LEVEL_V1_INFO, "plugin package change applied: " + summary);
+    return !rejected;
 }
 
 void PluginManager::PollForChanges() {
     std::vector<std::string> changed;
-    {
-        std::scoped_lock lock(pending_package_changes_mutex_);
-        changed.swap(pending_package_changes_);
-        pending_package_changes_nonempty_.store(false, std::memory_order_release);
+    if (file_watcher_.HasChanges()) {
+        RunPluginLoadStep([&] { changed = file_watcher_.TakeChanges(); });
     }
-    std::sort(changed.begin(), changed.end());
-    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
-    if (!changed.empty()) static_cast<void>(ReloadPackages(changed));
-    ApplyQueuedEnablementReload();
-}
-
-void PluginManager::QueuePackageChanges(
-    std::vector<std::string> package_names) noexcept {
-    try {
-        std::scoped_lock lock(pending_package_changes_mutex_);
-        for (std::string& package_name : package_names) {
-            pending_package_changes_.push_back(std::move(package_name));
+    const auto now = GetTickCount64();
+    if (now >= next_periodic_maintenance_ms_.load(std::memory_order_relaxed)) {
+        for (const auto& name : deferred_package_changes_) {
+            if (HasGeneration(plugins_, name)) continue;
+            const auto path = plugin_directory_ / std::u8string(name.begin(), name.end());
+            RunPluginLoadStep([&] {
+                if (!detail::PluginPublicationBusy(path)) {
+                    file_watcher_.ResetPackageBaseline(path);
+                    changed.push_back(name);
+                }
+            });
         }
-        if (!pending_package_changes_.empty()) {
-            pending_package_changes_nonempty_.store(true, std::memory_order_release);
+        for (const auto& plugin : plugins_) {
+            if (!plugin->publication_retry_ms || now < plugin->publication_retry_ms) continue;
+            const auto& path = plugin->view.package_directory;
+            const auto package = Utf8(path.filename());
+            if (std::ranges::find(changed, package) != changed.end()) continue;
+            // A long write need not rediscover the entire catalog or produce
+            // another rejection at each maintenance deadline.
+            bool locked{};
+            RunPluginLoadStep([&] {
+                const auto& provider = plugin->pending_provider;
+                locked = detail::PluginPublicationBusy(provider.empty() ? path : provider);
+                if (!locked && !provider.empty()) file_watcher_.ResetPackageBaseline(provider);
+                // The final write can still be settling in the watcher. Consume
+                // it before discovery so edits made during activation survive.
+                if (!locked) file_watcher_.ResetPackageBaseline(path);
+            });
+            if (locked) plugin->publication_retry_ms = now + kPublicationRetryMs;
+            else changed.push_back(package);
         }
-    } catch (...) {
+    }
+    if (!changed.empty()) {
+        // Retry deferred watcher updates only after another filesystem change.
+        changed.insert(changed.end(), deferred_package_changes_.begin(), deferred_package_changes_.end());
+        deferred_package_changes_.clear();
+        std::sort(changed.begin(), changed.end());
+        changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+        static_cast<void>(ReloadPackages(changed));
+    } else if (now >= next_periodic_maintenance_ms_.load(std::memory_order_acquire)) {
+        ApplyQueuedEnablementReload();
     }
 }
 
 void PluginManager::QueueEnablementReload() noexcept {
     pending_enablement_reload_.store(true, std::memory_order_release);
+    next_periodic_maintenance_ms_.store(0, std::memory_order_release);
+}
+
+std::optional<abc::PluginEnablementStore> PluginManager::ReadEnablementChange() {
+    auto incoming = EnablementFor(root_);
+    std::string error;
+    if (!LoadPublishedEnablement(root_, incoming, pending_enablement_reload_,
+            next_periodic_maintenance_ms_, error)) {
+        if (!error.empty()) Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "plugin enablement reload failed: " + error);
+        return std::nullopt;
+    }
+    // An atomic save also notifies our own watcher. Do not rediscover packages
+    // or rerun a failed on_load when the effective document did not change.
+    const auto& previous = enablement_store_.State();
+    const auto& next = incoming.State();
+    if (next.default_enabled == previous.default_enabled && next.plugins == previous.plugins)
+        return std::nullopt;
+    return incoming;
 }
 
 void PluginManager::ApplyQueuedEnablementReload() {
-    if (!pending_enablement_reload_.exchange(false, std::memory_order_acq_rel)) return;
-    std::string error;
-    if (!enablement_store_.Load(&error)) {
-        Log(abi::kCORE_LOG_LEVEL_V1_ERROR, "plugin enablement reload failed: " + error);
-        return;
-    }
-    const abc::PluginCatalogSnapshot catalog =
-        abc::DiscoverPluginCatalog(plugin_directory_, std::nullopt, host_options_.load_policy);
+    if (!ConsumeEnablementWake(pending_enablement_reload_, next_periodic_maintenance_ms_,
+            plugins_, deferred_package_changes_)) return;
+    abc::PluginCatalogSnapshot catalog;
+    bool changed{};
+    RunPluginLoadStep([&] {
+        auto incoming = ReadEnablementChange();
+        if (!incoming) return;
+        // A failed read has not applied the edit. Keep the last published
+        // state so a subsequent notification for the same edit can retry.
+        catalog = catalog_reader_.Read(plugin_directory_, host_options_.load_policy);
+        enablement_store_ = std::move(*incoming);
+        changed = true;
+    });
+    if (!changed) return;
     const bool reconciled = ReconcileEnablement(catalog);
     Log(reconciled ? abi::kCORE_LOG_LEVEL_V1_INFO : abi::kCORE_LOG_LEVEL_V1_WARNING,
         std::string("plugin enablement config applied: reconciliation=") +
@@ -6477,12 +7616,9 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
                                             const PluginCallbackEvidenceKind kind,
                                             const bool allow_close,
                                             const bool overlay_only) {
-        auto callback_lease = plugin.scope != nullptr
-            ? plugin.scope->AcquireCallback(plugin.view.generation)
-            : abc::PluginScope::CallbackLease{};
-        if (plugin.scope != nullptr && !callback_lease) return false;
         ScopedPluginCallback callback_scope(
             plugin.scope, plugin.view.generation, false);
+        if (!callback_scope.EnterFrame()) return false;
         const auto started = std::chrono::steady_clock::now();
         bool fault{};
         plugin.ui_proxy_context.close_requested = false;
@@ -6500,7 +7636,6 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
             }
         } catch (...) {
             fault = true;
-            plugin.faulted = true;
             plugin.view.status_reason =
                 kind == PluginCallbackEvidenceKind::Overlay
                     ? "Overlay callback raised an exception"
@@ -6511,15 +7646,15 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
         plugin.ui_proxy_context.overlay_only = false;
         if (ui_stack_fault) {
             fault = true;
-            plugin.faulted = true;
             plugin.view.status_reason =
                 "Render callback left the UI stack unbalanced";
         }
-        const double elapsed = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - started).count();
+        if (fault) plugin.MarkFaulted();
+        const auto end = MonitorClock::now();
+        const double elapsed = std::chrono::duration<double, std::milli>(end - started).count();
         CallbackMetrics& metrics = kind == PluginCallbackEvidenceKind::Overlay
             ? plugin.overlay_metrics : plugin.draw_metrics;
-        metrics.Record(elapsed, fault, callback_budgets_.draw_slow_milliseconds, MonitorClock::now());
+        metrics.Record(elapsed, fault, callback_budgets_.draw_slow_milliseconds, end);
         if (callback_evidence_observer_) {
             try {
                 callback_evidence_observer_({
@@ -6559,19 +7694,21 @@ void PluginManager::Draw(void* imgui_context, const bool persistent_overlays_onl
         const bool has_overlay =
             plugin->descriptor_v1.struct_size >= overlay_field_size &&
             plugin->descriptor_v1.on_overlay != nullptr;
-        if (has_overlay &&
-            !invoke_render_callback(
+        if (has_overlay) {
+            const bool rendered = invoke_render_callback(
                 *plugin, plugin->descriptor_v1.on_overlay,
-                PluginCallbackEvidenceKind::Overlay, false, true)) {
+                PluginCallbackEvidenceKind::Overlay, false, true);
             ReconcileWindowVisibility(*plugin);
-            continue;
+            if (!rendered) continue;
         }
-
 #else
         const bool has_overlay = false;
 #endif
-        ReconcileWindowVisibility(*plugin);
-        const bool overlay_only = persistent_overlays_only || !plugin->view.visible;
+        auto& proxy = plugin->ui_proxy_context;
+        proxy.persistent_only = persistent_overlays_only;
+        if (!persistent_overlays_only || !plugin->view.visible) proxy.presented = {};
+        const bool overlay_only =
+            (persistent_overlays_only && !proxy.presented) || !plugin->view.visible;
         const bool draw_hidden_overlay =
             overlay_only && !has_overlay &&
             plugin->service_context.capabilities.HasCapability("ui-overlay");
@@ -6606,21 +7743,34 @@ void PluginManager::SetImGuiContext(void* imgui_context) noexcept {
     imgui_context_ = imgui_context;
 }
 
-void PluginManager::SetUiService(const abi::UiServiceV1* service) {
-    ui_service_ = service != nullptr &&
-            service->service_version == abi::kUI_SERVICE_V1_VERSION &&
-            service->struct_size >= offsetof(abi::UiServiceV1, checkbox_square)
-        ? service
-        : nullptr;
+bool PluginManager::BindUiService(const abi::UiServiceV1* service) noexcept {
+    ui_service_ = service;
+    first_generation_with_ui_ = next_plugin_generation_;
+    bool waiting = false;
     for (const auto& plugin : plugins_) {
-        plugin->ui_proxy_context.service = ui_service_;
+        plugin->ui_proxy_context.service = service;
         plugin->ui_proxy = MakeUiProxy(&plugin->ui_proxy_context);
+        waiting |= plugin->Waiting();
     }
-    if (ui_service_ == nullptr) return;
-    observed_adapter_service_revision_ = ExtensionsRevision();
-    observed_adapter_service_revision_atomic_.store(
-        observed_adapter_service_revision_, std::memory_order_release);
-    RetryWaitingPlugins();
+    return waiting;
+}
+
+void PluginManager::SetUiService(const abi::UiServiceV1* service, UiActivation activation) {
+    if (!HasUiServiceV1Prefix(service)) service = nullptr;
+    // A yielded Load/Start may still be reading its proxy and its generation
+    // still appears to be waiting. Do not replace the table or re-enter it.
+    if (service && PluginLoadStepInProgress()) {
+        pending_ui_service_.store(service, std::memory_order_release);
+        return;
+    }
+    const bool waiting = BindUiService(service);
+    if (!service || activation == UiActivation::OnMaintenance) {
+        pending_ui_service_.store(waiting ? service : nullptr, std::memory_order_release);
+        return;
+    }
+    pending_ui_service_.store(nullptr, std::memory_order_release);
+    observed_adapter_service_revision_.store(ExtensionsRevision(), std::memory_order_release);
+    RetryWaitingPlugins(next_plugin_generation_);
 }
 
 void PluginManager::PublishInputFrame(
@@ -6706,15 +7856,17 @@ void PluginManager::PrepareUiResources() noexcept {
         if (before_gen != 0 && before_gen == last_prepared_ui_generation_ &&
             plugins_gen == last_prepared_plugins_generation_ &&
             backend.get() == last_prepared_ui_backend_) {
+            backend->CommitFontAtlas(*ui_resources_);
             return;
         }
         const std::uint64_t device_gen = ui_resources_->DeviceGeneration();
+        const bool prepare_fonts = backend->SupportsFontAtlas();
         bool all_settled = true;
         for (const auto& plugin : plugins_) {
             if (plugin == nullptr || plugin->scope == nullptr) continue;
             for (const abc::UiResourceSnapshot& resource :
                  ui_resources_->Resources(plugin->scope)) {
-                if (resource.kind == abc::UiResourceKind::Font &&
+                if (prepare_fonts && resource.kind == abc::UiResourceKind::Font &&
                     resource.state != abc::UiResourceState::Failed) {
                     backend->PrepareFont(*ui_resources_, plugin->scope, resource.handle);
                     if (resource.state != abc::UiResourceState::Ready ||
@@ -6731,6 +7883,7 @@ void PluginManager::PrepareUiResources() noexcept {
                 }
             }
         }
+        backend->CommitFontAtlas(*ui_resources_);
         if (all_settled && ui_resources_->ResourceMutationGeneration() == before_gen) {
             last_prepared_ui_generation_ = before_gen;
             last_prepared_plugins_generation_ = plugins_gen;
@@ -6850,8 +8003,7 @@ bool PluginManager::QueueUiFontLoad(
                         worker_gate->Complete();
                         return;
                     }
-                    UiResourceWorkerStagingAdmission read_admission{
-                        registry, read_target->scope, read_target->handle};
+                    UiResourceWorkerStagingAdmission read_admission{*registry, *worker_gate, *read_target};
                     abc::UiResourceReadResult read = ReadPackageResourceBytes(
                         ui_services, *request,
                         abc::kDefaultUiResourceEncodedByteLimit, read_admission.Callback());
@@ -6986,8 +8138,7 @@ bool PluginManager::QueueUiTextureLoad(
                             worker_gate->Complete();
                             return;
                         }
-                        UiResourceWorkerStagingAdmission read_admission{
-                            registry, read_target->scope, read_target->handle};
+                        UiResourceWorkerStagingAdmission read_admission{*registry, *worker_gate, *read_target};
                         abc::UiResourceReadResult read = ReadPackageResourceBytes(
                             ui_services, *request,
                             abc::kDefaultUiResourceEncodedByteLimit, read_admission.Callback());
@@ -7004,7 +8155,7 @@ bool PluginManager::QueueUiTextureLoad(
                         return;
                     }
                     UiResourceWorkerStagingAdmission decode_admission{
-                        registry, decode_target->scope, decode_target->handle, encoded.size()};
+                        *registry, *worker_gate, *decode_target, encoded.size()};
                     abc::UiImageDecodeResult decoded = ui_services.decode_image(
                         encoded, abc::UiImageDecodeLimits{}, decode_admission.Callback());
                     if (!decoded) {
@@ -7108,10 +8259,10 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
         plugins_.size() + quarantined_plugins_.size() + disabled_plugins_.size());
     const abc::IpcDiagnostics ipc_snapshot = ipc_registry_ == nullptr
         ? abc::IpcDiagnostics{} : ipc_registry_->Snapshot();
-    const auto adapter_services_snapshot = ExtensionServices();
+    snapshot.extension_services = ExtensionServices(&snapshot.extension_services_complete);
 
     const auto populate_platform_diagnostics =
-        [this, &ipc_snapshot, &adapter_services_snapshot](const LoadedPlugin& plugin, PluginView& view) {
+        [this, &ipc_snapshot, &snapshot](const LoadedPlugin& plugin, PluginView& view) {
             PluginPlatformDiagnosticsView diagnostics;
             const abc::PluginCapabilityGrant& grant = plugin.service_context.capabilities;
             diagnostics.capability_enforced = grant.EnforcesRawMemoryCapabilities();
@@ -7201,7 +8352,7 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
 #endif
             };
             for (const ServiceCandidate candidate : platform_services) add_service(candidate);
-            for (const auto& service : adapter_services_snapshot) {
+            for (const auto& service : snapshot.extension_services) {
                 // The scoped proxy is authoritative for provider readiness.
                 if (service.id == abi::kWEBSOCKET_SERVICE_V1_ID) continue;
                 add_service({service.id, service.version, service.published});
@@ -7250,10 +8401,14 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
                     case abc::PluginResourceKind::Ipc:
                         ++diagnostics.resources.ipc_resources;
                         break;
+                    case abc::PluginResourceKind::MenuItem:
+#ifdef ABC_MENU_COUNT_FIELD
+                        ++diagnostics.resources.ABC_MENU_COUNT_FIELD;
+#endif
+                        [[fallthrough]];
                     case abc::PluginResourceKind::Scene:
                     case abc::PluginResourceKind::RuntimeSubscription:
                     case abc::PluginResourceKind::MotionControl:
-                    case abc::PluginResourceKind::MenuItem:
                         ++diagnostics.resources.extension_resources;
                         break;
                     default:
@@ -7291,11 +8446,11 @@ PluginRuntimeDiagnosticsSnapshot PluginManager::DiagnosticsSnapshot() const {
         view.enabled = !quarantined;
         view.state = quarantined ? "quarantined"
             : plugin.faulted ? "faulted"
-            : plugin.waiting_for_service ? "waiting-for-service"
+            : plugin.Waiting() ? "waiting-for-service"
             : (plugin.started ? "active" : "loaded");
         if (quarantined) {
             view.visible = false;
-        } else if (plugin.waiting_for_service) {
+        } else if (plugin.Waiting()) {
             if (view.status_reason.empty()) view.status_reason = "required service is not ready";
         } else if (!plugin.faulted) {
             view.status_reason.clear();
@@ -7326,31 +8481,72 @@ std::vector<PluginView> PluginManager::Plugins() const {
 }
 
 std::vector<PluginView> PluginManager::PluginsSummary() const {
-    std::vector<PluginView> result;
-    result.reserve(plugins_.size() + quarantined_plugins_.size() + disabled_plugins_.size());
-    const auto append_loaded = [&](const LoadedPlugin& plugin, const bool quarantined) {
-        PluginView view = plugin.view;
-        view.enabled = !quarantined;
-        view.state = quarantined ? "quarantined"
-            : plugin.faulted ? "faulted"
-            : plugin.waiting_for_service ? "waiting-for-service"
-            : (plugin.started ? "active" : "loaded");
-        if (quarantined) {
-            view.visible = false;
-        } else if (plugin.waiting_for_service) {
-            if (view.status_reason.empty()) view.status_reason = "required service is not ready";
-        } else if (!plugin.faulted) {
-            view.status_reason.clear();
-        }
-        result.push_back(std::move(view));
+    std::vector<PluginView> rows;
+    static_cast<void>(RefreshPluginsSummary(rows));
+    return rows;
+}
+
+PluginSummaryChange PluginManager::RefreshPluginsSummary(std::vector<PluginView>& previous) const {
+    // Compare the actual published fields. A failed callback or a service
+    // becoming available can change the row without replacing the DLL.
+    struct Row {
+        const PluginView* view;
+        std::string_view state;
+        std::string_view reason;
+        bool enabled;
+        bool visible;
     };
-    for (const auto& plugin : plugins_) append_loaded(*plugin, false);
-    for (const auto& plugin : quarantined_plugins_) append_loaded(*plugin, true);
-    for (const auto& [id, disabled] : disabled_plugins_) result.push_back(disabled);
-    std::sort(
-        result.begin(), result.end(),
-        [](const PluginView& left, const PluginView& right) { return left.id < right.id; });
-    return result;
+    std::vector<Row> rows;
+    rows.reserve(plugins_.size() + quarantined_plugins_.size() + disabled_plugins_.size());
+    for (const auto& plugin : plugins_) {
+        const auto& view = plugin->view;
+        const char* state = plugin->faulted ? "faulted" : plugin->Waiting() ? "waiting-for-service"
+            : plugin->started ? "active" : "loaded";
+        std::string_view reason = view.status_reason;
+        if (plugin->Waiting()) {
+            if (reason.empty()) reason = "required service is not ready";
+        } else if (!plugin->faulted) {
+            reason = {};
+        }
+        rows.push_back({&view, state, reason, true, view.visible});
+    }
+    for (const auto& plugin : quarantined_plugins_) {
+        const auto& view = plugin->view;
+        rows.push_back({&view, "quarantined", view.status_reason, false, false});
+    }
+    for (const auto& [id, view] : disabled_plugins_)
+        rows.push_back({&view, view.state, view.status_reason, view.enabled, view.visible});
+    std::sort(rows.begin(), rows.end(),
+        [](const Row& left, const Row& right) { return left.view->id < right.view->id; });
+    if (std::ranges::equal(rows, previous, [](const Row& row, const PluginView& prior) {
+            const auto& v = *row.view;
+            return v.id == prior.id && v.generation == prior.generation && row.state == prior.state &&
+                row.enabled == prior.enabled && row.reason == prior.status_reason &&
+                v.visibility_control == prior.visibility_control &&
+                v.restored_after_failed_reload == prior.restored_after_failed_reload &&
+                v.name == prior.name && v.author == prior.author && v.version == prior.version &&
+                v.source.native() == prior.source.native() &&
+                v.package_directory.native() == prior.package_directory.native();
+        })) {
+        auto change = PluginSummaryChange::None;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (previous[i].visible == rows[i].visible) continue;
+            previous[i].visible = rows[i].visible;
+            change = PluginSummaryChange::Visibility;
+        }
+        return change;
+    }
+    std::vector<PluginView> result;
+    result.reserve(rows.size());
+    for (const auto& row : rows) {
+        PluginView& view = result.emplace_back(*row.view);
+        view.enabled = row.enabled;
+        view.visible = row.visible;
+        view.state = row.state;
+        view.status_reason = row.reason;
+    }
+    previous = std::move(result);
+    return PluginSummaryChange::Rows;
 }
 
 std::string PluginManager::DiagnosticsJson() const {

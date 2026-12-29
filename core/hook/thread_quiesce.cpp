@@ -1,6 +1,6 @@
 #include "abc/thread_quiesce.hpp"
 #include <Windows.h>
-#include <TlHelp32.h>
+#include <processsnapshot.h>
 #include <cstring>
 #include <vector>
 
@@ -224,25 +224,35 @@ bool QuiesceExecutableRangeThreads(std::uintptr_t base, std::size_t size,
     if (StackTouchesImage(self,base,size,strategy)) return false;
     FlushProcessWriteBuffers();
     for (;;) {
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
-        if (snapshot == INVALID_HANDLE_VALUE) return false;
-        THREADENTRY32 entry{sizeof(entry)};
+        // A system-wide Toolhelp walk can consume the entire stop budget when
+        // unloading several plugins. Only this process can own these callbacks.
+        const HANDLE process = GetCurrentProcess();
+        HPSS snapshot{};
+        if (PssCaptureSnapshot(process, PSS_CAPTURE_THREADS, 0, &snapshot) != ERROR_SUCCESS)
+            return false;
+        HPSSWALK marker{};
+        if (PssWalkMarkerCreate(nullptr, &marker) != ERROR_SUCCESS) {
+            PssFreeSnapshot(process, snapshot);
+            return false;
+        }
+        PSS_THREAD_ENTRY entry{};
+        DWORD result{};
         bool busy{}, failed{};
-        if (!Thread32First(snapshot,&entry)) { CloseHandle(snapshot); return false; }
-        do {
-            if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+        while ((result = PssWalkSnapshot(snapshot, PSS_WALK_THREADS, marker,
+                                          &entry, sizeof(entry))) == ERROR_SUCCESS) {
+            if (entry.ThreadId == GetCurrentThreadId()) continue;
             HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
-                                       FALSE,entry.th32ThreadID);
+                                       FALSE,entry.ThreadId);
             if (!thread) {
                 if (!IgnorableThreadError(GetLastError())) failed = true;
                 continue;
             }
             if (!InspectThread(thread,base,size,strategy,deadline,busy)) failed=true;
             CloseHandle(thread);
-        } while(Thread32Next(snapshot,&entry));
-        const auto enumeration_error = GetLastError();
-        CloseHandle(snapshot);
-        if (failed || enumeration_error != ERROR_NO_MORE_FILES) return false;
+        }
+        PssWalkMarkerFree(marker);
+        PssFreeSnapshot(process, snapshot);
+        if (failed || result != ERROR_NO_MORE_ITEMS) return false;
         if (!busy) return true;
         if (std::chrono::steady_clock::now() >= deadline) return false;
         Sleep(1);

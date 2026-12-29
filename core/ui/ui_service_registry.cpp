@@ -1,16 +1,10 @@
 #include <abc/ui_service_registry.hpp>
-#include <abc/ui_config.hpp>
+#include <abc/ui_service_abi.hpp>
 
 ABC_NAMESPACE_BEGIN
 
 bool UiServiceRegistry::Publish(const abi::UiServiceV1* service) noexcept {
-#if ABC_UI_REQUIRE_FULL_SERVICE_TABLE
-    constexpr auto minimum_size = sizeof(abi::UiServiceV1);
-#else
-    constexpr auto minimum_size = offsetof(abi::UiServiceV1, checkbox_square);
-#endif
-    if (service == nullptr || service->struct_size < minimum_size ||
-        service->service_version != abi::kUI_SERVICE_V1_VERSION ||
+    if (!HasUiServiceV1Prefix(service) ||
         service->begin_window == nullptr ||
         service->end_window == nullptr || service->text == nullptr) {
         return false;

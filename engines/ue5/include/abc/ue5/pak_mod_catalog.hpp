@@ -45,6 +45,8 @@ struct PakModTokenRule {
     std::string suffix_boundaries{"/_."};
     std::vector<std::string> primary_path_fragments;
     std::string primary_extension;
+    // An auxiliary asset can belong to a group without replacing its primary model.
+    bool (*exclude_primary)(std::string_view path, std::string_view digits){};
 };
 struct PakModOwnershipRule {
     std::string path_prefix, token_prefix;

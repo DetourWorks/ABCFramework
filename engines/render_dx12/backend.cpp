@@ -133,6 +133,10 @@ public:
     }
     void WorkerTick(EmbeddedState&)override{
         if(native_.frame_aux&&options_.auxiliary_key){
+            // Match the original host's refresh interval without slowing other worker tasks.
+            const auto tick = std::chrono::steady_clock::now();
+            if (tick < next_auxiliary_refresh_) return;
+            next_auxiliary_refresh_ = tick + std::chrono::milliseconds(250);
             const auto now=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             native_.frame_aux->UpdateKey(options_.auxiliary_key(),now);
         }
@@ -147,6 +151,9 @@ public:
 #ifdef __ID3D12GraphicsCommandList7_INTERFACE_DEFINED__
         enhanced_original=nullptr;
 #endif
+    }
+    bool IsCurrentSource(IDXGISwapChain* chain) const noexcept override {
+        return SameComObject(native_.source_swap_chain, chain);
     }
     void Render(EmbeddedState& state,IDXGISwapChain* chain,UINT flags,void* submission,std::uintptr_t presented_buffer)override{
         if(flags&DXGI_PRESENT_TEST)return;
@@ -167,7 +174,8 @@ public:
                 if(!ReleaseGraphics(state,RendererLifecycle::Cold,false))return;
             }
             if(!render::HasRenderer(state.renderer.load())){
-                if(!state.plugins||state.quarantined_plugin_owner||!state.platform_ui_prepared)return;
+                if (state.preparing_fonts.load(std::memory_order_acquire)) return;
+                if(!state.plugins||state.Quarantined()||!state.platform_ui_prepared)return;
                 if(state.platform_ui_initialized&&!ReleaseGraphics(state,RendererLifecycle::Cold,false))return;
                 state.renderer=RendererLifecycle::Discovering;
                 if(!Initialize(state,chain))return;
@@ -195,7 +203,7 @@ public:
                     CancelFrame(state,frame);return;
                 }
             }
-            if(!Submit(state,frame,submission_present,sampled))return;
+            if(!Submit(state,frame,submission_present,sampled,replaying))return;
             if (replaying) {
                 native_.last_ui_replay_fence =
                     (std::max)(native_.last_ui_replay_fence, frame.context->fence_value);
@@ -259,6 +267,7 @@ public:
     void PrepareDrawData(EmbeddedState&,ImDrawData* data)override{glass::PrepareDrawData(data);}
 private:
     RendererOptions options_;
+    std::chrono::steady_clock::time_point next_auxiliary_refresh_{};
     RenderState native_;
 };
 }

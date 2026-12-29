@@ -40,16 +40,18 @@ public:
     void ResetBaseline() noexcept;
 
 private:
-    [[nodiscard]] std::filesystem::path Target() const;
-    [[nodiscard]] std::uint64_t Signature() const;
+    struct FileStamp {
+        std::uint64_t size{}, last_write{}, changed{}, id{};
+        bool operator==(const FileStamp&) const = default;
+    };
+    [[nodiscard]] FileStamp Signature() const;
     void Run(std::stop_token stop_token, void* change_handle);
 
     std::filesystem::path directory_;
     std::filesystem::path file_name_;
     PluginConfigWatcherOptions options_;
     mutable std::mutex mutex_;
-    bool pending_{};
-    std::uint64_t last_signature_{};
+    FileStamp last_signature_{};
     Callback callback_;
     std::jthread worker_;
 };

@@ -112,7 +112,7 @@ public:
         const auto local = Copy(spec.name),name = scope->Owner()+"."+local;
         if (!ToolName(local) || !ToolName(name)) return Status(abi::kStatusInvalidArgument);
         const auto schema = Json::parse(Copy(spec.input_schema),nullptr,false);
-        if (!schema.is_object() || schema.value("type",std::string{}) != "object") return Status(abi::kStatusInvalidArgument);
+        if (!schema.contains("type") || schema.at("type") != "object") return Status(abi::kStatusInvalidArgument);
         auto tool = std::make_shared<Tool>(); tool->scope = scope; tool->generation = scope->Generation(); tool->domain = spec.domain; tool->callback = std::move(callback);
         tool->descriptor = {{"name",name},{"title",Copy(spec.title)},{"description",Copy(spec.description)},{"inputSchema",schema},
             {"annotations",{{"readOnlyHint",(spec.flags&abi::kMcpToolReadOnly) != 0},{"destructiveHint",(spec.flags&abi::kMcpToolDestructive) != 0},{"openWorldHint",false}}}};
@@ -177,7 +177,11 @@ private:
         return true;
     }
     Json Dispatch(const Json& input,std::stop_token token) {
-        const auto id = input.value("id",Json{}); const auto method = input.value("method",std::string{});
+        const auto id = input.value("id",Json{});
+        const auto method_field = input.find("method");
+        if (method_field == input.end() || !method_field->is_string())
+            return {{"id",id},{"error",{{"code","invalid_request"}}}};
+        const auto& method = method_field->get_ref<const std::string&>();
         if (method == "tools/list") {
             Json result = Json::array();
             { std::scoped_lock lock(mutex_); for (const auto& [unused,tool] : tools_) if (tool->active.load() && tool->registered.load()) {
@@ -186,7 +190,11 @@ private:
             return {{"id",id},{"result",{{"tools",std::move(result)},{"pid",GetCurrentProcessId()}}}};
         }
         if (method != "tools/call") return {{"id",id},{"error",{{"code","method_not_found"}}}};
-        const auto& params = input.at("params"); const auto name = params.at("name").get<std::string>();
+        const auto parameters = input.find("params");
+        if (parameters == input.end() || !parameters->contains("name") || !parameters->at("name").is_string())
+            return {{"id",id},{"error",{{"code","invalid_arguments"}}}};
+        const auto& params = *parameters;
+        const auto& name = params.at("name").get_ref<const std::string&>();
         const auto args = params.value("arguments",Json::object());
         if (!args.is_object()) return {{"id",id},{"error",{{"code","invalid_arguments"}}}};
         std::shared_ptr<Tool> tool;

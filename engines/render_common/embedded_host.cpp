@@ -1,15 +1,23 @@
 #include <abc/render/embedded_host.hpp>
+#include "font_pixels.hpp"
+#include "font_recovery.hpp"
 #include <abc/render/embedded_ime.hpp>
 #include <abc/render_config.hpp>
 #include <abc/host_ui_service.hpp>
 #include <abc/embedded_ui.hpp>
 #include <abc/platform_ui_theme.hpp>
+#include <abc/prepared_font_atlas.hpp>
 #include <abc/liquid_glass.hpp>
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
 #include <algorithm>
+#include <compressapi.h>
+#include <new>
+
 #include <sstream>
 #include <utility>
+
+#pragma comment(lib, "cabinet.lib")
 
 ABC_NAMESPACE_BEGIN
 namespace render {
@@ -91,16 +99,33 @@ void UpdateMenuCursor(EmbeddedState &state, bool active) {
     } else {
         io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
     }
-    if (active) {
+    if (!active && !state.menu_cursor_active)
+        return;
+    // Clipping affects the desktop, including other applications. A hidden
+    // or unfocused host must neither release nor restore their mouse state.
+    const bool focused = state.window != nullptr && GetForegroundWindow() == state.window;
+    if (active && focused) {
+        RECT clip{};
+        const bool known = GetClipCursor(&clip) != FALSE;
+        const LONG x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const LONG y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const RECT desktop{x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                          y + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+        const bool restricted = known && !EqualRect(&clip, &desktop);
         if (!state.menu_cursor_active) {
             io.ClearEventsQueue();
             io.ClearInputMouse();
             state.previous_capture = GetCapture();
-            state.cursor_clip_saved = GetClipCursor(&state.previous_cursor_clip) != FALSE;
-            ReleaseCapture();
+            state.previous_cursor_clip = clip;
+            state.cursor_clip_saved = restricted;
+            if (state.previous_capture != nullptr)
+                ReleaseCapture();
             state.menu_cursor_active = true;
         }
-        ClipCursor(nullptr);
+        // The host can reapply its clip at any time. Leave an already free
+        // cursor alone instead of changing system state on every Present.
+        if (restricted)
+            ClipCursor(nullptr);
         return;
     }
     if (!state.menu_cursor_active)
@@ -108,9 +133,9 @@ void UpdateMenuCursor(EmbeddedState &state, bool active) {
     io.ClearEventsQueue();
     io.ClearInputKeys();
     io.ClearInputMouse();
-    if (state.cursor_clip_saved)
+    if (focused && state.cursor_clip_saved)
         ClipCursor(&state.previous_cursor_clip);
-    if (state.previous_capture != nullptr && IsWindow(state.previous_capture)) {
+    if (focused && state.previous_capture != nullptr && IsWindow(state.previous_capture)) {
         SetCapture(state.previous_capture);
     }
     state.previous_capture = nullptr;
@@ -170,20 +195,111 @@ std::uint64_t ValidateOutputWindow(const EmbeddedState &state, HWND window) {
     return static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
 }
 
+namespace {
+// Only the immutable, worker-built host atlas can reuse its raster after
+// device invalidation. Plugin atlases have their own texture and lifetime.
+struct HostFontAtlas final : ImFontAtlas {
+    inline static char tag{};
+    PreparedFontInputs inputs;
+    std::unique_ptr<unsigned char[]> packed;
+    std::size_t packed_size{};
+    int width{}, height{};
+
+    HostFontAtlas() { UserData = &tag; }
+
+    void SavePixels() noexcept {
+        // Stay within the space saved by sharing font files. A missing or
+        // poorly compressible raster falls back to rebuilding from sources.
+        const auto size = static_cast<std::size_t>(TexWidth) * TexHeight;
+        const auto capacity = (std::min)(size / 2, std::size_t{16} << 20);
+        if (!TexPixelsAlpha8 || !capacity) return;
+        std::unique_ptr<unsigned char[]> buffer(new (std::nothrow) unsigned char[capacity]);
+        COMPRESSOR_HANDLE encoder{};
+        if (!buffer || !CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &encoder)) return;
+        const bool saved = Compress(encoder, TexPixelsAlpha8, size, buffer.get(), capacity, &packed_size);
+        CloseCompressor(encoder);
+        if (!saved) return;
+        packed = std::move(buffer);
+        width = TexWidth;
+        height = TexHeight;
+    }
+
+    static bool RestorePixels(ImFontAtlas& atlas, bool alpha_only = false) noexcept {
+        if (atlas.UserData != &tag || !atlas.IsBuilt()) return false;
+        const auto& host = static_cast<const HostFontAtlas&>(atlas);
+        if (!host.packed || host.width != atlas.TexWidth || host.height != atlas.TexHeight) return false;
+        DECOMPRESSOR_HANDLE decoder{};
+        if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &decoder)) return false;
+        const auto count = static_cast<std::size_t>(host.width) * host.height;
+        const auto bytes = alpha_only ? count : count * sizeof(unsigned int);
+        auto* pixels = static_cast<unsigned char*>(ImGui::MemAlloc(bytes));
+        // For a direct upload, expand in place from the last quarter. DX11
+        // strip uploads consume the decoded alpha bytes without expansion.
+        auto* alpha = pixels ? pixels + bytes - count : nullptr;
+        std::size_t written{};
+        const bool ready = alpha && Decompress(decoder, host.packed.get(), host.packed_size,
+            alpha, count, &written) && written == count;
+        CloseDecompressor(decoder);
+        if (!ready) {
+            ImGui::MemFree(pixels);
+            return false;
+        }
+        if (alpha_only) {
+            atlas.TexPixelsAlpha8 = pixels;
+        } else {
+            atlas.TexPixelsRGBA32 = reinterpret_cast<unsigned int*>(pixels);
+            detail::ExpandFontPixels(atlas.TexPixelsRGBA32, alpha, count);
+        }
+        return true;
+    }
+};
+}  // namespace
+
+void PrepareHostFontAtlas(EmbeddedState &state) {
+    // The worker has exclusive ownership until rendering starts, and never
+    // creates or switches a context. Compression never runs during Present.
+    auto fonts = std::make_shared<HostFontAtlas>();
+    if (!PopulatePreparedPlatformUiFontAtlas(*fonts, state.root, fonts->inputs))
+        ReportEmbeddedGate(state, "prepared font sources incomplete");
+    if (!fonts->Build()) return;
+    fonts->SavePixels();
+    if (!detail::PrepareFontPixels(*fonts)) {
+        if (state.backend && state.backend->Data(EmbeddedRenderApi::D3D11) &&
+            !state.backend->Data(EmbeddedRenderApi::D3D12)) {
+            state.prepared_fonts = std::move(fonts);
+            return;
+        }
+        // The previous device can still hold its upload allocation on restart.
+        // Free the alpha bitmap before expanding the saved raster in place.
+        if (!fonts->packed) return;
+        fonts->ClearTexData();
+        if (!HostFontAtlas::RestorePixels(*fonts)) return;
+    }
+    state.prepared_fonts = std::move(fonts);
+}
+
 bool InitializeHostImGui(EmbeddedState &state) {
     if (state.graphics_retirement_requested.load(std::memory_order_acquire)) {
         ReportEmbeddedGate(state, "ImGui initialization deferred: graphics retirement pending");
         return false;
     }
     IMGUI_CHECKVERSION();
-    state.imgui_context = ImGui::CreateContext();
+    if (!state.prepared_fonts) {
+        // The fallback path must share the same input files even when the
+        // worker could not allocate the upload buffer during startup.
+        auto fonts = std::make_shared<HostFontAtlas>();
+        if (!PopulatePreparedPlatformUiFontAtlas(*fonts, state.root, fonts->inputs))
+            ReportEmbeddedGate(state, "prepared font sources incomplete");
+        state.prepared_fonts = std::move(fonts);
+    }
+    state.imgui_context = ImGui::CreateContext(state.prepared_fonts.get());
     if (!state.imgui_context) {
         ReportEmbeddedGate(state, "ImGui context creation failed");
         return false;
     }
-    if (!ConfigurePlatformUiFontAtlasFromMemory(state.root))
-        ReportEmbeddedGate(state, "prepared font sources incomplete");
     auto &io = ImGui::GetIO();
+    io.FontDefault = io.Fonts->Fonts.front();
+    static_cast<void>(ApplyPlatformUiFontScale(1.0f));
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NoMouseCursorChange;
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
@@ -251,6 +367,16 @@ void SynchronizeHostFontScale(EmbeddedState &state) noexcept {
     const float scale = HostDpiScale(state.window);
     if (scale > 0.0F) {
         static_cast<void>(state.plugins->UiResources().SetHostFontScale(scale));
+    }
+}
+
+std::uint64_t CaptureGeneration(const EmbeddedState &state) noexcept {
+    if (!state.diagnostics.capture_generation)
+        return 0;
+    try {
+        return state.diagnostics.capture_generation();
+    } catch (...) {
+        return 0;
     }
 }
 
@@ -362,7 +488,7 @@ bool CompleteGraphicsInitialization(EmbeddedState &state,
         SynchronizeHostFontScale(state);
         state.plugins->SetUiResourceRenderBackend(resource_backend);
 
-        state.plugins->SetUiService(EmbeddedUiServiceTable());
+        state.plugins->SetUiService(EmbeddedUiServiceTable(), PluginManager::UiActivation::OnMaintenance);
         // The PluginManager owns logical font/texture generations. Do not
         // expose a fresh renderer generation until it has acknowledged the
         // current device generation.
@@ -390,22 +516,12 @@ bool CompleteGraphicsInitialization(EmbeddedState &state,
     // start-up above reports, so a successful one is visible in the same place.
     {
         std::ostringstream ready;
-        unsigned toggle = state.config.platform_toggle_key;
-        unsigned hide = state.config.platform_hide_all_key;
-        bool from_settings{};
-        if (state.diagnostics.settings_snapshot) {
-            const auto settings = state.diagnostics.settings_snapshot();
-            if (settings.ready) {
-                toggle = settings.values.input_menu_toggle;
-                hide = settings.values.input_hide_all_toggle;
-                from_settings = true;
-            }
-        }
+        const auto keys = state.CurrentMenuKeys();
         ready << "api=" << (state.render_api == EmbeddedRenderApi::D3D11 ? "d3d11" : "d3d12")
               << " hwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(state.window)
-              << std::dec << " toggleKey=" << toggle << " hideAllKey=" << hide
+              << std::dec << " toggleKey=" << keys.toggle << " hideAllKey=" << keys.hide_all
               << " configToggleKey=" << state.config.platform_toggle_key
-              << " hotkeySource=" << (from_settings ? "settings" : "config")
+              << " hotkeySource=" << (state.settings_keys ? "settings" : "config")
               << " inputHooked=" << (state.input_installed ? 1 : 0);
         ReportEmbeddedGate(state, "ready", ready.str(), "embedded overlay: ");
     }
@@ -471,6 +587,9 @@ bool ReleaseWorkerGraphics(EmbeddedState &state, RendererLifecycle final_state, 
         if (!lock.owns_lock())
             return false;
         if (state.plugins) {
+            // Lifecycle yields this mutex while a callback can still read its
+            // UI table. Retry retirement just as for a contended plugin gate.
+            if (state.plugins->PluginLoadStepInProgress()) return false;
             if (state.plugin_ui_device_active) {
                 state.plugins->OnUiDeviceLost();
                 state.plugin_ui_device_active = false;
@@ -490,6 +609,13 @@ bool ReleaseWorkerGraphics(EmbeddedState &state, RendererLifecycle final_state, 
     std::unique_lock lock(state.render_mutex, std::try_to_lock);
     if (!lock.owns_lock())
         return false;
+    // DeviceLost has already detached plugin faces. Keep only the host's
+    // immutable CPU atlas through destruction of the old ImGui context.
+    std::shared_ptr<ImFontAtlas> host;
+    if (!force && (final_state == RendererLifecycle::DeviceLost || final_state == RendererLifecycle::Cold) &&
+        state.prepared_fonts && state.prepared_fonts->UserData == &HostFontAtlas::tag)
+        host = state.prepared_fonts;
+    const bool strips = state.render_api == EmbeddedRenderApi::D3D11;
     state.worker_graphics_cleanup = true;
     bool released{};
     try {
@@ -499,6 +625,15 @@ bool ReleaseWorkerGraphics(EmbeddedState &state, RendererLifecycle final_state, 
         throw;
     }
     state.worker_graphics_cleanup = false;
+    lock.unlock();
+    // The retirement gate remains closed until Worker publishes the next UI.
+    // If decompression fails, let it prepare a fresh atlas from the sources.
+    if (released && host && !state.prepared_fonts) {
+        host->SetTexID(0);
+        if (host->TexPixelsRGBA32 || host->TexPixelsAlpha8 || HostFontAtlas::RestorePixels(*host) ||
+            (strips && HostFontAtlas::RestorePixels(*host, true)))
+            state.prepared_fonts = std::move(host);
+    }
     return released;
 }
 void ShutdownHostImGui(EmbeddedState &state) noexcept {
@@ -515,6 +650,7 @@ void ShutdownHostImGui(EmbeddedState &state) noexcept {
     if (state.imgui_context) {
         ImGui::DestroyContext(state.imgui_context);
         state.imgui_context = nullptr;
+        state.prepared_fonts.reset();
     }
     state.completed_ui_frame = false;
     state.window = nullptr;
@@ -522,8 +658,9 @@ void ShutdownHostImGui(EmbeddedState &state) noexcept {
     state.render_api = EmbeddedRenderApi::None;
 }
 EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
-                                    std::uint64_t capture_generation, bool probing,
-                                    bool plugin_gate_held) {
+                                    std::uint64_t capture_generation, bool probing) {
+    // Lifecycle may be waiting for a queued Render task while it owns the
+    // plugin gate. Both backends must pump the dispatcher before trying it.
     if (state.diagnostics.render_pump)
         static_cast<void>(state.diagnostics.render_pump());
     EmbeddedUiFrameResult result;
@@ -531,34 +668,49 @@ EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
         state.graphics_retirement_requested.load(std::memory_order_acquire))
         return result;
     PerformanceTimer ui_timer(state.performance, EmbeddedPerformanceStage::RenderUi, sampled);
-    std::unique_lock<std::mutex> frame_lock(*state.plugin_mutex, std::defer_lock);
-    if (!plugin_gate_held && !frame_lock.try_lock())
-        return result;
-    unsigned toggle = state.config.platform_toggle_key, hide = state.config.platform_hide_all_key;
-    if (state.diagnostics.settings_snapshot) {
-        const auto v = state.diagnostics.settings_snapshot();
-        if (v.ready) {
-            toggle = v.values.input_menu_toggle;
-            hide = v.values.input_hide_all_toggle;
-        }
+    // Window input belongs to the host. A busy plugin must not swallow a
+    // visibility change or leave its previous frame on screen.
+    const auto settings = ReadPlatformSettings(state.diagnostics.settings_snapshot);
+    if (settings && settings->ready) {
+        state.settings_keys = {settings->values.input_menu_toggle, settings->values.input_hide_all_toggle};
     }
-    const auto hotkeys =
-        ConsumeEmbeddedMenuHotkeys(state, toggle, hide, PlatformUiCapturingHotkey());
-    if (hotkeys.toggle_hide_all)
-        SetHostUiAllHidden(!HostUiAllHidden());
+    const auto keys = state.CurrentMenuKeys();
+    const auto hotkeys = ConsumeEmbeddedMenuHotkeys(
+        state, keys.toggle, keys.hide_all, PlatformUiCapturingHotkey());
+    bool visibility_changed = false;
+    if (hotkeys.toggle_hide_all) {
+        const bool hidden = HostUiAllHidden();
+        SetHostUiAllHidden(!hidden);
+        visibility_changed = hidden != HostUiAllHidden();
+    }
     if (hotkeys.toggle_menu) {
         const bool expanding = HostUiMenusCollapsed();
         SetHostUiMenusCollapsed(!expanding);
+        visibility_changed |= expanding != HostUiMenusCollapsed();
         if (expanding)
             static_cast<void>(RevealPlatformUi());
     }
     const bool expanded = ApplyHostUiManagementExpansionRequest();
-    if (hotkeys.toggle_menu || hotkeys.toggle_hide_all || expanded) {
+    if (visibility_changed || expanded) {
+        state.completed_ui_frame = false;
+        if (state.menu_cursor_active && !HostUiMenusCaptureMouse())
+            UpdateMenuCursor(state, false);
         if (state.policy.use_ime && state.input_installed)
             state.ime->RequestApply();
         ReportRenderEvent(state, "render.visibility", expanded ? "Management window requested" :
             hotkeys.toggle_menu ? "Menu toggled" : "All overlays toggled");
     }
+    auto& io = ImGui::GetIO();
+    // An invalidated backend cannot replay draw lists with its old texture.
+    const bool recover = !io.Fonts->TexID && ImGui::GetFrameCount() > 0;
+    if (recover) state.completed_ui_frame = false;
+    PerformanceTimer gate_timer(state.performance, EmbeddedPerformanceStage::RenderPrepareLockWait, sampled);
+    std::unique_lock frame_lock(*state.plugin_mutex, std::try_to_lock);
+    gate_timer.Stop();
+    if (!frame_lock.owns_lock())
+        return result;
+    // Preparing resources can retire the previous frame's atlas and textures.
+    state.completed_ui_frame = false;
     if (state.policy.skip_hidden_ui && !probing && HostUiAllHidden() &&
         !state.plugins->HasHiddenRenderWork()) {
         state.imgui_frame_skipped.store(true, std::memory_order_release);
@@ -568,30 +720,55 @@ EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
         if (result.input_published)
             PublishEmbeddedUiCapture(state);
         result.skipped = true;
+        frame_lock.unlock();
         NotifyRenderThread(state, capture_generation);
         return result;
     }
-    state.completed_ui_frame = false;
-    const auto prepare = [&] {
+    // Invalidation clears the currently selected atlas ID even when the
+    // backend released the host texture, not the plugin texture. Rebuild the
+    // host before PrepareUiResources can retire or replace the selected atlas.
+    const auto begin_backend = [&] {
+        auto* const atlas = io.Fonts;
+        const bool dx11 = state.render_api == EmbeddedRenderApi::D3D11;
+        // Within a DX11 context a previously drawn frame already owns a
+        // host view. A replacement device starts with a new ImGui context.
+        if (!(dx11 && recover) && !atlas->TexID && !atlas->TexPixelsRGBA32) {
+            if (!atlas->TexPixelsAlpha8 && !HostFontAtlas::RestorePixels(*atlas, dx11) && !atlas->Build())
+                return false;
+            if (!dx11 && !detail::PrepareFontPixels(*atlas)) return false;
+        }
+        state.backend->NewFrame(state);
+        if (dx11 && !atlas->TexID) return false;
+        if (atlas->TexID && (atlas->TexPixelsAlpha8 || atlas->TexPixelsRGBA32))
+            ReleasePlatformUiFontAtlas(PlatformUiFontRetention::Rebuildable);
+        return true;
+    };
+    if (recover) {
+        auto* const combined = detail::PluginFontAtlas::From(io.Fonts);
+        if (combined) {
+            struct RestoreAtlas {
+                ImGuiIO& io;
+                ImFontAtlas* selected;
+                ~RestoreAtlas() { io.Fonts = selected; }
+            } restore{io, combined};
+            io.Fonts = combined->host.get();
+            io.Fonts->SetTexID(0);
+            if (!begin_backend() || !io.Fonts->TexID) return result;
+            combined->SetTexID(combined->texture);
+        } else if (!begin_backend()) return result;
+    }
+    {
         PerformanceTimer timer(state.performance, EmbeddedPerformanceStage::RenderPrepareLocked,
                                sampled);
         SynchronizeHostFontScale(state);
         state.plugins->PrepareUiResources();
         PreparePlatformUiResources();
-    };
-    // Entry either borrowed the caller's gate or acquired frame_lock with try_lock.
-    prepare();
-    state.backend->NewFrame(state);
-    const ImFontAtlas* const atlas = ImGui::GetIO().Fonts;
-    if (atlas != nullptr && atlas->TexID != ImTextureID{} &&
-        (atlas->TexPixelsAlpha8 != nullptr || atlas->TexPixelsRGBA32 != nullptr)) {
-        ReleasePlatformUiFontAtlas(PlatformUiFontRetention::Rebuildable);
     }
+    if (!recover && !begin_backend()) return result;
     {
         PerformanceTimer timer(state.performance, EmbeddedPerformanceStage::RenderFrameBegin,
                                sampled);
         if (state.imgui_frame_skipped.exchange(false)) {
-            auto &io = ImGui::GetIO();
             io.ClearEventsQueue();
             io.ClearInputKeys();
             io.ClearInputMouse();
@@ -612,7 +789,7 @@ EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
         {
             PerformanceTimer timer(state.performance, EmbeddedPerformanceStage::RenderPlatformUi,
                                    sampled);
-            DrawPlatformUi();
+            DrawPlatformUi(settings);
         }
         const bool draw_plugins = !HostUiPluginDrawSuppressed();
         {
@@ -629,8 +806,7 @@ EmbeddedUiFrameResult DrawHostFrame(EmbeddedState &state, bool sampled,
         }
     };
     draw();
-    if (frame_lock.owns_lock())
-        frame_lock.unlock();
+    frame_lock.unlock();
     PerformanceTimer finalize(state.performance, EmbeddedPerformanceStage::RenderFinalize, sampled);
     if (probing) {
         const auto p = ImGui::GetMainViewport()->Pos;

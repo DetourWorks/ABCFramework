@@ -1,4 +1,5 @@
 #include <abc/ue5/compatibility.hpp>
+#include <abc/path_utf8.hpp>
 #include <algorithm>
 #include <utility>
 
@@ -51,7 +52,7 @@ EngineCompatibilitySnapshot BuildCompatibilitySnapshot(
     }
     if (profile) {
         result.profile_source = profile->source.empty()
-            ? profile->source_channel : profile->source.string();
+            ? profile->source_channel : PathToUtf8(profile->source);
         result.profile_hash = profile->source_hash;
         if (result.game_id.empty()) result.game_id = profile->game;
     }

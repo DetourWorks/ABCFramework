@@ -15,6 +15,7 @@ struct RenderState final {
     bool initialized{};
     std::shared_ptr<EmbeddedD3D11ContextProtection> context_protection;
     EmbeddedD3D11RenderTarget render_target;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> host_font_view;
     IDXGISwapChain* source_swap_chain{};
     bool source_swap_chain_owned{};
     DXGI_FORMAT render_target_format{DXGI_FORMAT_UNKNOWN};

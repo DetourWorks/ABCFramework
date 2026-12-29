@@ -422,6 +422,8 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
     const ImRect screen(ImVec2(0, 0), data.DisplaySize);
     const ImRect empty(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
     ImRect sharp = empty, blurred = empty;
+    bool needs_heavy = false;
+    const auto backend = detail::RendererBackendCallbacks();
     enum class NextDrawKind : std::uint8_t { None, Glass, ImGui };
     NextDrawKind next_draw = NextDrawKind::None;
     Command* next_surface = nullptr;
@@ -430,15 +432,18 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
         for (int j = draws.Size - 1; j >= 0; --j) {
             ImDrawCmd& draw = draws[j];
             if (draw.UserCallback == ImDrawCallback_ResetRenderState) {
-                if (next_draw != NextDrawKind::ImGui) {
-                    // No ImGui geometry follows before the next glass command or frame end;
-                    // skip redundant ImGui_ImplDX12/11_SetupRenderState.
+                // Only the reset emitted by a material is redundant before
+                // another material. An external callback may have replaced
+                // the viewport or rasterizer that the next pane relies on.
+                const auto previous = j > 0 ? draws[j - 1].UserCallback : nullptr;
+                if (next_draw != NextDrawKind::ImGui &&
+                    (previous == backend.capture || previous == backend.surface)) {
                     draw.UserCallback = nullptr;
                     draw.ClipRect = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
                 } else {
                     next_surface = nullptr;
                 }
-            } else if (draw.UserCallback == detail::RendererBackendCallbacks().capture) {
+            } else if (draw.UserCallback == backend.capture) {
                 auto& capture = *static_cast<Command*>(draw.UserCallbackData);
                 capture.bounded_copy = true;
                 capture.sampled_region = sharp;
@@ -447,17 +452,34 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
                 // read the half and quarter textures produced by the preceding blur.
                 if (capture.blur) {
                     capture.blurred_region = blurred;
+                    capture.light_blur_only = !needs_heavy;
+                    needs_heavy = false;
                     blurred = empty;
                 }
                 next_draw = NextDrawKind::Glass;
                 next_surface = nullptr;
-            } else if (draw.UserCallback == detail::RendererBackendCallbacks().surface) {
+            } else if (draw.UserCallback == backend.surface) {
                 auto& surface = *static_cast<Command*>(draw.UserCallbackData);
+                const auto& c = surface.constants;
+                // Match the vertex shader's full quad, including its shadow. A
+                // scrolled-out pane needs neither a draw nor a deeper backdrop.
+                // Scissors truncate to pixels, so keep fractional boundary pixels.
+                if (surface.clip) {
+                    const auto& clip = draw.ClipRect;
+                    const float pad = c.shape[2] + 1.0f;
+                    if (clip.x >= clip.z || clip.y >= clip.w ||
+                        c.rect[2] + pad <= clip.x || c.rect[3] + pad <= clip.y ||
+                        c.rect[0] - pad >= clip.z || c.rect[1] - pad >= clip.w) {
+                        draw.UserCallback = nullptr;
+                        draw.ClipRect = {};
+                        continue;
+                    }
+                }
                 surface.can_reuse_surface_state = false;
+                surface.followed_by_surface = next_surface != nullptr;
                 if (next_surface != nullptr) next_surface->can_reuse_surface_state = true;
                 next_surface = &surface;
                 next_draw = NextDrawKind::Glass;
-                const auto& c = surface.constants;
                 // Magnification pulls towards a point inside the lens bounds, including for
                 // ring sectors. Add the feather, refracted RGB taps and their linear footprint.
                 const float reach = (std::max)(1.0f, c.edge[2]) * 0.5f + 1.0f +
@@ -467,9 +489,12 @@ void BoundFrameCaptures(const ImDrawData& data) noexcept {
                 if (lens.GetWidth() <= 0 || lens.GetHeight() <= 0) continue;
                 sharp.Add(lens);
                 if (c.optics[2] > 0.0f) blurred.Add(lens);
-            } else if (draw.UserCallback != nullptr &&
-                       draw.UserCallback != ImDrawCallback_ResetRenderState) {
+                // The rim can only reduce face blur. Only values above one
+                // sample the quarter-size texture, even after a sharp capture.
+                if (c.optics[2] > 1.0f) needs_heavy = true;
+            } else if (draw.UserCallback != nullptr) {
                 sharp = blurred = screen;
+                needs_heavy = true;
                 next_draw = NextDrawKind::ImGui;
                 next_surface = nullptr;
             } else if (draw.ElemCount > 0 &&
@@ -572,18 +597,19 @@ ImRect BoundDesktopCaptures(const ImDrawData& data) noexcept {
     const ImRect screen(data.DisplayPos, ImVec2(data.DisplayPos.x + data.DisplaySize.x,
         data.DisplayPos.y + data.DisplaySize.y));
     ImRect bounds(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
+    const auto backend = detail::RendererBackendCallbacks();
     Command* capture = nullptr;
     for (const ImDrawList* list : data.CmdLists) {
         for (const ImDrawCmd& draw : list->CmdBuffer) {
             if (draw.UserCallback == nullptr) {
                 if (draw.ElemCount) bounds.Add(ImRect(draw.ClipRect));
-            } else if (draw.UserCallback == detail::RendererBackendCallbacks().capture) {
+            } else if (draw.UserCallback == backend.capture) {
                 auto& next = *static_cast<Command*>(draw.UserCallbackData);
                 next.bounded_copy = !next.blur;
                 next.sampled_region = ImRect(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
                 capture = next.blur ? nullptr : &next;
                 if (next.blur) bounds = screen;
-            } else if (draw.UserCallback == detail::RendererBackendCallbacks().surface) {
+            } else if (draw.UserCallback == backend.surface) {
                 const auto& c = static_cast<const Command*>(draw.UserCallbackData)->constants;
                 if (c.sector[3] > 0.0f) {
                     if (capture) capture->bounded_copy = false;
@@ -765,14 +791,33 @@ bool Switch(const char* label, bool* value) noexcept {
     return pressed;
 }
 
-float SegmentedControlWidth(
-    const std::span<const char* const> labels, const SegmentedOptions& options) noexcept {
-    const float scale = options.scale;
-    float width = 3.0f * scale * 2.0f;
+namespace {
+struct SegmentLayout final {
+    float start;
+    float width;
+    ImVec2 text;
+};
+
+float MeasureSegments(const std::span<const char* const> labels,
+    const SegmentedOptions& options, float origin = 0.0f, SegmentLayout* segments = nullptr) noexcept {
+    const float inset = 3.0f * options.scale;
+    const float padding = options.padding_x * options.scale * 2.0f;
+    float width = inset * 2.0f;
+    float x = origin + inset;
     for (const char* const label : labels) {
-        width += ImGui::CalcTextSize(label, nullptr, true).x + options.padding_x * scale * 2.0f;
+        const ImVec2 text = ImGui::CalcTextSize(label, nullptr, true);
+        const float size = text.x + padding;
+        if (segments) *segments++ = {x, size, text};
+        width += size;
+        x += size;
     }
     return width;
+}
+}  // namespace
+
+float SegmentedControlWidth(
+    const std::span<const char* const> labels, const SegmentedOptions& options) noexcept {
+    return MeasureSegments(labels, options);
 }
 
 // Corner radius as a fraction of height. Apple's controls use continuous
@@ -786,9 +831,13 @@ bool SegmentedControl(const char* id, const std::span<const char* const> labels,
     const float scale = options.scale;
     const float height = options.height * scale;
     const float inset = 3.0f * scale;
-    const float padding = options.padding_x * scale;
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const float width = SegmentedControlWidth(labels, options);
+    // Keep the normal tab set on the stack and measure each caption once.
+    std::array<SegmentLayout, 8> local;
+    std::vector<SegmentLayout> extra;
+    if (labels.size() > local.size()) extra.resize(labels.size());
+    auto* const segments = extra.empty() ? local.data() : extra.data();
+    const float width = MeasureSegments(labels, options, origin.x, segments);
     ImDrawList* const list = window->DrawList;
     const bool dark = DarkAppearance();
     if (options.glass_track) {
@@ -808,14 +857,6 @@ bool SegmentedControl(const char* id, const std::span<const char* const> labels,
 
     ImGui::PushID(id);
     const ImGuiID base = window->GetID("##segmented");
-    std::vector<float> starts(labels.size());
-    std::vector<float> widths(labels.size());
-    float x = origin.x + inset;
-    for (std::size_t index = 0; index < labels.size(); ++index) {
-        starts[index] = x;
-        widths[index] = ImGui::CalcTextSize(labels[index], nullptr, true).x + padding * 2.0f;
-        x += widths[index];
-    }
     const int clamped = std::clamp(selected, 0, static_cast<int>(labels.size()) - 1);
     const std::size_t current_index = static_cast<std::size_t>(clamped);
     const float indicator_rounding = (height - inset * 2.0f) * kSegmentRounding;
@@ -825,8 +866,8 @@ bool SegmentedControl(const char* id, const std::span<const char* const> labels,
         const bool held = ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::IsWindowHovered() &&
             ImGui::IsMouseHoveringRect(origin, ImVec2(origin.x + width, origin.y + height));
         const float press = Animate(base ^ 0x1b873593U, held ? 1.0f : 0.0f, 20.0f);
-        const ImRect target(ImVec2(starts[current_index], origin.y + inset),
-            ImVec2(starts[current_index] + widths[current_index], origin.y + height - inset));
+        const ImRect target(ImVec2(segments[current_index].start, origin.y + inset),
+            ImVec2(segments[current_index].start + segments[current_index].width, origin.y + height - inset));
         ImRect thumb = AnimateThumb(base, target, origin);
         const float grow = press * 2.0f * scale;
         thumb.Expand(ImVec2(grow * 1.5f, grow));
@@ -837,11 +878,11 @@ bool SegmentedControl(const char* id, const std::span<const char* const> labels,
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     for (std::size_t index = 0; index < labels.size(); ++index) {
         const bool disabled = index < 32 && (options.disabled_mask & (1U << index)) != 0;
-        ImGui::SetCursorScreenPos(ImVec2(starts[index], origin.y + inset));
+        ImGui::SetCursorScreenPos(ImVec2(segments[index].start, origin.y + inset));
         ImGui::PushID(static_cast<int>(index));
         ImGui::BeginDisabled(disabled);
         const bool clicked = ImGui::InvisibleButton(
-            "##segment", ImVec2(widths[index], height - inset * 2.0f));
+            "##segment", ImVec2(segments[index].width, height - inset * 2.0f));
         const bool hovered = ImGui::IsItemHovered();
         ImGui::EndDisabled();
         ImGui::PopID();
@@ -852,11 +893,11 @@ bool SegmentedControl(const char* id, const std::span<const char* const> labels,
         }
         const char* const label = labels[index];
         const char* const label_end = ImGui::FindRenderedTextEnd(label);
-        const ImVec2 label_size = ImGui::CalcTextSize(label, label_end);
+        const ImVec2 label_size = segments[index].text;
         const bool current = static_cast<int>(index) == clamped;
         ImVec4 ink = ImGui::GetStyleColorVec4(ImGuiCol_Text);
         ink.w *= disabled ? 0.35f : current ? 1.0f : hovered ? 0.92f : 0.72f;
-        list->AddText(ImVec2(starts[index] + (widths[index] - label_size.x) * 0.5f,
+        list->AddText(ImVec2(segments[index].start + (segments[index].width - label_size.x) * 0.5f,
                 origin.y + (height - label_size.y) * 0.5f),
             ImGui::GetColorU32(ink), label, label_end);
     }

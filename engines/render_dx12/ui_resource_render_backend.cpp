@@ -5,11 +5,10 @@
 #include <abc/render/dx12/gpu_texture_readback.hpp>
 
 #include <abc/platform_ui_layout.hpp>
-#include <abc/platform_ui_theme.hpp>
+#include <abc/render/embedded_fonts.hpp>
 #include <abc/plugin_ui_contracts.hpp>
 
 #include <imgui.h>
-#include <backends/imgui_impl_dx12.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,25 +31,41 @@ constexpr std::uint64_t kUiTextureCacheBudgetBytes = 128ULL * 1024ULL * 1024ULL;
     return std::isfinite(value) && value > 0.0F;
 }
 
-[[nodiscard]] const ImWchar* GlyphRangeFor(
-    ImFontAtlas& atlas, const abc::UiGlyphRange range) noexcept {
-    switch (range) {
-    case abc::UiGlyphRange::Cyrillic:
-        return atlas.GetGlyphRangesCyrillic();
-    case abc::UiGlyphRange::Japanese:
-        return atlas.GetGlyphRangesJapanese();
-    case abc::UiGlyphRange::ChineseFull:
-        return atlas.GetGlyphRangesChineseFull();
-    case abc::UiGlyphRange::PrivateUse: {
-        static constexpr ImWchar kPrivateUse[]{0xE000, 0xF8FF, 0};
-        return kPrivateUse;
+class FontTexture final : public EmbeddedFontTexture {
+public:
+    explicit FontTexture(ID3D12Device* device) : device_(device) {}
+
+    bool Upload(ImFontAtlas& atlas) noexcept override {
+        if (!UploadFontTexture(device_.Get(), image_, atlas.TexPixelsAlpha8,
+                atlas.TexWidth, atlas.TexHeight)) return false;
+        atlas.ClearTexData();
+        return true;
     }
-    case abc::UiGlyphRange::Default:
-    case abc::UiGlyphRange::Latin:
-    default:
-        return atlas.GetGlyphRangesDefault();
+
+    BindResult Bind(EmbeddedState& state, ImFontAtlas& atlas) noexcept override {
+        if (!GetState(state).shader_descriptors.Allocate(&image_.cpu, &image_.gpu)) return BindResult::Failed;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(image_.texture.Get(), &view, image_.cpu);
+        atlas.SetTexID(image_.gpu.ptr);
+        return BindResult::Ready;
     }
-}
+
+    bool CanRelease(EmbeddedState& state) noexcept override {
+        return CanReleaseFontAtlas(GetState(state), image_);
+    }
+
+    void Release(EmbeddedState& state) noexcept override {
+        static_cast<void>(GetState(state).shader_descriptors.Free(image_.cpu, image_.gpu));
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    Texture image_;
+};
 
 struct LeaseReference final {
     std::weak_ptr<abc::PluginScope> scope;
@@ -71,20 +86,15 @@ struct TextureEntry final {
     std::uint32_t height{};
 };
 
-struct FontEntry final {
-    std::vector<LeaseReference> leases;
-    std::vector<std::uint8_t> bytes;
-    float size_pixels{};
-    abc::UiGlyphRange glyph_range{abc::UiGlyphRange::Default};
-    ImFont* font{};
-    bool failed{};
-};
-
 class EmbeddedUiResourceRenderBackend final : public abc::UiResourceRenderBackend {
 public:
     explicit EmbeddedUiResourceRenderBackend(EmbeddedState& state) noexcept : state_(state) {}
 
-    ~EmbeddedUiResourceRenderBackend() override { CancelReadbacks(); ReleaseTextures(true); }
+    ~EmbeddedUiResourceRenderBackend() override {
+        CancelReadbacks();
+        fonts_.DeviceLost(state_);
+        ReleaseTextures(true);
+    }
 
     bool ReadTexture(abc::IPluginUiResourceRegistry& registry,
         const std::shared_ptr<abc::PluginScope>& scope,abc::UiResourceHandle handle,
@@ -124,19 +134,16 @@ public:
         const std::shared_ptr<abc::PluginScope>& scope,
         const abc::UiResourceHandle handle) noexcept override {
         try {
-            if (scope == nullptr || !handle || ImGui::GetCurrentContext() == nullptr) return false;
+            if (scope == nullptr || !handle || !CanTouchImGui()) return false;
             const auto resource = registry.ResourceState(scope, handle);
             if (!resource || resource->kind != abc::UiResourceKind::Font ||
                 resource->resource_id == 0 || resource->state != abc::UiResourceState::Ready ||
                 resource->device_generation != device_generation_) {
                 return false;
             }
-            const auto found = fonts_.find(resource->resource_id);
-            if (found == fonts_.end() || found->second.font == nullptr || found->second.failed) {
-                return false;
-            }
-            TrackLease(found->second.leases, scope, handle);
-            ImGui::PushFont(found->second.font);
+            auto* font = fonts_.Find(resource->resource_id);
+            if (!font) return false;
+            ImGui::PushFont(font);
             ++pushed_fonts_;
             return true;
         } catch (...) {
@@ -146,7 +153,7 @@ public:
 
     bool PopFont() noexcept override {
         try {
-            if (pushed_fonts_ == 0 || ImGui::GetCurrentContext() == nullptr) return false;
+            if (pushed_fonts_ == 0 || !CanTouchImGui()) return false;
             ImGui::PopFont();
             --pushed_fonts_;
             return true;
@@ -163,7 +170,7 @@ public:
         const float height,
         const std::uint32_t tint_rgba) noexcept override {
         try {
-            if (scope == nullptr || !handle || ImGui::GetCurrentContext() == nullptr) return false;
+            if (scope == nullptr || !handle || !CanTouchImGui()) return false;
             const auto resource = registry.ResourceState(scope, handle);
             if (!resource || resource->kind != abc::UiResourceKind::Texture ||
                 resource->resource_id == 0 || resource->state != abc::UiResourceState::Ready ||
@@ -205,7 +212,7 @@ public:
         const abc::UiResourceHandle handle,
         const abc::UiTextureDrawRequest& request) noexcept override {
         try {
-            if (scope == nullptr || !handle || ImGui::GetCurrentContext() == nullptr) return false;
+            if (scope == nullptr || !handle || !CanTouchImGui()) return false;
             const ImVec2 size(request.width, request.height);
             if (!IsUsableDimension(size.x) || !IsUsableDimension(size.y)) return false;
             const auto resource = registry.ResourceState(scope, handle);
@@ -271,66 +278,8 @@ public:
         abc::IPluginUiResourceRegistry& registry,
         const std::shared_ptr<abc::PluginScope>& scope,
         const abc::UiResourceHandle handle) noexcept override {
-        try {
-            if (scope == nullptr || !handle || !CanTouchImGui()) return;
-            const auto resource = registry.ResourceState(scope, handle);
-            if (!resource || resource->kind != abc::UiResourceKind::Font ||
-                resource->resource_id == 0) {
-                return;
-            }
-            const std::uint64_t resource_id = resource->resource_id;
-            const auto found = fonts_.find(resource_id);
-            if (found != fonts_.end()) TrackLease(found->second.leases, scope, handle);
-            if (resource->state == abc::UiResourceState::Failed) {
-                if (found != fonts_.end() && !found->second.failed) {
-                    found->second.failed = true;
-                    found->second.font = nullptr;
-                    font_atlas_dirty_ = true;
-                }
-                return;
-            }
-            if (resource->state == abc::UiResourceState::Ready &&
-                resource->device_generation == device_generation_ && found != fonts_.end() &&
-                found->second.font != nullptr && !found->second.failed) {
-                return;
-            }
-            if (resource->state != abc::UiResourceState::Queued &&
-                resource->state != abc::UiResourceState::StaleDevice &&
-                resource->state != abc::UiResourceState::Ready) {
-                return;
-            }
-            // Copy the payload only for a new, stale, or missing atlas entry.
-            auto state = registry.FontState(scope, handle);
-            if (!state || state->resource.resource_id != resource_id ||
-                state->resource.state == abc::UiResourceState::Failed) {
-                return;
-            }
-            abc::UiFontRequest& request = state->request;
-            if (request.encoded_bytes.empty()) return;
-
-            if (found == fonts_.end()) {
-                FontEntry entry;
-                TrackLease(entry.leases, scope, handle);
-                entry.bytes = std::move(request.encoded_bytes);
-                entry.size_pixels = state->effective_size_pixels;
-                entry.glyph_range = request.glyph_range;
-                fonts_.emplace(resource_id, std::move(entry));
-                font_atlas_dirty_ = true;
-            } else if (found->second.bytes != request.encoded_bytes ||
-                       found->second.size_pixels != state->effective_size_pixels ||
-                       found->second.glyph_range != request.glyph_range ||
-                       state->resource.state != abc::UiResourceState::Ready ||
-                       found->second.failed) {
-                found->second.bytes = std::move(request.encoded_bytes);
-                found->second.size_pixels = state->effective_size_pixels;
-                found->second.glyph_range = request.glyph_range;
-                found->second.font = nullptr;
-                found->second.failed = false;
-                font_atlas_dirty_ = true;
-            }
-            RebuildFontAtlas(registry);
-        } catch (...) {
-            static_cast<void>(registry.MarkFontFailed(scope, handle));
+        if (scope && handle && CanTouchImGui()) {
+            fonts_.Prepare(registry, scope, handle, device_generation_);
         }
     }
 
@@ -342,6 +291,8 @@ public:
             if (scope == nullptr || !handle || !CanUploadTexture()) {
                 return;
             }
+            const std::uint64_t generation = device_generation_;
+            if (generation == 0 || generation != registry.DeviceGeneration()) return;
             const auto resource = registry.ResourceState(scope, handle);
             if (!resource || resource->kind != abc::UiResourceKind::Texture ||
                 resource->resource_id == 0) {
@@ -354,7 +305,6 @@ public:
                 return;
             }
 
-            const std::uint64_t generation = registry.DeviceGeneration();
             if (resource->state == abc::UiResourceState::Ready &&
                 resource->device_generation == generation && existing != textures_.end() &&
                 existing->second.device_generation == generation &&
@@ -449,26 +399,13 @@ public:
                         ++iterator;
                     }
                 }
-                for (auto iterator = fonts_.begin(); iterator != fonts_.end();) {
-                    const std::uint64_t resource_id = iterator->first;
-                    if (!PruneFontLeases(registry, resource_id, iterator->second) &&
-                        !registry.IsResourceLive(resource_id)) {
-                        retired_fonts_.push_back(std::move(iterator->second));
-                        iterator = fonts_.erase(iterator);
-                        font_atlas_dirty_ = true;
-                    } else {
-                        ++iterator;
-                    }
-                }
+                fonts_.RequestCollection();
                 if (registry.ResourceMutationGeneration() == resource_gen) {
                     last_gc_resource_generation_ = resource_gen;
                 }
             }
             if (!retired_textures_.empty()) {
                 ReclaimRetiredTextures();
-            }
-            if (font_atlas_dirty_) {
-                RebuildFontAtlas(registry);
             }
         } catch (...) {
         }
@@ -480,7 +417,7 @@ public:
             pushed_fonts_ = 0;
             device_generation_ = 0;
             last_gc_resource_generation_ = 0;
-            font_atlas_dirty_ = true;
+            fonts_.DeviceLost(state_);
             ReleaseTextures(true);
         } catch (...) {
         }
@@ -561,13 +498,6 @@ private:
         return GetState(state_).command_list != nullptr && GetState(state_).shader_descriptors.Available() != 0;
     }
 
-    [[nodiscard]] bool CanRebuildFontAtlas() const noexcept {
-        if (!CanTouchImGui()) return false;
-        // Nothing is in flight to wait for when submission is immediate.
-        if (ImmediateMode()) return true;
-        return dx12::CanRebuildFontAtlas(GetState(state_));
-    }
-
     static void TrackLease(
         std::vector<LeaseReference>& leases,
         const std::shared_ptr<abc::PluginScope>& scope,
@@ -594,19 +524,6 @@ private:
         return !leases.empty();
     }
 
-    [[nodiscard]] bool PruneFontLeases(
-        abc::IPluginUiResourceRegistry& registry,
-        const std::uint64_t resource_id,
-        FontEntry& entry) {
-        return PruneLeases(entry.leases, [&registry, resource_id](const LeaseReference& lease) {
-            const auto scope = lease.scope.lock();
-            if (scope == nullptr) return false;
-            const auto resource = registry.ResourceState(scope, lease.handle);
-            return resource && resource->kind == abc::UiResourceKind::Font &&
-                resource->resource_id == resource_id;
-        });
-    }
-
     [[nodiscard]] bool PruneTextureLeases(
         abc::IPluginUiResourceRegistry& registry,
         const std::uint64_t resource_id,
@@ -618,33 +535,6 @@ private:
             return resource && resource->kind == abc::UiResourceKind::Texture &&
                 resource->resource_id == resource_id;
         });
-    }
-
-    void MarkFontFailedForLeases(
-        abc::IPluginUiResourceRegistry& registry,
-        const std::uint64_t resource_id,
-        FontEntry& entry) {
-        static_cast<void>(PruneFontLeases(registry, resource_id, entry));
-        for (const LeaseReference& lease : entry.leases) {
-            const auto scope = lease.scope.lock();
-            if (scope != nullptr) {
-                static_cast<void>(registry.MarkFontFailed(scope, lease.handle));
-            }
-        }
-    }
-
-    void MarkFontReadyForLeases(
-        abc::IPluginUiResourceRegistry& registry,
-        const std::uint64_t resource_id,
-        FontEntry& entry,
-        const std::uint64_t generation) {
-        static_cast<void>(PruneFontLeases(registry, resource_id, entry));
-        for (const LeaseReference& lease : entry.leases) {
-            const auto scope = lease.scope.lock();
-            if (scope != nullptr) {
-                static_cast<void>(registry.MarkFontReady(scope, lease.handle, generation));
-            }
-        }
     }
 
     void MarkTextureFailedForLeases(
@@ -693,58 +583,11 @@ private:
             pending_upload_count_);
     }
 
-    void RebuildFontAtlas(abc::IPluginUiResourceRegistry& registry) noexcept {
-        // ImGui invalidates the prior atlas and releases its descriptor while
-        // rebuilding. Defer that mutation until every submitted frame that
-        // could reference the old atlas has reached the shared fence.
-        if (!font_atlas_dirty_ || !CanRebuildFontAtlas()) return;
-
-        ImGuiIO& io = ImGui::GetIO();
-        ImGui_ImplDX12_InvalidateDeviceObjects();
-        const float previous_scale = io.FontGlobalScale;
-        static_cast<void>(ConfigurePlatformUiFontAtlasFromMemory(state_.root));
-        if (std::isfinite(previous_scale) && previous_scale > 0.0f)
-            static_cast<void>(ApplyPlatformUiFontScale(previous_scale));
-        bool device_objects_ready = true;
-        for (auto& [resource_id, entry] : fonts_) {
-            entry.font = nullptr;
-            if (!registry.IsResourceLive(resource_id) || entry.failed || entry.bytes.empty() ||
-                !IsUsableDimension(entry.size_pixels)) {
-                continue;
-            }
-            ImFontConfig configuration;
-            configuration.FontDataOwnedByAtlas = false;
-            entry.font = io.Fonts->AddFontFromMemoryTTF(
-                entry.bytes.data(), static_cast<int>(entry.bytes.size()), entry.size_pixels,
-                &configuration, GlyphRangeFor(*io.Fonts, entry.glyph_range));
-            if (entry.font == nullptr) {
-                entry.failed = true;
-                MarkFontFailedForLeases(registry, resource_id, entry);
-            } else {
-                entry.failed = false;
-            }
-        }
-        const bool created = ImGui_ImplDX12_CreateDeviceObjects();
-        if (!created) device_objects_ready = false;
-        if (device_objects_ready) {
-            const std::uint64_t generation = registry.DeviceGeneration();
-            device_generation_ = generation;
-            for (auto& [resource_id, entry] : fonts_) {
-                if (entry.font != nullptr && !entry.failed) {
-                    MarkFontReadyForLeases(registry, resource_id, entry, generation);
-                }
-            }
-        } else {
-            for (auto& [resource_id, entry] : fonts_) {
-                if (!entry.failed) {
-                    MarkFontFailedForLeases(registry, resource_id, entry);
-                    entry.failed = true;
-                    entry.font = nullptr;
-                }
-            }
-        }
-        retired_fonts_.clear();
-        font_atlas_dirty_ = false;
+    void CommitFontAtlas(abc::IPluginUiResourceRegistry& registry) noexcept override {
+        if (!fonts_.Pending() || !device_generation_ || !CanTouchImGui()) return;
+        fonts_.Commit(state_, registry, device_generation_, [this] {
+            return std::make_unique<FontTexture>(GetState(state_).device);
+        });
     }
 
     [[nodiscard]] bool IsFenceComplete(const TextureEntry& entry) const noexcept {
@@ -857,14 +700,12 @@ private:
     bool readbacks_stopped_{};
     std::unordered_map<std::uint64_t, TextureEntry> textures_;
     std::vector<TextureEntry> retired_textures_;
-    std::unordered_map<std::uint64_t, FontEntry> fonts_;
-    std::vector<FontEntry> retired_fonts_;
+    EmbeddedFonts fonts_;
     std::uint64_t resident_texture_bytes_{};
     std::uint64_t device_generation_{};
     std::uint64_t last_gc_resource_generation_{};
     std::size_t pending_upload_count_{};
     std::size_t pushed_fonts_{};
-    bool font_atlas_dirty_{};
 };
 
 }  // namespace

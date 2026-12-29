@@ -91,6 +91,21 @@ ArtifactBundleResult CreateArtifactBundle(
         if (error || !std::filesystem::is_directory(root, error) || IsReparsePoint(root)) {
             return Failure(ArtifactBundleError::SourceUnavailable, "bundle source is unavailable");
         }
+        const auto absolute_output = std::filesystem::absolute(output_file, error);
+        if (error) return Failure(ArtifactBundleError::InvalidPath, "bundle output path is invalid");
+        const auto destination = std::filesystem::weakly_canonical(absolute_output, error);
+        if (error) return Failure(ArtifactBundleError::InvalidPath, "bundle output path is invalid");
+        auto part = destination.begin();
+        const bool inside_source = std::all_of(root.begin(), root.end(), [&](const auto& component) {
+            if (component.empty()) return true;
+            if (part == destination.end() ||
+                CompareStringOrdinal(part->c_str(), -1, component.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+            ++part;
+            return true;
+        });
+        if (inside_source) {
+            return Failure(ArtifactBundleError::InvalidPath, "bundle output must be outside the input package");
+        }
         std::vector<InputEntry> entries;
         std::uint64_t total{};
         for (std::filesystem::recursive_directory_iterator iterator(
@@ -132,7 +147,7 @@ ArtifactBundleResult CreateArtifactBundle(
         std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
             return left.relative < right.relative;
         });
-        std::filesystem::create_directories(output_file.parent_path(), error);
+        if (output_file.has_parent_path()) std::filesystem::create_directories(output_file.parent_path(), error);
         if (error) return Failure(ArtifactBundleError::IoFailure, "bundle output directory failed");
         const auto temporary = output_file.wstring() + L".tmp-" + std::to_wstring(GetCurrentProcessId());
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -155,11 +170,10 @@ ArtifactBundleResult CreateArtifactBundle(
         }
         output.flush();
         output.close();
-        if (!output) return Failure(ArtifactBundleError::IoFailure, "bundle flush failed");
-        std::filesystem::remove(output_file, error);
-        error.clear();
-        std::filesystem::rename(temporary, output_file, error);
-        if (error) return Failure(ArtifactBundleError::IoFailure, "bundle publish failed");
+        if (!output || !MoveFileExW(temporary.c_str(), output_file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            std::filesystem::remove(temporary, error);
+            return Failure(ArtifactBundleError::IoFailure, output ? "bundle publish failed" : "bundle flush failed");
+        }
         return {ArtifactBundleError::None, {}, static_cast<std::uint32_t>(entries.size()), total};
     } catch (const std::exception& error) {
         return Failure(ArtifactBundleError::IoFailure, error.what());

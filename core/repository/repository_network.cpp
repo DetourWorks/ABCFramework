@@ -1,10 +1,12 @@
 #include <abc/brand_config.hpp>
 #include "abc/repository_network.hpp"
+#include <abc/http_response.hpp>
 
 #include <Windows.h>
 #include <Shlwapi.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -42,13 +44,7 @@ private:
 
 bool PublishTemporary(
     const std::filesystem::path& temporary, const std::filesystem::path& destination) {
-    std::error_code error;
-    std::filesystem::create_directories(destination.parent_path(), error);
-    if (error) return false;
-    std::filesystem::remove(destination, error);
-    error.clear();
-    std::filesystem::rename(temporary, destination, error);
-    return !error;
+    return MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }
 
 RepositoryNetworkResult CopyLocal(
@@ -71,7 +67,10 @@ RepositoryNetworkResult CopyLocal(
     std::ifstream input(path, std::ios::binary);
     if (!input) return Failure(RepositoryNetworkError::IoFailure, "local artifact open failed", thread_id);
     std::error_code error;
-    std::filesystem::create_directories(request.destination.parent_path(), error);
+    if (request.destination.has_parent_path()) {
+        std::filesystem::create_directories(request.destination.parent_path(), error);
+        if (error) return Failure(RepositoryNetworkError::IoFailure, "download directory unavailable", thread_id);
+    }
     const auto temporary = request.destination.wstring() + L".download";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     std::array<char, 64U * 1024U> buffer{};
@@ -143,36 +142,51 @@ RepositoryNetworkResult DownloadHttps(
         status < 200 || status >= 300) {
         return Failure(RepositoryNetworkError::HttpFailure, "repository returned a non-success status", thread_id);
     }
+    if (status == HTTP_STATUS_PARTIAL_CONTENT) {
+        return Failure(RepositoryNetworkError::HttpFailure, "repository did not return a complete response", thread_id);
+    }
+    std::optional<std::uint64_t> length;
+    if (!QueryHttpContentLength(response.get(), length)) {
+        return Failure(RepositoryNetworkError::HttpFailure, "invalid content length", thread_id);
+    }
+    if (length && *length > request.maximum_bytes) {
+        return Failure(RepositoryNetworkError::SizeLimitExceeded, "download exceeds limit", thread_id);
+    }
     std::error_code error;
-    std::filesystem::create_directories(request.destination.parent_path(), error);
+    if (request.destination.has_parent_path()) {
+        std::filesystem::create_directories(request.destination.parent_path(), error);
+        if (error) return Failure(RepositoryNetworkError::IoFailure, "download directory unavailable", thread_id);
+    }
     const auto temporary = request.destination.wstring() + L".download";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) return Failure(RepositoryNetworkError::IoFailure, "download file unavailable", thread_id);
+    std::array<char, 64U * 1024U> buffer;
     std::uint64_t total{};
     while (!stop_token.stop_requested()) {
         DWORD available{};
         if (!WinHttpQueryDataAvailable(response.get(), &available)) break;
         if (available == 0) {
+            if (stop_token.stop_requested() || (length && total != *length)) break;
             output.close();
-            if (!PublishTemporary(temporary, request.destination)) {
+            if (!output || !PublishTemporary(temporary, request.destination)) {
+                std::filesystem::remove(temporary, error);
                 return Failure(RepositoryNetworkError::IoFailure, "download publish failed", thread_id);
             }
             return {RepositoryNetworkError::None, {}, total, thread_id};
         }
-        if (total > request.maximum_bytes ||
-            static_cast<std::uint64_t>(available) > request.maximum_bytes - total) {
+        if (available > request.maximum_bytes - total) {
             output.close(); std::filesystem::remove(temporary, error);
             return Failure(RepositoryNetworkError::SizeLimitExceeded, "download exceeds limit", thread_id);
         }
-        std::vector<std::uint8_t> buffer(available);
+        const auto chunk = (std::min)(available, static_cast<DWORD>(buffer.size()));
         DWORD received{};
-        if (!WinHttpReadData(response.get(), buffer.data(), available, &received) || received == 0) break;
+        if (!WinHttpReadData(response.get(), buffer.data(), chunk, &received) || received == 0) break;
         total += received;
-        if (total > request.maximum_bytes) {
+        output.write(buffer.data(), received);
+        if (!output) {
             output.close(); std::filesystem::remove(temporary, error);
-            return Failure(RepositoryNetworkError::SizeLimitExceeded, "download exceeds limit", thread_id);
+            return Failure(RepositoryNetworkError::IoFailure, "download write failed", thread_id);
         }
-        output.write(reinterpret_cast<const char*>(buffer.data()), received);
-        if (!output) break;
     }
     output.close();
     std::filesystem::remove(temporary, error);
@@ -237,7 +251,7 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 ready_.wait(lock, token, [&] { return !queue_.empty() || stopping_; });
-                if (queue_.empty()) break;
+                if (stopping_ || queue_.empty()) break;
                 task = std::move(queue_.front());
                 queue_.pop_front();
             }
@@ -250,9 +264,11 @@ private:
                 result = Failure(RepositoryNetworkError::InsecureTransport,
                     "repository URI must use HTTPS", GetCurrentThreadId());
             }
-            task->promise.set_value(result);
-            std::scoped_lock lock(mutex_);
-            result.Ok() ? ++completed_ : ++failed_;
+            {
+                std::scoped_lock lock(mutex_);
+                result.Ok() ? ++completed_ : ++failed_;
+            }
+            task->promise.set_value(std::move(result));
         }
         std::deque<std::shared_ptr<Task>> cancelled;
         {
@@ -266,11 +282,12 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable_any ready_;
     std::deque<std::shared_ptr<Task>> queue_;
-    std::jthread worker_;
     bool stopping_{};
     std::uint32_t worker_thread_id_{};
     std::uint64_t completed_{};
     std::uint64_t failed_{};
+    // Run may access the snapshot fields as soon as the thread starts.
+    std::jthread worker_;
 };
 
 RepositoryNetworkService::RepositoryNetworkService() : impl_(std::make_unique<Impl>()) {}

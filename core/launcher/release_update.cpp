@@ -36,7 +36,6 @@ std::wstring ReplacedImagePrefix() {
 #endif
 }
 
-const std::filesystem::path kImageName{std::wstring(kLauncherExecutableName)};
 // The core beside the launcher. A package without it is not a launcher package, and publishing one
 // would replace a working launcher with a tree that cannot start a runtime.
 const std::filesystem::path kRuntimeDirName{ABC_TEXT(L"" ABC_BRAND_PASCAL)};
@@ -138,12 +137,24 @@ bool PreservesReleaseRuntimeFile(const std::filesystem::path& relative) noexcept
 #endif
 }
 
+bool SameName(const std::filesystem::path& left, const std::filesystem::path& right) noexcept {
+    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 bool PreservesUserFile(const std::filesystem::path& relative) {
-    if (relative == kLauncherConfigName) return true;
+    if (SameName(relative, kLauncherConfigName)) return true;
     auto component = relative.begin();
-    if (component == relative.end() || *component != kRuntimeDirName) return false;
+    if (component == relative.end() || !SameName(*component, kRuntimeDirName)) return false;
+    // Runtime policy names are lowercase ASCII. Fold only the comparison key,
+    // keeping the actual package spelling for all filesystem operations.
     std::filesystem::path inner;
-    for (++component; component != relative.end(); ++component) inner /= *component;
+    for (++component; component != relative.end(); ++component) {
+        auto name = component->native();
+        for (auto& ch : name) {
+            if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+        }
+        inner /= name;
+    }
     return !inner.empty() && PreservesReleaseRuntimeFile(inner);
 }
 
@@ -276,7 +287,10 @@ PublishResult PublishStagedRelease(
         result.failure = "update staging or installation path is unavailable";
         return result;
     }
-    const auto staged_image = staging / kImageName;
+    // The generated product name is a dynamically initialized inline string.
+    // Copy it at use time, after all translation units have been initialized.
+    const std::filesystem::path image_name{kLauncherExecutableName};
+    const auto staged_image = staging / image_name;
     if (!IsRegularFile(staged_image)) {
         result.failure = "update package does not contain " ABC_BRAND_PASCAL "Launcher.exe";
         return result;
@@ -293,8 +307,22 @@ PublishResult PublishStagedRelease(
         result.failure = "update staging or installation directory is a link";
         return result;
     }
-    if (!IsRegularFile(install_root / kImageName)) {
+    if (!IsRegularFile(install_root / image_name)) {
         result.failure = "installed " ABC_BRAND_PASCAL "Launcher.exe is unavailable";
+        return result;
+    }
+
+    // A destination inside the source would include the installed tree in
+    // its own update, including the user's private settings and logs.
+    const auto source_root = std::filesystem::canonical(staging, error);
+    if (error) {
+        result.failure = "update package directory is unavailable";
+        return result;
+    }
+    const auto destination_root = std::filesystem::canonical(install_root, error);
+    if (error || std::mismatch(source_root.begin(), source_root.end(),
+            destination_root.begin(), destination_root.end(), SameName).first == source_root.end()) {
+        result.failure = "update installation must be outside the package";
         return result;
     }
 
@@ -329,9 +357,31 @@ PublishResult PublishStagedRelease(
             result.failure = "update destination has an incompatible type: " + PathText(relative);
             return result;
         }
-        if (exists && !directory) {
-            if (PreservesUserFile(relative)) continue;
-            const DWORD access = relative == kImageName ? DELETE : GENERIC_WRITE;
+        if (directory) {
+            entries.push_back({relative, true});
+            continue;
+        }
+        if (exists && PreservesUserFile(relative)) continue;
+        // A copy onto itself fails even for two different hard-link names.
+        // Detect this during preflight, before copying any earlier payload.
+        if (exists && (std::filesystem::equivalent(entry.path(), target, error) || error)) {
+            result.failure = "update file and destination must be distinct: " + PathText(relative);
+            return result;
+        }
+        // A staged file can still be locked by its writer. Discover this
+        // before any earlier payload is replaced, including the core DLL.
+        const HANDLE input = CreateFileW(entry.path().c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (input == INVALID_HANDLE_VALUE) {
+            const DWORD reason = GetLastError();
+            result.failure = "update package file is not readable: " + PathText(relative) +
+                " (Win32 " + std::to_string(reason) + ')';
+            return result;
+        }
+        CloseHandle(input);
+        const bool launcher = SameName(relative, image_name);
+        if (exists) {
+            const DWORD access = launcher ? DELETE : GENERIC_WRITE;
             const HANDLE file = CreateFileW(target.c_str(), access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -342,7 +392,7 @@ PublishResult PublishStagedRelease(
             }
             CloseHandle(file);
         }
-        entries.push_back({relative, directory});
+        if (!launcher) entries.push_back({relative, false});
     }
     if (error) {
         result.failure = "update package could not be read";
@@ -359,7 +409,7 @@ PublishResult PublishStagedRelease(
         }
     }
     for (const auto& entry : entries) {
-        if (entry.directory || entry.relative == kImageName) continue;
+        if (entry.directory) continue;
         std::filesystem::copy_file(staging / entry.relative, install_root / entry.relative,
             std::filesystem::copy_options::overwrite_existing, error);
         if (error) {
@@ -371,7 +421,7 @@ PublishResult PublishStagedRelease(
     // The image itself. Windows lets a mapped image be renamed but not overwritten, so the running
     // launcher steps aside and the new one takes its name; the caller starts it, and this process
     // exits holding the renamed image, which the next launch removes.
-    const auto installed_image = install_root / kImageName;
+    const auto installed_image = install_root / image_name;
     const auto replaced_image = install_root / (ReplacedImagePrefix() +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     if (MoveFileExW(installed_image.c_str(), replaced_image.c_str(), MOVEFILE_WRITE_THROUGH) ==
@@ -403,7 +453,15 @@ void RemoveUpdateLeftovers(const std::filesystem::path& install_root) noexcept {
              iterator != end && !error; iterator.increment(error)) {
             std::error_code entry_error;
             if (!iterator->is_regular_file(entry_error) || entry_error) continue;
-            if (!iterator->path().filename().wstring().starts_with(prefix)) continue;
+            // Only remove the exact <pid>-<tick> names created above. A
+            // similarly named user file does not belong to this updater.
+            const auto filename = iterator->path().filename().wstring();
+            if (!filename.starts_with(prefix)) continue;
+            std::wstring_view suffix(filename);
+            suffix.remove_prefix(prefix.size());
+            const auto dash = suffix.find_first_not_of(L"0123456789");
+            if (dash == 0 || dash == suffix.npos || suffix[dash] != L'-' || dash + 1 == suffix.size() ||
+                suffix.find_first_not_of(L"0123456789", dash + 1) != suffix.npos) continue;
             std::error_code remove_error;
             std::filesystem::remove(iterator->path(), remove_error);
         }

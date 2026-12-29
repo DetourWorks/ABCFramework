@@ -31,10 +31,8 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
         }
         return EmbeddedRenderApi::None;
     }
-    IEmbeddedRenderer *Selected(EmbeddedState &state,
-                                IDXGISwapChain *chain = nullptr) const noexcept {
-        return Backend(state.render_api == EmbeddedRenderApi::None ? Detect(chain)
-                                                                   : state.render_api);
+    IEmbeddedRenderer *Selected(const EmbeddedState &state) const noexcept {
+        return Backend(state.render_api.load(std::memory_order_acquire));
     }
 
   public:
@@ -67,10 +65,7 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
     void Render(EmbeddedState &state, IDXGISwapChain *chain, UINT flags, void *submission,
                 std::uintptr_t buffer) override {
         if ((flags & DXGI_PRESENT_TEST) != 0) return;
-        const auto api = submission ? EmbeddedRenderApi::D3D12 : Detect(chain);
-        auto *next = Backend(api);
-        if (!next || api == EmbeddedRenderApi::None)
-            return;
+        IEmbeddedRenderer *next{};
         {
             std::unique_lock lock(state.render_mutex, std::try_to_lock);
             if (!lock.owns_lock() ||
@@ -80,7 +75,15 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
             if (lifecycle == RendererLifecycle::ResizePending ||
                 lifecycle == RendererLifecycle::Stopping || lifecycle == RendererLifecycle::Stopped)
                 return;
-            if (state.render_api != EmbeddedRenderApi::None && state.render_api != api) {
+            auto *current = Selected(state);
+            if (submission)
+                next = dx12_.get();
+            else if (chain && current && current->IsCurrentSource(chain))
+                next = current;
+            else
+                next = Backend(Detect(chain));
+            if (!next) return;
+            if (current && current != next) {
                 DXGI_SWAP_CHAIN_DESC description{};
                 if (!chain || FAILED(chain->GetDesc(&description))) return;
                 const auto candidate_area = ValidateOutputWindow(state, description.OutputWindow);
@@ -88,8 +91,7 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
                     (state.window && IsWindow(state.window) && IsWindowVisible(state.window) &&
                      candidate_area <= state.selected_area + state.selected_area / 4))
                     return;
-                auto *old = Backend(state.render_api);
-                if (old && !old->ReleaseGraphics(state, RendererLifecycle::Cold))
+                if (!current->ReleaseGraphics(state, RendererLifecycle::Cold))
                     return;
             }
         }
@@ -97,22 +99,29 @@ class AutomaticRenderer final : public IEmbeddedRenderer {
     }
     bool BeforeResize(EmbeddedState &state, IDXGISwapChain *chain, UINT count,
                       IUnknown *const *queues, bool validate) override {
-        const auto api = Detect(chain);
-        auto *b = Backend(api);
-        return b && b->BeforeResize(state, chain, count, queues, validate);
+        // Only the current renderer owns buffers. It validates chain identity
+        // under its render lock, including forwarded Present1 interfaces.
+        auto *b = Selected(state);
+        return chain && b && b->BeforeResize(state, chain, count, queues, validate);
     }
     void AfterResize(EmbeddedState &state, IDXGISwapChain *chain, bool affected,
                      HRESULT result) override {
-        if (auto *b = Backend(Detect(chain)))
+        if (!affected || !chain) return;
+        if (auto *b = Selected(state))
             b->AfterResize(state, chain, affected, result);
     }
     void FinishResizeEvidenceHandoff(EmbeddedState &state, IDXGISwapChain *chain,
                                      bool success) noexcept override {
-        if (auto *b = Backend(Detect(chain)))
+        if (!success || !chain) return;
+        if (auto *b = Selected(state))
             b->FinishResizeEvidenceHandoff(state, chain, success);
     }
     void HandlePresentResult(EmbeddedState &state, IDXGISwapChain *chain, HRESULT result) override {
-        if (auto *b = Backend(Detect(chain)))
+        // A removed device can already be unavailable to GetDevice. Let
+        // the owner compare the presenting chain with its retained source.
+        if (!chain || (result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET))
+            return;
+        if (auto *b = Selected(state))
             b->HandlePresentResult(state, chain, result);
     }
     bool ReleaseGraphics(EmbeddedState &state, RendererLifecycle final, bool force) override {

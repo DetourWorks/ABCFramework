@@ -18,13 +18,16 @@ PluginPackagePathResult Failure(PluginPackageError error, std::string message) {
 }
 
 std::wstring FinalPath(HANDLE handle) {
-    const DWORD required = GetFinalPathNameByHandleW(
-        handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (required == 0) return {};
-    std::wstring result(required, L'\0');
-    const DWORD written = GetFinalPathNameByHandleW(
-        handle, result.data(), required, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (written == 0 || written >= required) return {};
+    // Most package paths fit in one call. A longer path reports the required
+    // buffer size including the terminator.
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    std::wstring result(MAX_PATH, L'\0');
+    DWORD written = GetFinalPathNameByHandleW(handle, result.data(), MAX_PATH, flags);
+    if (written >= result.size()) {
+        result.resize(written);
+        written = GetFinalPathNameByHandleW(handle, result.data(), written, flags);
+    }
+    if (written == 0 || written >= result.size()) return {};
     result.resize(written);
     while (result.size() > 4 && (result.back() == L'\\' || result.back() == L'/')) {
         result.pop_back();

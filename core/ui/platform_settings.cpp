@@ -1,5 +1,6 @@
 #include <abc/brand_config.hpp>
 #include "abc/platform_settings.hpp"
+#include <abc/menu_keys.hpp>
 
 #include "abc/reliable_storage.hpp"
 
@@ -11,7 +12,8 @@
 #include <cmath>
 #include <cstddef>
 #include <mutex>
-#include <optional>
+#include <cstdint>
+#include <stdexcept>
 #include <span>
 #include <string>
 #include <utility>
@@ -24,24 +26,11 @@ constexpr std::wstring_view kSettingsPath = L"config/platform-settings.json";
 constexpr std::size_t kMaximumSettingsBytes = 64U * 1024U;
 constexpr int kSettingsSchemaVersion = ABC_UI_SETTINGS_SCHEMA_VERSION;
 constexpr std::uint32_t kLegacyInterfaceScaleMinimumPercent = 75;
+constexpr std::uint64_t kLastSettingsRevision = UINT64_MAX - 1;
 
-bool IsMenuKeyValid(std::uint32_t key) noexcept;
-
-std::optional<std::uint32_t> ReadMenuKey(
-    const std::filesystem::path& path, const wchar_t* key) noexcept {
-    std::array<wchar_t, 32> buffer{};
-    GetPrivateProfileStringW(
-        L"Platform", key, L"", buffer.data(),
-        static_cast<DWORD>(buffer.size()), path.c_str());
-    const std::wstring_view text(buffer.data());
-    if (text.empty()) return std::nullopt;
-    std::uint32_t value{};
-    for (const wchar_t character : text) {
-        if (character < L'0' || character > L'9') return std::nullopt;
-        value = value * 10U + static_cast<std::uint32_t>(character - L'0');
-        if (value > 0xffU) return std::nullopt;
-    }
-    return IsMenuKeyValid(value) ? std::optional<std::uint32_t>(value) : std::nullopt;
+// Persist only revisions the reader accepts, including during schema migration.
+constexpr std::uint64_t NextSettingsRevision(std::uint64_t current) noexcept {
+    return current == kLastSettingsRevision ? 1 : current + 1;
 }
 
 LanguagePreference ReadLanguagePreference(const std::filesystem::path& path) noexcept {
@@ -81,16 +70,6 @@ bool WriteMenuKey(
     const std::wstring text = std::to_wstring(value);
     return WritePrivateProfileStringW(
         L"Platform", key, text.c_str(), path.c_str()) != FALSE;
-}
-
-bool IsMenuKeyValid(const std::uint32_t key) noexcept {
-    if (key == 0 || key > 0xff || key == VK_ESCAPE ||
-        (key >= VK_LBUTTON && key <= VK_XBUTTON2)) {
-        return false;
-    }
-    return key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU &&
-        key != VK_LCONTROL &&
-        key != VK_RCONTROL && key != VK_LMENU && key != VK_RMENU;
 }
 
 PlatformInputCapturePolicy ParseCapturePolicy(const std::string_view value) noexcept {
@@ -180,10 +159,25 @@ nlohmann::json Serialize(
     };
 }
 
-template <typename T>
-void ReadValue(const nlohmann::json& values, const char* id, T& output) {
+// nlohmann's arithmetic conversions truncate floats and wrap large integers.
+// Check the stored number before deciding whether a migration may rewrite it.
+std::uint64_t ReadUnsigned(const nlohmann::json& values, const char* id,
+    const std::uint64_t fallback, const std::uint64_t maximum) {
     const auto found = values.find(id);
-    if (found != values.end()) output = found->get<T>();
+    if (found == values.end()) return fallback;
+    if (!found->is_number_unsigned() || found->get<std::uint64_t>() > maximum) {
+        throw std::invalid_argument(id);
+    }
+    return found->get<std::uint64_t>();
+}
+
+void ReadValue(const nlohmann::json& values, const char* id, std::uint32_t& output) {
+    output = static_cast<std::uint32_t>(ReadUnsigned(values, id, output, UINT32_MAX));
+}
+
+void ReadValue(const nlohmann::json& values, const char* id, bool& output) {
+    const auto found = values.find(id);
+    if (found != values.end()) output = found->get<bool>();
 }
 
 bool IsKnownRoute(const std::string_view route) noexcept {
@@ -286,40 +280,51 @@ public:
         : runtime_root_(std::move(runtime_root)), storage_(runtime_root_.native()) {}
 
     bool Start() {
-        std::scoped_lock lock(mutex_);
-        snapshot_ = {};
+        std::scoped_lock writer(writer_mutex_);
+        PlatformSettingsSnapshot loaded;
+        const bool started = Load(loaded);
+        std::scoped_lock publish(snapshot_mutex_);
+        snapshot_ = std::move(loaded);
+        return started;
+    }
+
+private:
+    bool Load(PlatformSettingsSnapshot& loaded) {
         const LanguagePreference configured_language = ReadLanguagePreference(
             runtime_root_ / AnalyzerConfigPath());
-        snapshot_.values.interface_language = configured_language;
-        const auto configured_toggle = ReadMenuKey(runtime_root_ / AnalyzerConfigPath(), L"ToggleKey");
-        const auto configured_hide_all = ReadMenuKey(runtime_root_ / AnalyzerConfigPath(), L"HideAllKey");
-        if (configured_hide_all) snapshot_.values.input_hide_all_toggle = *configured_hide_all;
-        if (configured_toggle) snapshot_.values.input_menu_toggle = *configured_toggle;
-        snapshot_.revision = 1;
-        snapshot_.reason.clear();
+        loaded.values.interface_language = configured_language;
+        const MenuKeyOverrides keys(runtime_root_ / AnalyzerConfigPath());
+        loaded.revision = 1;
+        loaded.reason.clear();
         const StorageResult initialized = storage_.InitializationResult();
         if (!initialized) {
-            snapshot_.reason = "settings storage is unavailable";
+            keys.Apply(loaded.values.input_menu_toggle, loaded.values.input_hide_all_toggle);
+            loaded.reason = "settings storage is unavailable";
             return false;
         }
 
         const StorageReadResult read = storage_.Read(kSettingsPath, kMaximumSettingsBytes);
         if (!read) {
+            keys.Apply(loaded.values.input_menu_toggle, loaded.values.input_hide_all_toggle);
             if (read.result.win32_error == ERROR_FILE_NOT_FOUND ||
                 read.result.win32_error == ERROR_PATH_NOT_FOUND) {
-                snapshot_.ready = true;
-                snapshot_.reason = "using default settings";
+                loaded.ready = true;
+                loaded.reason = "using default settings";
                 return true;
             }
-            snapshot_.reason = "settings file could not be read";
+            loaded.reason = "settings file could not be read";
             return false;
         }
 
         try {
             const std::string text(
                 reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size());
+            // The parser treats a raw NUL as EOF. Never migrate a partial document.
+            if (text.find('\0') != std::string::npos) {
+                throw std::invalid_argument("platform settings contain a raw NUL byte");
+            }
             nlohmann::json document = nlohmann::json::parse(text);
-            const int schema_version = document.value("schemaVersion", 0);
+            const auto schema_version = ReadUnsigned(document, "schemaVersion", 0, UINT32_MAX);
             if (!document.is_object() || (schema_version != 1 && schema_version != kSettingsSchemaVersion) ||
                 !document.contains("values") || !document.at("values").is_object()) {
                 throw nlohmann::json::type_error::create(
@@ -329,105 +334,101 @@ public:
             // Schema 1 predates Naiwa. Switch existing installations once, then
             // honor any palette the user chooses in the current schema.
             if (schema_version == kSettingsSchemaVersion) {
-                snapshot_.values.interface_palette = ParsePlatformUiPalette(
+                loaded.values.interface_palette = ParsePlatformUiPalette(
                     values.value("interface.palette", std::string{"naiwa"}));
             }
             ReadColorValue(values, "interface.custom_accent",
-                snapshot_.values.interface_custom_colors.accent);
+                loaded.values.interface_custom_colors.accent);
             ReadColorValue(values, "interface.custom_text",
-                snapshot_.values.interface_custom_colors.text);
+                loaded.values.interface_custom_colors.text);
             ReadColorValue(values, "interface.custom_window_background",
-                snapshot_.values.interface_custom_colors.window_background);
+                loaded.values.interface_custom_colors.window_background);
             ReadColorValue(values, "interface.custom_child_background",
-                snapshot_.values.interface_custom_colors.child_background);
+                loaded.values.interface_custom_colors.child_background);
             ReadColorValue(values, "interface.custom_border",
-                snapshot_.values.interface_custom_colors.border);
-            ReadValue(values, "interface.scale_percent", snapshot_.values.interface_scale_percent);
-            if (snapshot_.values.interface_scale_percent >=
+                loaded.values.interface_custom_colors.border);
+            ReadValue(values, "interface.scale_percent", loaded.values.interface_scale_percent);
+            if (loaded.values.interface_scale_percent >=
                     kLegacyInterfaceScaleMinimumPercent &&
-                snapshot_.values.interface_scale_percent <
+                loaded.values.interface_scale_percent <
                     kPlatformInterfaceScaleMinimumPercent &&
-                (snapshot_.values.interface_scale_percent -
+                (loaded.values.interface_scale_percent -
                     kLegacyInterfaceScaleMinimumPercent) %
                         kPlatformInterfaceScaleStepPercent == 0) {
-                snapshot_.values.interface_scale_percent =
+                loaded.values.interface_scale_percent =
                     kPlatformInterfaceScaleMinimumPercent;
             }
-            ReadValue(values, "interface.opacity_percent", snapshot_.values.interface_opacity_percent);
-            ReadValue(values, "interface.reduced_motion", snapshot_.values.interface_reduced_motion);
-            ReadValue(values, "interface.reduced_transparency", snapshot_.values.interface_reduced_transparency);
-            ReadValue(values, "interface.remember_last_route", snapshot_.values.interface_remember_last_route);
+            ReadValue(values, "interface.opacity_percent", loaded.values.interface_opacity_percent);
+            ReadValue(values, "interface.reduced_motion", loaded.values.interface_reduced_motion);
+            ReadValue(values, "interface.reduced_transparency", loaded.values.interface_reduced_transparency);
+            ReadValue(values, "interface.remember_last_route", loaded.values.interface_remember_last_route);
 #if ABC_UI_HAS_HORIZONTAL_LAYOUT
-            ReadValue(values, "interface.horizontal_layout", snapshot_.values.interface_horizontal_layout);
+            ReadValue(values, "interface.horizontal_layout", loaded.values.interface_horizontal_layout);
 #endif
-            ReadValue(values, "interface.notice_scrolled_version", snapshot_.values.interface_notice_scrolled_version);
-            ReadValue(values, "interface.notice_accepted_version", snapshot_.values.interface_notice_accepted_version);
-            const auto persisted_toggle = values.find("input.menu_toggle");
-            if (persisted_toggle != values.end()) {
-                const auto json_toggle = persisted_toggle->get<std::uint32_t>();
-                // The INI is the compatibility and user-facing source of truth when it
-                // explicitly contains a valid ToggleKey. JSON remains the fallback for
-                // old fixture roots that do not have an INI yet.
-                if (!configured_toggle) {
-                    snapshot_.values.input_menu_toggle = json_toggle;
-                }
+            ReadValue(values, "interface.notice_scrolled_version", loaded.values.interface_notice_scrolled_version);
+            ReadValue(values, "interface.notice_accepted_version", loaded.values.interface_notice_accepted_version);
+            // An explicit valid INI binding takes precedence over the persisted fallback.
+            if (!keys.toggle) {
+                ReadValue(values, "input.menu_toggle", loaded.values.input_menu_toggle);
             }
-            if (!configured_hide_all) {
-                ReadValue(values, "input.hide_all_toggle", snapshot_.values.input_hide_all_toggle);
+            if (!keys.hide_all) {
+                ReadValue(values, "input.hide_all_toggle", loaded.values.input_hide_all_toggle);
             }
-            ReadValue(values, "input.gamepad_navigation", snapshot_.values.input_gamepad_navigation);
-            ReadValue(values, "updates.automatic_check", snapshot_.values.updates_automatic_check);
-            ReadValue(values, "updates.include_disabled", snapshot_.values.updates_include_disabled);
-            ReadValue(values, "diagnostics.ring_capacity", snapshot_.values.diagnostics_ring_capacity);
-            ReadValue(values, "advanced.developer_mode", snapshot_.values.advanced_developer_mode);
+            keys.Apply(loaded.values.input_menu_toggle, loaded.values.input_hide_all_toggle);
+            ReadValue(values, "input.gamepad_navigation", loaded.values.input_gamepad_navigation);
+            ReadValue(values, "updates.automatic_check", loaded.values.updates_automatic_check);
+            ReadValue(values, "updates.include_disabled", loaded.values.updates_include_disabled);
+            ReadValue(values, "diagnostics.ring_capacity", loaded.values.diagnostics_ring_capacity);
+            ReadValue(values, "advanced.developer_mode", loaded.values.advanced_developer_mode);
             ReadValue(values, "advanced.detailed_performance_diagnostics",
-                snapshot_.values.advanced_detailed_performance_diagnostics);
-            snapshot_.values.input_capture_policy = ParseCapturePolicy(
+                loaded.values.advanced_detailed_performance_diagnostics);
+            loaded.values.input_capture_policy = ParseCapturePolicy(
                 values.value("input.capture_policy", std::string{"automatic"}));
-            snapshot_.values.updates_channel = ParseUpdateChannel(
+            loaded.values.updates_channel = ParseUpdateChannel(
                 values.value("updates.channel", std::string{"stable"}));
-            snapshot_.values.diagnostics_log_level = ParseLogLevel(
+            loaded.values.diagnostics_log_level = ParseLogLevel(
                 values.value("diagnostics.log_level", std::string{"info"}));
-            snapshot_.revision = (std::max)(
-                std::uint64_t{1}, document.value("revision", std::uint64_t{1}));
+            loaded.revision = (std::max)(
+                std::uint64_t{1}, ReadUnsigned(document, "revision", 1, kLastSettingsRevision));
             const std::string route = document.value("lastRoute", std::string{"plugins"});
-            if (IsKnownRoute(route)) snapshot_.last_route = route;
-            const auto errors = ValidatePlatformSettings(snapshot_.values);
+            if (IsKnownRoute(route)) loaded.last_route = route;
+            const auto errors = ValidatePlatformSettings(loaded.values);
             if (!errors.empty()) throw std::invalid_argument(errors.front().message);
             if (schema_version < kSettingsSchemaVersion) {
                 document["schemaVersion"] = kSettingsSchemaVersion;
                 document["values"]["interface.palette"] = "naiwa";
-                document["revision"] = ++snapshot_.revision;
+                loaded.revision = NextSettingsRevision(loaded.revision);
+                document["revision"] = loaded.revision;
                 const std::string migrated = document.dump(2);
                 if (!storage_.WriteAtomic(kSettingsPath,
                         std::as_bytes(std::span(migrated.data(), migrated.size())))) {
-                    snapshot_.reason = "default palette migration could not be written atomically";
+                    loaded.reason = "default palette migration could not be written atomically";
                     return false;
                 }
             }
-            snapshot_.ready = true;
-            snapshot_.reason.clear();
+            loaded.ready = true;
+            loaded.reason.clear();
             return true;
         } catch (...) {
-            snapshot_.values = {};
-            snapshot_.values.interface_language = configured_language;
-            if (configured_toggle) snapshot_.values.input_menu_toggle = *configured_toggle;
-            if (configured_hide_all) snapshot_.values.input_hide_all_toggle = *configured_hide_all;
-            snapshot_.revision = 1;
-            snapshot_.last_route = "plugins";
-            snapshot_.ready = true;
-            snapshot_.reason = "persisted settings were invalid; using defaults";
+            loaded.values = {};
+            loaded.values.interface_language = configured_language;
+            keys.Apply(loaded.values.input_menu_toggle, loaded.values.input_hide_all_toggle);
+            loaded.revision = 1;
+            loaded.last_route = "plugins";
+            loaded.ready = true;
+            loaded.reason = "persisted settings were invalid; using defaults";
             return true;
         }
     }
 
+public:
     PlatformSettingsSnapshot Snapshot() const {
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock lock(snapshot_mutex_);
         return snapshot_;
     }
 
     PlatformSettingsApplyResult Apply(const PlatformSettingsApplyRequest& request) {
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock writer(writer_mutex_);
         PlatformSettingsApplyResult result;
         result.snapshot = snapshot_;
         if (!snapshot_.ready) {
@@ -448,10 +449,23 @@ public:
         }
 
         auto values = request.values;
-#if ABC_UI_NOTICE_PERSIST_SCROLL
-        values.interface_notice_scrolled_version = snapshot_.values.interface_notice_scrolled_version;
+        // Publish the same choices and RGB-only colors that a restart will restore.
+        values.input_capture_policy = ParseCapturePolicy(PlatformInputCapturePolicyName(values.input_capture_policy));
+        values.updates_channel = ParseUpdateChannel(PlatformUpdateChannelName(values.updates_channel));
+        values.diagnostics_log_level = ParseLogLevel(PlatformMinimumLogLevelName(values.diagnostics_log_level));
+#if ABC_UI_SETTINGS_SCHEMA_VERSION < 2
+        values.interface_palette = ParsePlatformUiPalette(ToString(values.interface_palette));
 #endif
-        const std::uint64_t revision = snapshot_.revision + 1;
+#if !ABC_UI_HAS_HORIZONTAL_LAYOUT
+        values.interface_horizontal_layout = false;
+#endif
+        auto& colors = values.interface_custom_colors;
+        colors.accent.alpha = colors.text.alpha = colors.window_background.alpha =
+            colors.child_background.alpha = colors.border.alpha = 1.0f;
+        // Notice progress is recorded separately without invalidating open settings drafts.
+        values.interface_notice_accepted_version = snapshot_.values.interface_notice_accepted_version;
+        values.interface_notice_scrolled_version = snapshot_.values.interface_notice_scrolled_version;
+        const std::uint64_t revision = NextSettingsRevision(snapshot_.revision);
         const std::string text = Serialize(values, revision, snapshot_.last_route).dump(2);
         const auto bytes = std::as_bytes(std::span(text.data(), text.size()));
         const bool language_changed =
@@ -502,6 +516,7 @@ public:
                 : "settings write failed and the INI rollback also failed";
             return result;
         }
+        std::scoped_lock publish(snapshot_mutex_);
         snapshot_.values = std::move(values);
         snapshot_.revision = revision;
         snapshot_.reason.clear();
@@ -513,44 +528,46 @@ public:
 
     bool RecordLastRoute(const std::string_view route) {
         if (!IsKnownRoute(route)) return false;
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock writer(writer_mutex_);
         if (!snapshot_.ready || !snapshot_.values.interface_remember_last_route) return false;
         if (snapshot_.last_route == route) return true;
         const std::string text = Serialize(snapshot_.values, snapshot_.revision, route).dump(2);
         const auto bytes = std::as_bytes(std::span(text.data(), text.size()));
         if (!storage_.WriteAtomic(kSettingsPath, bytes)) return false;
+        std::scoped_lock publish(snapshot_mutex_);
         snapshot_.last_route = route;
         return true;
     }
 
     bool RecordNoticeScrollCompletion(const std::uint32_t version, const bool acceptance = false) {
         if (version == 0) return false;
-        std::scoped_lock lock(mutex_);
+        std::scoped_lock writer(writer_mutex_);
         if (!snapshot_.ready) return false;
+        auto values = snapshot_.values;
 #if ABC_UI_NOTICE_PERSIST_SCROLL
-        auto& progress = acceptance ? snapshot_.values.interface_notice_accepted_version
-                                    : snapshot_.values.interface_notice_scrolled_version;
+        auto& progress = acceptance ? values.interface_notice_accepted_version
+                                    : values.interface_notice_scrolled_version;
 #else
         static_cast<void>(acceptance);
-        auto& progress = snapshot_.values.interface_notice_accepted_version;
+        auto& progress = values.interface_notice_accepted_version;
 #endif
-        const std::uint32_t previous = progress;
-        if (previous >= version) return true;
+        if (progress >= version) return true;
         progress = version;
-        const std::string text =
-            Serialize(snapshot_.values, snapshot_.revision, snapshot_.last_route).dump(2);
+        const std::string text = Serialize(values, snapshot_.revision, snapshot_.last_route).dump(2);
         const auto bytes = std::as_bytes(std::span(text.data(), text.size()));
-        if (!storage_.WriteAtomic(kSettingsPath, bytes)) {
-            progress = previous;
-            return false;
-        }
+        if (!storage_.WriteAtomic(kSettingsPath, bytes)) return false;
+        std::scoped_lock publish(snapshot_mutex_);
+        snapshot_.values = std::move(values);
         return true;
     }
 
 private:
     std::filesystem::path runtime_root_;
     ReliableStorage storage_;
-    mutable std::mutex mutex_;
+    // Serialize read-modify-write operations, including INI rollback. Render
+    // only takes snapshot_mutex_ and keeps seeing the last commit during I/O.
+    std::mutex writer_mutex_;
+    mutable std::mutex snapshot_mutex_;
     PlatformSettingsSnapshot snapshot_;
 };
 

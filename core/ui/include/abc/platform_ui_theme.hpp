@@ -9,6 +9,7 @@
 #include <string_view>
 
 struct ImFont;
+struct ImFontAtlas;
 
 ABC_NAMESPACE_BEGIN
 
@@ -155,6 +156,10 @@ void ReleasePlatformUiFontAtlas(PlatformUiFontRetention retention) noexcept;
 void SetPlatformUiRuntimeRoot(std::filesystem::path root) noexcept;
 [[nodiscard]] const std::filesystem::path& PlatformUiRuntimeRoot() noexcept;
 [[nodiscard]] bool PreparePlatformUiFontSources(const std::filesystem::path& runtime_root = {}) noexcept;
+// Uses cached sources only. May run without an ImGui context during startup,
+// before the UI owner starts using this atlas.
+[[nodiscard]] bool PopulatePlatformUiFontAtlas(ImFontAtlas& atlas,
+    const std::filesystem::path& runtime_root, const PlatformUiFontBake& bake = {}) noexcept;
 [[nodiscard]] bool ConfigurePlatformUiFontAtlasFromMemory(
     const std::filesystem::path& runtime_root = {}, const PlatformUiFontBake& bake = {}) noexcept;
 [[nodiscard]] ImFont* PlatformUiFontForPixelSize(float size_pixels) noexcept;

@@ -15,4 +15,10 @@ ABC_NAMESPACE_BEGIN
 [[nodiscard]] std::shared_ptr<UiResourceRenderBackend>
 CreateStandaloneUiResourceRenderBackend(ID3D11Device* device, ImGuiContext* context) noexcept;
 
+namespace product {
+class UiResourceRenderBackend;
+[[nodiscard]] std::shared_ptr<UiResourceRenderBackend>
+CreateStandaloneUiResourceRenderBackend(ID3D11Device* device, ImGuiContext* context) noexcept;
+}  // namespace product
+
 ABC_NAMESPACE_END

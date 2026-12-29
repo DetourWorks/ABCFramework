@@ -1,6 +1,7 @@
 #include "backend_internal.hpp"
 #include <abc/render/dx11/ui_resource_backend.hpp>
 #include <abc/liquid_glass.hpp>
+#include <abc/dx11_font_upload.hpp>
 #include <imgui.h>
 #include <backends/imgui_impl_dx11.h>
 #include <wrl/client.h>
@@ -10,6 +11,17 @@
 ABC_NAMESPACE_BEGIN
 namespace render::dx11 {
 namespace {
+
+// Ordinary DXGI forwarding interfaces share an IUnknown. A proxy may
+// expose several independent logical buffer providers for one device.
+bool SameSource(const RenderState& native, IDXGISwapChain* chain) noexcept {
+    return native.source_swap_chain_owned ? SameComObject(native.source_swap_chain, chain)
+                                          : native.source_swap_chain == chain;
+}
+
+bool SameSource(const EmbeddedState& state, IDXGISwapChain* chain) noexcept {
+    return SameSource(Native(state), chain);
+}
 
 bool PreferSwapChain(
     const EmbeddedState& state, const DXGI_SWAP_CHAIN_DESC& description,
@@ -112,10 +124,10 @@ SwapChainRetargetResult RetargetSwapChain(
     }
     // The window and device still own all UI resources. Rebind only the target
     // so accepting/reading the notice survives an ordinary chain replacement.
-    target.render_target.Reset();
     ReleaseD3D11RenderTarget(state);
     retired_source = RetireSwapChain(state);
     SelectSwapChain(state, candidate);
+    if (!Native(state).source_swap_chain_owned) target.render_target.Reset();
     Native(state).render_target_format = target.description.BufferDesc.Format;
     state.selected_area = target.area;
     // The completed draw data still owns this UI generation. Replay checks the
@@ -129,35 +141,33 @@ SwapChainRetargetResult RetargetSwapChain(
 // submission model: no command queue to capture, no allocators, no fences, no
 // resource barriers, and one render target view instead of a descriptor heap.
 bool InitializeGraphicsD3D11(
-    EmbeddedState& state, IDXGISwapChain* swap_chain, SwapChainTarget* prepared_target) {
-    if (state.plugins == nullptr || state.quarantined_plugin_owner != nullptr ||
+    EmbeddedState& state, IDXGISwapChain* swap_chain, SwapChainTarget& target) {
+    if (state.plugins == nullptr || state.Quarantined() ||
         !state.platform_ui_prepared) {
         ReportEmbeddedGate(state, "plugin host unavailable or quarantined");
         return false;
     }
-    SwapChainTarget local_target;
-    if (prepared_target == nullptr) {
-        if (FAILED(swap_chain->GetDesc(&local_target.description))) {
+    if (!target.device) {
+        if (FAILED(swap_chain->GetDesc(&target.description))) {
             ReportEmbeddedGate(state, "swap chain description unavailable", DescribeSwapChainApi(swap_chain));
             return false;
         }
-        local_target.area = ValidateOutputWindow(state, local_target.description.OutputWindow);
-        if (!PrepareSwapChainTarget(state, swap_chain, local_target)) return false;
-        prepared_target = &local_target;
+        target.area = ValidateOutputWindow(state, target.description.OutputWindow);
+        if (!PrepareSwapChainTarget(state, swap_chain, target)) return false;
     }
     if (state.platform_ui_initialized && !ReleaseGraphics(state, RendererLifecycle::Cold)) {
         return false;
     }
     state.renderer = RendererLifecycle::Discovering;
-    const auto& description = prepared_target->description;
-    ID3D11Device* const device = prepared_target->device.Get();
+    const auto& description = target.description;
+    ID3D11Device* const device = target.device.Get();
     device->AddRef();
     Native(state).device = device;
     device->GetImmediateContext(&Native(state).context);
     SelectSwapChain(state, swap_chain);
     state.window = description.OutputWindow;
     Native(state).render_target_format = description.BufferDesc.Format;
-    state.selected_area = prepared_target->area;
+    state.selected_area = target.area;
     if (Native(state).context == nullptr) {
         ReportEmbeddedGate(state, "could not acquire the D3D11 immediate context");
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
@@ -170,9 +180,9 @@ bool InitializeGraphicsD3D11(
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
         return false;
     }
-    const EmbeddedD3D11ContextProtection::Lock context_lock(Native(state).context_protection);
-    // Candidate validation already acquired a view; consume that probe once.
-    prepared_target->render_target.Reset();
+    // Native DXGI draws into the view acquired for this first frame. A proxy
+    // can replace its logical buffer while the UI is being initialized.
+    if (!Native(state).source_swap_chain_owned) target.render_target.Reset();
     if (!InitializeHostImGui(state)) {
         static_cast<void>(ReleaseGraphics(state, RendererLifecycle::DeviceLost));
         return false;
@@ -190,9 +200,12 @@ bool InitializeGraphicsD3D11(
         CreateDx11UiResourceRenderBackend(state, Native(state)));
 }
 
-bool InitializeGraphics(
-    EmbeddedState& state, IDXGISwapChain* chain, SwapChainTarget* prepared) {
-    return chain != nullptr && InitializeGraphicsD3D11(state, chain, prepared);
+// Submit pending releases before replacing a large font texture. The host
+// may retain a single-threaded immediate context on a different thread.
+void FlushRetiredTextures(RenderState& native) {
+    if (native.device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) return;
+    const EmbeddedD3D11ContextProtection::Lock context_lock(native.context_protection);
+    native.context->Flush();
 }
 
 } // namespace
@@ -207,6 +220,8 @@ bool ReleaseGraphics(EmbeddedState& state, RendererLifecycle final_state, bool f
     glass::ShutdownRenderer();
     if (Native(state).initialized) {
         ImGui_ImplDX11_Shutdown();
+        Native(state).host_font_view.Reset();
+        if (final_state == RendererLifecycle::DeviceLost) FlushRetiredTextures(Native(state));
         Native(state).initialized = false;
     }
     ShutdownHostImGui(state);
@@ -257,8 +272,7 @@ void RenderEmbedded(EmbeddedState& host, IDXGISwapChain* swap_chain, UINT flags)
     if (lifecycle == RendererLifecycle::ResizePending ||
         lifecycle == RendererLifecycle::Stopping || lifecycle == RendererLifecycle::Stopped) return;
     SwapChainTarget target;
-    SwapChainTarget* prepared_target{};
-    if (lifecycle == RendererLifecycle::Ready && Native(*state).source_swap_chain != swap_chain) {
+    if (lifecycle == RendererLifecycle::Ready && !SameSource(*state, swap_chain)) {
         if (FAILED(swap_chain->GetDesc(&target.description))) return;
         target.area = ValidateOutputWindow(*state, target.description.OutputWindow);
         if (!PreferSwapChain(*state, target.description, target.area)) return;
@@ -279,81 +293,72 @@ void RenderEmbedded(EmbeddedState& host, IDXGISwapChain* swap_chain, UINT flags)
             // generation still owns its resources until its callbacks drain.
             if (Native(*state).source_swap_chain_owned) retired_source = Native(*state).source_swap_chain;
             if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
-            prepared_target = &target;
         }
     } else if (lifecycle == RendererLifecycle::Ready && BorrowedSourceChanged(*state, device.Get())) {
         if (!ReleaseGraphics(*state, RendererLifecycle::Cold)) return;
     }
     if (state->renderer.load() != RendererLifecycle::Ready) {
+        if (state->preparing_fonts.load(std::memory_order_acquire)) return;
         if (Native(*state).source_swap_chain_owned && Native(*state).source_swap_chain != swap_chain &&
             retired_source == nullptr) {
             retired_source = Native(*state).source_swap_chain;
         }
-        if (!InitializeGraphics(*state, swap_chain, prepared_target)) return;
+        if (!InitializeGraphicsD3D11(*state, swap_chain, target)) return;
     }
-    if (Native(*state).source_swap_chain != swap_chain) return;
+    auto& native = Native(*state);
     state->selected_presents.fetch_add(1, std::memory_order_relaxed);
-    const EmbeddedD3D11ContextProtection::Lock context_lock(Native(*state).context_protection);
+    // Keep the selected provider even when Present1 came through a different
+    // interface. Do not consume input or run callbacks for a lost native frame.
+    auto& view = target.render_target;
+    if (native.source_swap_chain_owned && !view.Get() &&
+        !view.Update(native.device, native.source_swap_chain)) {
+        // A transient GetBuffer failure is not a device reset. Preserve the
+        // live UI, leave the source timeout unchanged and skip this frame.
+        if (FAILED(native.device->GetDeviceRemovedReason()))
+            static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
+        return;
+    }
 
-    // One lease covers resource preparation and drawing. When Game/Lifecycle
-    // owns the gate, retain the completed UI instead of presenting a bare game
-    // frame. No plugin callback, atlas rebuild or resource collection runs in
-    // that path; their draw resources remain owned by this Render generation.
-    const auto prepare_lock_started = sampled ? std::chrono::steady_clock::now()
-                                              : std::chrono::steady_clock::time_point{};
-    // A lifecycle operation may own the plugin gate for an unbounded interval.
-    // Every host skips or replays this frame instead of waiting on Present.
-    std::unique_lock plugin_frame_lock(*state->plugin_mutex, std::try_to_lock);
-    if (state->plugins == nullptr) return;
-    if (!plugin_frame_lock.owns_lock()) {
-        if (!state->completed_ui_frame ||
-            ImGui::GetCurrentContext() != state->imgui_context ||
-            Native(*state).context == nullptr) return;
+    // Only pipeline save/draw/restore must be indivisible. UI initialization,
+    // Render tasks and completion callbacks may depend on a host context user.
+    const auto submit = [&](ImDrawData* data, bool replay) {
+        const EmbeddedD3D11ContextProtection::Lock context_lock(native.context_protection);
+        glass::RenderDrawData(native.context, data, view.Get(), replay);
+    };
+    setup_timer.Stop();
+    const auto frame = DrawHostFrame(*state, sampled, CaptureGeneration(*state));
+    if (!frame.completed && !frame.skipped) {
+        // A valid native back buffer is evidence of a present even when the
+        // plugin gate is busy and the old frame cannot fit the new buffer.
+        // Otherwise a late present from the retired chain steals this window.
+        if (native.source_swap_chain_owned) native.last_source_present = std::chrono::steady_clock::now();
+        // The shared frame path could not acquire the plugin gate. Replay
+        // only a complete frame belonging to this context and buffer size.
+        if (!state->completed_ui_frame || !state->plugins ||
+            state->graphics_retirement_requested.load(std::memory_order_acquire) ||
+            ImGui::GetCurrentContext() != state->imgui_context || !native.context) return;
         ImDrawData* const data = ImGui::GetDrawData();
         if (!HasOverlayDrawCommands(data)) return;
-        if (!CreateD3D11RenderTarget(*state) || Native(*state).render_target.Get() == nullptr) {
-            ReleaseD3D11RenderTarget(*state);
-            return;
-        }
+        if (!native.source_swap_chain_owned && !view.Update(native.device, native.source_swap_chain)) return;
         ID3D11Resource* resource{};
-        Native(*state).render_target.Get()->GetResource(&resource);
+        view.Get()->GetResource(&resource);
         ID3D11Texture2D* texture{};
         const HRESULT queried = resource->QueryInterface(IID_PPV_ARGS(&texture));
         resource->Release();
-        if (FAILED(queried)) {
-            ReleaseD3D11RenderTarget(*state);
-            return;
-        }
+        if (FAILED(queried)) return;
         D3D11_TEXTURE2D_DESC replay_target{};
         texture->GetDesc(&replay_target);
         texture->Release();
         if (data->DisplaySize.x * data->FramebufferScale.x != replay_target.Width ||
-            data->DisplaySize.y * data->FramebufferScale.y != replay_target.Height) {
-            ReleaseD3D11RenderTarget(*state);
-            return;
-        }
+            data->DisplaySize.y * data->FramebufferScale.y != replay_target.Height) return;
         // Glass callbacks and their deque payloads belong to this completed
         // ImGui frame. Captures still read the current game's backbuffer.
-        glass::RenderDrawData(Native(*state).context, data,
-            Native(*state).render_target.Get());
+        submit(data, true);
         state->last_ui_vertices.store(data->TotalVtxCount, std::memory_order_relaxed);
         state->submitted_frames.fetch_add(1, std::memory_order_relaxed);
-        ReleaseD3D11RenderTarget(*state);
-        Native(*state).last_source_present = std::chrono::steady_clock::now();
+        if (!native.source_swap_chain_owned) native.last_source_present = std::chrono::steady_clock::now();
         return;
     }
-    // Preparation can retire textures or rebuild the atlas used by the old
-    // draw data. It is no longer eligible for submission after this point.
-    state->completed_ui_frame = false;
-    if (sampled) {
-        state->performance.Record(EmbeddedPerformanceStage::RenderPrepareLockWait,
-            std::chrono::steady_clock::now() - prepare_lock_started);
-    }
-
-    setup_timer.Stop();
-    const auto frame = DrawHostFrame(*state, sampled, 0, false, true);
-    plugin_frame_lock.unlock();
-
     PerformanceTimer command_timer(
         state->performance, EmbeddedPerformanceStage::RenderCommands, sampled);
     if (Native(*state).context == nullptr) {
@@ -362,21 +367,18 @@ void RenderEmbedded(EmbeddedState& host, IDXGISwapChain* swap_chain, UINT flags)
     }
     ImDrawData* const draw_data = frame.draw_data;
     const bool draw = HasOverlayDrawCommands(draw_data);
-    // Even an empty UI frame needs a usable target before it can keep this
-    // chain selected; a failed GetBuffer must not renew its ownership timeout.
-    const bool usable = draw ? CreateD3D11RenderTarget(*state) && Native(*state).render_target.Get() != nullptr
-        : EmbeddedD3D11RenderTarget::Validate(Native(*state).device, Native(*state).source_swap_chain);
-    if (!usable) {
-        ReleaseD3D11RenderTarget(*state);
-        state->completed_ui_frame = false;
-        ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
-        return;
+    if (!native.source_swap_chain_owned) {
+        // Match the proxy's current logical buffer at submission time. An
+        // empty frame must still validate it before renewing the idle timeout.
+        const bool usable = draw ? view.Update(native.device, native.source_swap_chain)
+            : EmbeddedD3D11RenderTarget::Validate(native.device, native.source_swap_chain);
+        if (!usable) {
+            state->completed_ui_frame = false;
+            ReportEmbeddedGate(*state, "could not acquire the current D3D11 back buffer");
+            return;
+        }
     }
-    if (draw) {
-        glass::RenderDrawData(Native(*state).context, draw_data,
-            Native(*state).render_target.Get());
-    }
-    ReleaseD3D11RenderTarget(*state);
+    if (draw) submit(draw_data, false);
     state->completed_ui_frame = frame.completed;
     if (frame.completed) {
         state->last_ui_vertices.store(draw_data ? draw_data->TotalVtxCount : 0, std::memory_order_relaxed);
@@ -393,7 +395,7 @@ void RenderEmbedded(EmbeddedState& host, IDXGISwapChain* swap_chain, UINT flags)
 bool PrepareEmbeddedResize(EmbeddedState& host, IDXGISwapChain* swap_chain) {
     auto* const state = &host;
     std::scoped_lock lock(state->render_mutex);
-    if (Native(*state).source_swap_chain != swap_chain ||
+    if (!SameSource(*state, swap_chain) ||
         state->renderer.load() != RendererLifecycle::Ready) return false;
     state->completed_ui_frame = false;
     state->renderer = RendererLifecycle::ResizePending;
@@ -402,22 +404,26 @@ bool PrepareEmbeddedResize(EmbeddedState& host, IDXGISwapChain* swap_chain) {
     return true;
 }
 
-void CompleteEmbeddedResize(EmbeddedState& host, IDXGISwapChain* swap_chain) {
+void CompleteEmbeddedResize(EmbeddedState& host, IDXGISwapChain* swap_chain, HRESULT result) {
     auto* const state = &host;
     if (state == nullptr) return;
     std::scoped_lock lock(state->render_mutex);
-    if (Native(*state).source_swap_chain != swap_chain ||
+    if (!SameSource(*state, swap_chain) ||
         state->renderer.load() != RendererLifecycle::ResizePending) return;
-    // Recover the current buffer even when ResizeBuffers failed: DXGI retains
-    // the old buffers on failure, and the overlay must keep drawing on them.
-    if (CreateD3D11RenderTarget(*state)) {
+    const bool borrowed = !Native(*state).source_swap_chain_owned;
+    if (borrowed) {
+        // The provider owns the current logical buffer, even after a failed resize.
+        if (!CreateD3D11RenderTarget(*state)) {
+            static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
+            return;
+        }
         ReleaseD3D11RenderTarget(*state);
         Native(*state).last_source_present = std::chrono::steady_clock::now();
-        state->renderer = RendererLifecycle::Ready;
-        UpdateOutputArea(*state);
-    } else {
-        static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
     }
+    if (borrowed || SUCCEEDED(result)) UpdateOutputArea(*state);
+    // Both kinds of chain wait for the successful resize callback. DXGI
+    // retains the previous buffers on failure and no handoff is pending.
+    if (FAILED(result)) state->renderer = RendererLifecycle::Ready;
 }
 
 void HandlePresentResult(EmbeddedState& host, IDXGISwapChain* swap_chain, HRESULT result) {
@@ -425,19 +431,27 @@ void HandlePresentResult(EmbeddedState& host, IDXGISwapChain* swap_chain, HRESUL
     auto* const state = &host;
     if (state == nullptr) return;
     std::scoped_lock lock(state->render_mutex);
-    if (Native(*state).source_swap_chain == swap_chain) {
+    if (SameSource(*state, swap_chain)) {
         static_cast<void>(ReleaseGraphics(*state, RendererLifecycle::DeviceLost));
     }
 }
 
+bool Backend::IsCurrentSource(IDXGISwapChain* chain) const noexcept {
+    return SameSource(native_, chain);
+}
 void Backend::Render(EmbeddedState& state, IDXGISwapChain* chain, UINT flags, void*, std::uintptr_t) {
     RenderEmbedded(state, chain, flags);
 }
 bool Backend::BeforeResize(EmbeddedState& state, IDXGISwapChain* chain, UINT, IUnknown* const*, bool) {
     return PrepareEmbeddedResize(state, chain);
 }
-void Backend::AfterResize(EmbeddedState& state, IDXGISwapChain* chain, bool affected, HRESULT) {
-    if (affected) CompleteEmbeddedResize(state, chain);
+void Backend::AfterResize(EmbeddedState& state, IDXGISwapChain* chain, bool affected, HRESULT result) {
+    if (affected) CompleteEmbeddedResize(state, chain, result);
+}
+void Backend::FinishResizeEvidenceHandoff(EmbeddedState& state, IDXGISwapChain*, bool success) noexcept {
+    if (!success) return;
+    auto pending = RendererLifecycle::ResizePending;
+    state.renderer.compare_exchange_strong(pending, RendererLifecycle::Ready);
 }
 void Backend::HandlePresentResult(EmbeddedState& state, IDXGISwapChain* chain, HRESULT result) {
     dx11::HandlePresentResult(state, chain, result);
@@ -449,6 +463,22 @@ bool Backend::GraphicsActive(const EmbeddedState& state) const noexcept {
     return state.platform_ui_initialized || state.win32_initialized || native_.device != nullptr;
 }
 void Backend::NewFrame(EmbeddedState&) {
+    auto& io = ImGui::GetIO();
+    if (!io.Fonts->TexID) {
+        // Initialize ImGui's pipeline with its small default font. Keep the
+        // device-owned host view separate from plugin atlas generations.
+        ImFontAtlas bootstrap;
+        auto* const host = std::exchange(io.Fonts, &bootstrap);
+        const bool ready = ImGui_ImplDX11_CreateDeviceObjects();
+        io.Fonts = host;
+        if (!ready) return;
+        // An ImGui pipeline reset leaves our view valid on this device.
+        // ReleaseGraphics drops it before a device replacement.
+        if (native_.host_font_view)
+            host->SetTexID(reinterpret_cast<ImTextureID>(native_.host_font_view.Get()));
+        else if (!detail::UploadHostFontAtlas(*native_.device, *native_.context,
+                     *host, native_.host_font_view)) return;
+    }
     ImGui_ImplDX11_NewFrame();
 }
 void Backend::PrepareDrawData(EmbeddedState&, ImDrawData* data) {

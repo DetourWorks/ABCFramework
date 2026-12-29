@@ -1,4 +1,5 @@
 #include <abc/config.hpp>
+#include <abc/menu_keys.hpp>
 #include <abc/services_brand_config.hpp>
 
 #include <Windows.h>
@@ -26,7 +27,7 @@ std::string NarrowAscii(const std::wstring& value) {
     std::string output;
     output.reserve(value.size());
     for (const wchar_t character : value) {
-        output.push_back(static_cast<char>(character & 0x7f));
+        output.push_back(character <= 0x7f ? static_cast<char>(character) : '?');
     }
     return output;
 }
@@ -42,7 +43,7 @@ std::size_t ReadSize(
     }
     std::size_t value{};
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    return parsed.ec == std::errc{} ? value : fallback;
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : fallback;
 }
 
 bool ReadBool(
@@ -71,10 +72,7 @@ AnalyzerConfig AnalyzerConfig::Load(const std::filesystem::path& path) {
     result.platform_embedded = ReadBool(path, L"Platform", L"Embedded", true);
     result.platform_attach_to_process_window =
         ReadBool(path, L"Platform", L"AttachToProcessWindow", true);
-    result.platform_toggle_key = static_cast<unsigned>(
-        ReadSize(path, L"Platform", L"ToggleKey", VK_INSERT));
-    result.platform_hide_all_key = static_cast<unsigned>(
-        ReadSize(path, L"Platform", L"HideAllKey", VK_DELETE));
+    MenuKeyOverrides(path).Apply(result.platform_toggle_key, result.platform_hide_all_key);
     const std::string language =
         NarrowAscii(ReadWide(path, L"Platform", L"Language", L"auto"));
     const auto parsed_language = ParseLanguagePreference(language);

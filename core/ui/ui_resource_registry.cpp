@@ -74,6 +74,12 @@ bool ValidPersistentWindowState(const UiWindowPersistentState& state) noexcept {
         ValidWindowSize(state.width, state.height, state.constraints);
 }
 
+bool ValidFontSize(const UiFontRequest& request, const float host_scale) noexcept {
+    // ImGui truncates the scaled size to an int while registering the atlas source.
+    const float pixels = request.size_pixels * (request.scale * host_scale);
+    return pixels > 0.0F && static_cast<double>(pixels) <= (std::numeric_limits<int>::max)();
+}
+
 bool ValidFontRequest(const UiFontRequest& request) noexcept {
     return HasText(request.relative_path) && IsFinitePositive(request.size_pixels) &&
         IsFinitePositive(request.scale) && ValidGlyphRange(request.glyph_range);
@@ -105,24 +111,16 @@ void AppendText(std::string& key, const std::string_view value) {
     key.push_back(';');
 }
 
-std::uint64_t FingerprintBytes(
-    const std::vector<std::uint8_t>& bytes,
-    const std::uint64_t seed) noexcept {
-    std::uint64_t value = seed;
+std::array<std::uint64_t, 2> TextureFingerprints(const std::vector<std::uint8_t>& bytes) noexcept {
+    // Interleave the two independent accumulators without changing either key.
+    std::uint64_t forward = 1469598103934665603ULL;
+    std::uint64_t reverse = 0x9E3779B185EBCA87ULL;
+    auto back = bytes.end();
     for (const std::uint8_t byte : bytes) {
-        value ^= byte;
-        value *= 1099511628211ULL;
+        forward = (forward ^ byte) * 1099511628211ULL;
+        reverse = (reverse ^ *--back) * 0xC2B2AE3D27D4EB4FULL;
     }
-    return value;
-}
-
-std::uint64_t ReverseFingerprintBytes(const std::vector<std::uint8_t>& bytes) noexcept {
-    std::uint64_t value = 0x9E3779B185EBCA87ULL;
-    for (auto iterator = bytes.rbegin(); iterator != bytes.rend(); ++iterator) {
-        value ^= *iterator;
-        value *= 0xC2B2AE3D27D4EB4FULL;
-    }
-    return value;
+    return {forward, reverse};
 }
 
 struct TextureIdentity final {
@@ -137,13 +135,6 @@ struct TextureIdentity final {
     std::uint32_t width{};
     std::uint32_t height{};
 };
-
-TextureIdentity MakeTextureIdentity(const UiTextureRequest& request) {
-    return {request.relative_path, request.encoded_bytes.size(),
-        FingerprintBytes(request.encoded_bytes, 1469598103934665603ULL),
-        ReverseFingerprintBytes(request.encoded_bytes), request.flags,
-        request.format, request.width, request.height};
-}
 
 std::string StableWindowId(const PluginScope& scope, const std::string_view local_id) {
     std::string result;
@@ -195,6 +186,9 @@ bool SameTextureIdentity(
 
 }  // namespace
 
+PreparedUiTexture::PreparedUiTexture(UiTextureRequest request) noexcept
+    : request_(std::move(request)), fingerprints_(TextureFingerprints(request_.encoded_bytes)) {}
+
 class UiResourceRegistry::Impl final : public std::enable_shared_from_this<Impl> {
 public:
     Impl(const std::size_t staging_byte_budget, const UiResourceRegistryOptions options) noexcept
@@ -220,7 +214,34 @@ public:
         std::size_t staged_bytes{};
         std::size_t reserved_staging_bytes{};
         std::string key;
-        UiFontRequest font;
+        mutable UiFontRequest font;
+        mutable std::shared_ptr<const std::vector<std::uint8_t>> font_bytes;
+
+        // Called under the registry lock. Published snapshots retain their
+        // original bytes even if the worker replaces this face again.
+        void PinFontBytes() const {
+            if (!font.encoded_bytes.empty()) {
+                font_bytes = std::make_shared<const std::vector<std::uint8_t>>(
+                    std::move(font.encoded_bytes));
+            }
+        }
+
+        void PrepareFontBytes() noexcept {
+            font_bytes.reset();
+            try {
+                PinFontBytes();
+            } catch (const std::bad_alloc&) {
+                // Keep the original payload in the request. Only its shared
+                // control block needs to wait until the first snapshot.
+            }
+        }
+
+        UiFontRequest CopyFontRequest() const {
+            UiFontRequest result = font;
+            if (font_bytes) result.encoded_bytes = *font_bytes;
+            return result;
+        }
+
         TextureIdentity texture_identity;
         UiTextureRequest texture;
         std::uint32_t texture_width{};
@@ -261,6 +282,7 @@ public:
         resource.staged_bytes = 0;
         resource.reserved_staging_bytes = 0;
         if (resource.kind == UiResourceKind::Font) {
+            resource.font_bytes.reset();
             std::vector<std::uint8_t>{}.swap(resource.font.encoded_bytes);
         } else if (resource.kind == UiResourceKind::Texture) {
             std::vector<std::uint8_t>{}.swap(resource.texture.encoded_bytes);
@@ -354,6 +376,8 @@ public:
                 resource->second.font.size_pixels * effective_scale;
             snapshot.font_scale = effective_scale;
             snapshot.font_glyph_range = resource->second.font.glyph_range;
+            resource->second.PinFontBytes();
+            snapshot.font_bytes = resource->second.font_bytes;
         } else if (resource->second.kind == UiResourceKind::Texture) {
             snapshot.texture_format = resource->second.texture.format;
             snapshot.texture_width = resource->second.texture_width != 0
@@ -441,6 +465,22 @@ public:
         static_cast<void>(RemoveLeaseLocked(handle));
     }
 
+    void ReleaseResourceReferenceLocked(const std::uint64_t resource_id) noexcept {
+        const auto resource = resources.find(resource_id);
+        if (resource != resources.end()) {
+            if (resource->second.references != 0) --resource->second.references;
+            if (resource->second.references == 0) {
+                if (resource->second.kind == UiResourceKind::Font) {
+                    fonts.erase(resource->second.key);
+                } else {
+                    textures.erase(resource->second.key);
+                }
+                ReleaseResourceStagingLocked(resource->second);
+                resources.erase(resource);
+            }
+        }
+    }
+
     [[nodiscard]] bool RemoveLeaseLocked(const std::uint64_t handle) noexcept {
         const auto found = leases.find(handle);
         if (found == leases.end()) return false;
@@ -450,19 +490,7 @@ public:
             const auto window = windows.find(lease.window.stable_id);
             if (window != windows.end() && window->second == handle) windows.erase(window);
         } else {
-            const auto resource = resources.find(lease.resource_id);
-            if (resource != resources.end()) {
-                if (resource->second.references != 0) --resource->second.references;
-                if (resource->second.references == 0) {
-                    if (resource->second.kind == UiResourceKind::Font) {
-                        fonts.erase(resource->second.key);
-                    } else {
-                        textures.erase(resource->second.key);
-                    }
-                    ReleaseResourceStagingLocked(resource->second);
-                    resources.erase(resource);
-                }
-            }
+            ReleaseResourceReferenceLocked(lease.resource_id);
         }
         leases.erase(found);
         if (is_window) {
@@ -497,13 +525,11 @@ public:
         UiWindowPersistentState state{
             stable_id, request.default_open, request.initial_width, request.initial_height,
             request.constraints};
+        bool seed_preferences{};
         if (request.persist_settings) {
             const auto persisted = persistent_windows.find(stable_id);
-            if (persisted == persistent_windows.end()) {
-                persistent_windows.emplace(stable_id, state);
-            } else {
-                state = persisted->second;
-            }
+            seed_preferences = persisted == persistent_windows.end();
+            if (!seed_preferences) state = persisted->second;
         }
 
         const std::uint64_t handle = next_handle++;
@@ -516,19 +542,24 @@ public:
             request.persist_settings, request.default_open, state.open,
             state.width, state.height, state.constraints};
         leases.emplace(handle, std::move(lease));
-        windows.emplace(stable_id, handle);
-
+        const auto rollback = [&] {
+            // A stopping generation must not choose defaults for the next one.
+            if (seed_preferences) persistent_windows.erase(stable_id);
+            static_cast<void>(RemoveLeaseLocked(handle));
+        };
         std::uint64_t token{};
         try {
+            windows.emplace(stable_id, handle);
+            if (seed_preferences) persistent_windows.emplace(stable_id, std::move(state));
             token = RegisterLedgerLocked(
                 scope, PluginResourceKind::Window, "ui.window:" + request.id, handle);
         } catch (...) {
-            static_cast<void>(RemoveLeaseLocked(handle));
+            rollback();
             throw;
         }
         const auto registered = leases.find(handle);
         if (token == 0 || registered == leases.end()) {
-            static_cast<void>(RemoveLeaseLocked(handle));
+            rollback();
             return {};
         }
         registered->second.ledger_token = token;
@@ -548,6 +579,10 @@ public:
         const std::size_t payload_bytes = request.encoded_bytes.size();
 
         std::scoped_lock lock(mutex);
+        if (!ValidFontSize(request, host_font_scale)) {
+            ReleaseUnboundStagingLocked(reservation);
+            return {};
+        }
         std::uint64_t resource_id{};
         if (const auto found = fonts.find(key); found != fonts.end()) {
             resource_id = found->second;
@@ -566,10 +601,11 @@ public:
                 return {};
             }
             if (!reservation) resource.staged_bytes = payload_bytes;
-            resource.font = std::move(request);
             resource_id = next_resource_id++;
             bool resource_inserted{};
             try {
+                resource.font = std::move(request);
+                resource.PrepareFontBytes();
                 resource_inserted = resources.emplace(resource_id, std::move(resource)).second;
                 if (!resource_inserted || !fonts.emplace(key, resource_id).second) {
                     if (resource_inserted) {
@@ -595,42 +631,55 @@ public:
             }
         }
 
-        const std::uint64_t handle = next_handle++;
-        Lease lease;
-        lease.kind = UiResourceKind::Font;
-        lease.scope = scope;
-        lease.owner = scope->Owner();
-        lease.generation = scope->Generation();
-        lease.resource_id = resource_id;
-        leases.emplace(handle, std::move(lease));
+        return RegisterResourceLeaseLocked(scope, UiResourceKind::Font, resource_id);
+    }
 
-        std::uint64_t token{};
+    [[nodiscard]] UiResourceHandle RegisterResourceLeaseLocked(
+        const std::shared_ptr<PluginScope>& scope, const UiResourceKind kind,
+        const std::uint64_t resource_id) {
+        // RequestFont and RequestTexture already own one reference, even when
+        // copying the owner or allocating the lease itself fails.
+        const std::uint64_t handle = next_handle++;
         try {
-            token = RegisterLedgerLocked(scope, PluginResourceKind::Font, "ui.font", handle);
+            Lease lease;
+            lease.kind = kind;
+            lease.scope = scope;
+            lease.owner = scope->Owner();
+            lease.generation = scope->Generation();
+            lease.resource_id = resource_id;
+            const auto registered = leases.emplace(handle, std::move(lease)).first;
+            const bool font = kind == UiResourceKind::Font;
+            const auto token = RegisterLedgerLocked(scope,
+                font ? PluginResourceKind::Font : PluginResourceKind::Texture,
+                font ? "ui.font" : "ui.texture", handle);
+            if (token == 0) {
+                leases.erase(registered);
+                ReleaseResourceReferenceLocked(resource_id);
+                return {};
+            }
+            registered->second.ledger_token = token;
         } catch (...) {
-            static_cast<void>(RemoveLeaseLocked(handle));
+            leases.erase(handle);
+            ReleaseResourceReferenceLocked(resource_id);
             throw;
         }
-        const auto registered = leases.find(handle);
-        if (token == 0 || registered == leases.end()) {
-            static_cast<void>(RemoveLeaseLocked(handle));
-            return {};
-        }
-        registered->second.ledger_token = token;
         resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return {handle};
     }
 
     [[nodiscard]] UiResourceHandle RequestTexture(
         const std::shared_ptr<PluginScope>& scope, UiTextureRequest request,
-        const UiResourceStagingReservation reservation) {
+        const UiResourceStagingReservation reservation,
+        const std::array<std::uint64_t, 2>* prepared = nullptr) {
         if (!scope || !ValidTextureRequest(request, options.allow_shared_gpu_textures)) {
             std::scoped_lock lock(mutex);
             ReleaseUnboundStagingLocked(reservation);
             return {};
         }
-        const TextureIdentity identity = MakeTextureIdentity(request);
+        const auto fingerprints = prepared ? *prepared : TextureFingerprints(request.encoded_bytes);
         const std::size_t payload_bytes = request.encoded_bytes.size();
+        const TextureIdentity identity{request.relative_path, payload_bytes, fingerprints[0],
+            fingerprints[1], request.flags, request.format, request.width, request.height};
 
         std::scoped_lock lock(mutex);
         std::uint64_t resource_id{};
@@ -692,30 +741,28 @@ public:
             }
         }
 
-        const std::uint64_t handle = next_handle++;
-        Lease lease;
-        lease.kind = UiResourceKind::Texture;
-        lease.scope = scope;
-        lease.owner = scope->Owner();
-        lease.generation = scope->Generation();
-        lease.resource_id = resource_id;
-        leases.emplace(handle, std::move(lease));
+        return RegisterResourceLeaseLocked(scope, UiResourceKind::Texture, resource_id);
+    }
 
-        std::uint64_t token{};
-        try {
-            token = RegisterLedgerLocked(scope, PluginResourceKind::Texture, "ui.texture", handle);
-        } catch (...) {
-            static_cast<void>(RemoveLeaseLocked(handle));
-            throw;
+    template <typename Edit>
+    bool EditWindowLocked(WindowData& window, Edit edit) noexcept {
+        if (window.persist_settings) {
+            auto saved = persistent_windows.find(window.stable_id);
+            if (saved == persistent_windows.end()) {
+                // A replacement layout may predate this live window. Keep the
+                // import exact until the next user edit, then save all fields.
+                try {
+                    saved = persistent_windows.emplace(window.stable_id, UiWindowPersistentState{
+                        window.stable_id, window.open, window.width, window.height,
+                        window.constraints}).first;
+                } catch (...) {
+                    return false;
+                }
+            }
+            edit(saved->second);
         }
-        const auto registered = leases.find(handle);
-        if (token == 0 || registered == leases.end()) {
-            static_cast<void>(RemoveLeaseLocked(handle));
-            return {};
-        }
-        registered->second.ledger_token = token;
-        resource_mutation_generation.fetch_add(1, std::memory_order_release);
-        return {handle};
+        edit(window);
+        return true;
     }
 
     [[nodiscard]] bool SetWindowOpen(
@@ -727,11 +774,7 @@ public:
             !MatchesScope(lease->second, scope)) {
             return false;
         }
-        lease->second.window.open = open;
-        if (lease->second.window.persist_settings) {
-            const auto persistent = persistent_windows.find(lease->second.window.stable_id);
-            if (persistent != persistent_windows.end()) persistent->second.open = open;
-        }
+        if (!EditWindowLocked(lease->second.window, [open](auto& w) { w.open = open; })) return false;
         window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -754,49 +797,53 @@ public:
         const std::shared_ptr<PluginScope>& scope, const bool open) noexcept {
         if (!scope) return false;
         std::scoped_lock lock(mutex);
-        Lease* first{};
+        const Lease* first{};
         std::uint64_t first_handle{(std::numeric_limits<std::uint64_t>::max)()};
-        bool found{};
-        bool any_open{};
-        for (auto& [handle, lease] : leases) {
+        bool has_default{};
+        bool missing_preferences{};
+        for (const auto& [handle, lease] : leases) {
             if (lease.kind != UiResourceKind::Window || !MatchesScope(lease, scope)) continue;
-            found = true;
-            any_open = any_open || lease.window.open;
-            if (handle < first_handle) {
+            const auto& window = lease.window;
+            if (open && window.open) return true;
+            has_default = has_default || window.default_open;
+            if (window.persist_settings && !persistent_windows.contains(window.stable_id)) {
+                missing_preferences = true;
+            }
+            if (!first || handle < first_handle) {
                 first = &lease;
                 first_handle = handle;
             }
         }
-        if (!found) return false;
-
-        const auto set_open = [&](WindowData& window, const bool value) {
-            window.open = value;
-            if (!window.persist_settings) return;
-            const auto persistent = persistent_windows.find(window.stable_id);
-            if (persistent != persistent_windows.end()) persistent->second.open = value;
+        if (!first) return false;
+        const auto affected = [&](const Lease& lease) {
+            return lease.kind == UiResourceKind::Window && MatchesScope(lease, scope) &&
+                (!open || (has_default ? lease.window.default_open : &lease == first));
         };
-        if (!open) {
-            for (auto& [handle, lease] : leases) {
-                static_cast<void>(handle);
-                if (lease.kind == UiResourceKind::Window && MatchesScope(lease, scope)) {
-                    set_open(lease.window, false);
-                }
-            }
-            window_visibility_generation.fetch_add(1, std::memory_order_release);
-            return true;
-        }
-        if (any_open) return true;
 
-        bool opened_default{};
-        for (auto& [handle, lease] : leases) {
-            static_cast<void>(handle);
-            if (lease.kind == UiResourceKind::Window && MatchesScope(lease, scope) &&
-                lease.window.default_open) {
-                set_open(lease.window, true);
-                opened_default = true;
+        // A layout imported from an earlier version can omit live windows.
+        // Allocate all missing records before changing any member of the group.
+        if (missing_preferences) {
+            try {
+                decltype(persistent_windows) additions;
+                for (const auto& [handle, lease] : leases) {
+                    const auto& window = lease.window;
+                    if (!affected(lease) || !window.persist_settings ||
+                        persistent_windows.contains(window.stable_id)) continue;
+                    additions.emplace(window.stable_id, UiWindowPersistentState{
+                        window.stable_id, window.open, window.width, window.height,
+                        window.constraints});
+                }
+                persistent_windows.merge(additions);
+            } catch (...) {
+                return false;
             }
         }
-        if (!opened_default && first != nullptr) set_open(first->window, true);
+        for (auto& [handle, lease] : leases) {
+            if (!affected(lease)) continue;
+            auto& window = lease.window;
+            window.open = open;
+            if (window.persist_settings) persistent_windows.find(window.stable_id)->second.open = open;
+        }
         window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -809,11 +856,8 @@ public:
             !MatchesScope(lease->second, scope)) {
             return false;
         }
-        lease->second.window.open = !lease->second.window.open;
-        if (lease->second.window.persist_settings) {
-            const auto persistent = persistent_windows.find(lease->second.window.stable_id);
-            if (persistent != persistent_windows.end()) persistent->second.open = lease->second.window.open;
-        }
+        const bool open = !lease->second.window.open;
+        if (!EditWindowLocked(lease->second.window, [open](auto& w) { w.open = open; })) return false;
         window_visibility_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -837,12 +881,8 @@ public:
             !ValidWindowSize(lease->second.window.width, lease->second.window.height, constraints)) {
             return false;
         }
-        lease->second.window.constraints = constraints;
-        if (lease->second.window.persist_settings) {
-            const auto persistent = persistent_windows.find(lease->second.window.stable_id);
-            if (persistent != persistent_windows.end()) persistent->second.constraints = constraints;
-        }
-        return true;
+        return EditWindowLocked(lease->second.window,
+            [constraints](auto& w) { w.constraints = constraints; });
     }
 
     [[nodiscard]] bool SetWindowSize(
@@ -855,16 +895,10 @@ public:
             !ValidWindowSize(width, height, lease->second.window.constraints)) {
             return false;
         }
-        lease->second.window.width = width;
-        lease->second.window.height = height;
-        if (lease->second.window.persist_settings) {
-            const auto persistent = persistent_windows.find(lease->second.window.stable_id);
-            if (persistent != persistent_windows.end()) {
-                persistent->second.width = width;
-                persistent->second.height = height;
-            }
-        }
-        return true;
+        return EditWindowLocked(lease->second.window, [width, height](auto& w) {
+            w.width = width;
+            w.height = height;
+        });
     }
 
     [[nodiscard]] std::optional<UiWindowSnapshot> WindowState(
@@ -929,7 +963,8 @@ public:
         const UiFontRequest& request = resource->second.font;
         const float effective_scale = request.scale * host_font_scale;
         return UiFontSnapshot{
-            *snapshot, request, request.size_pixels * effective_scale, effective_scale};
+            *snapshot, resource->second.CopyFontRequest(),
+            request.size_pixels * effective_scale, effective_scale};
     }
 
     [[nodiscard]] std::optional<UiTextureSnapshot> TextureState(
@@ -961,7 +996,7 @@ public:
         }
         const auto resource = resources.find(lease->second.resource_id);
         return resource == resources.end() ? std::nullopt
-            : std::optional<UiFontRequest>{resource->second.font};
+            : std::optional<UiFontRequest>{resource->second.CopyFontRequest()};
     }
 
     [[nodiscard]] std::optional<UiTextureRequest> TextureRequest(
@@ -992,10 +1027,12 @@ public:
             resource->second.state == UiResourceState::Revoked) {
             return false;
         }
-        if (!CommitResourceStagingLocked(resource->second, encoded_bytes.size())) return false;
-        resource->second.font.encoded_bytes = std::move(encoded_bytes);
-        resource->second.state = UiResourceState::Queued;
-        resource->second.device_generation = 0;
+        auto& face = resource->second;
+        if (!CommitResourceStagingLocked(face, encoded_bytes.size())) return false;
+        face.font.encoded_bytes = std::move(encoded_bytes);
+        face.PrepareFontBytes();
+        face.state = UiResourceState::Queued;
+        face.device_generation = 0;
         resource_mutation_generation.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -1247,6 +1284,11 @@ UiResourceHandle UiResourceRegistry::RequestTexture(
     return impl_->RequestTexture(scope, std::move(request), reservation);
 }
 
+UiResourceHandle UiResourceRegistry::RequestPreparedTexture(
+    const std::shared_ptr<PluginScope>& scope, PreparedUiTexture texture) {
+    return impl_->RequestTexture(scope, std::move(texture.request_), {}, &texture.fingerprints_);
+}
+
 std::optional<UiFontSnapshot> UiResourceRegistry::FontState(
     const std::shared_ptr<PluginScope>& scope, const UiResourceHandle handle) const {
     return impl_->FontState(scope, handle);
@@ -1340,7 +1382,7 @@ bool UiResourceRegistry::SetHostFontScale(const float scale) noexcept {
     for (const auto& [id, resource] : impl_->resources) {
         static_cast<void>(id);
         if (resource.kind == UiResourceKind::Font && resource.state != UiResourceState::Revoked &&
-            !IsFinitePositive(resource.font.scale * scale)) {
+            !ValidFontSize(resource.font, scale)) {
             return false;
         }
     }

@@ -2,6 +2,7 @@
 #include <abc/render/embedded_host.hpp>
 #include <abc/render/embedded_ime.hpp>
 #include <abc/liquid_glass.hpp>
+#include <abc/render_glass_internal.hpp>
 
 #include <backends/imgui_impl_dx12.h>
 #include <imgui.h>
@@ -66,15 +67,6 @@ constexpr UINT kPixelProbeWidth = 32;
 constexpr UINT kPixelProbeHeight = 32;
 constexpr UINT64 kMaximumPixelProbeBytes = 1024ULL * 1024ULL;
 constexpr std::uint32_t kPixelProbeRetryFrames = 30;
-
-std::uint64_t CaptureGeneration(const EmbeddedState& state) noexcept {
-    if (!state.diagnostics.capture_generation) return 0;
-    try {
-        return state.diagnostics.capture_generation();
-    } catch (...) {
-        return 0;
-    }
-}
 
 void NotifyPixelProbe(
     const EmbeddedState& state,
@@ -352,12 +344,11 @@ void SelectPendingResizeQueue(
     if (!validate_present_queues || present_queues == nullptr) {
         GetState(state).pending_resize_queue = AcquirePresentationQueue(
             GetState(state).source_swap_chain, kEmbeddedCreationQueue);
-        // Late attachment has no factory callback to record the creation
-        // queue. A plain ResizeBuffers preserves that queue, unlike
-        // ResizeBuffers1 which supplies its own validated queue set.
-        if (!GetState(state).pending_resize_queue &&
-            GetState(state).preserve_queue_on_plain_resize && GetState(state).render_queue) {
-            GetState(state).pending_resize_queue = GetState(state).render_queue;
+        // ResizeBuffers1 assigns queues only to its replacement buffers.
+        // A later plain resize returns to the creation queue. Late attachment
+        // can opt into preserving the initial queue when no factory binding exists.
+        if (!GetState(state).pending_resize_queue && GetState(state).initial_render_queue) {
+            GetState(state).pending_resize_queue = GetState(state).initial_render_queue.Get();
             GetState(state).pending_resize_queue->AddRef();
         }
         return;
@@ -428,7 +419,7 @@ bool ReconfigureFramesAfterResize(
     const DXGI_SWAP_CHAIN_DESC& description,
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue) {
     const bool format_changed = description.BufferDesc.Format != GetState(state).render_target_format;
-    const bool frame_layout_changed = description.BufferCount != GetState(state).frames.size() || format_changed;
+    const bool frame_layout_changed = description.BufferCount != GetState(state).targets.size() || format_changed;
     const bool queue_changed = !SameComObject(queue.Get(), GetState(state).render_queue);
     if (!frame_layout_changed && !queue_changed) return true;
     // The caller holds the plugin lock for this entire device handoff.
@@ -456,7 +447,8 @@ bool ReconfigureFramesAfterResize(
         if (description.BufferCount == 0 || FAILED(GetState(state).device->CreateDescriptorHeap(
                 &heap_description, IID_PPV_ARGS(&GetState(state).render_target_heap)))) return false;
 
-        GetState(state).frames.resize(description.BufferCount);
+        GetState(state).targets.resize(description.BufferCount);
+        GetState(state).frames.resize(description.BufferCount + 1);
         for (auto& frame : GetState(state).frames) {
             if (FAILED(GetState(state).device->CreateCommandAllocator(
                     D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)))) return false;
@@ -488,23 +480,23 @@ bool BindD3D12BackBuffers(EmbeddedState& state) {
     // D3D12 descriptors do not own resources. Only the local GetBuffer
     // references must be released before another overlay can resize.
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers;
-    if (GetState(state).frames.size() > buffers.size()) return false;
+    if (GetState(state).targets.size() > buffers.size()) return false;
     const UINT64 epoch = ++GetState(state).back_buffer_epoch;
     auto render_target = GetState(state).render_target_heap->GetCPUDescriptorHandleForHeapStart();
     const UINT increment = GetState(state).device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    for (UINT index = 0; index < GetState(state).frames.size(); ++index) {
+    for (UINT index = 0; index < GetState(state).targets.size(); ++index) {
         auto& buffer = buffers[index];
         if (FAILED(GetState(state).source_swap_chain->GetBuffer(index, IID_PPV_ARGS(&buffer))) ||
             FAILED(buffer->SetPrivateData(kBackBufferEpoch, sizeof(epoch), &epoch))) return false;
         const auto bound = BufferQueue(state, buffer.Get());
-        GetState(state).frames[index].queue_confirmed = SameComObject(bound.Get(), GetState(state).render_queue);
-        GetState(state).frames[index].render_target = render_target;
+        GetState(state).targets[index].queue_confirmed = SameComObject(bound.Get(), GetState(state).render_queue);
+        GetState(state).targets[index].render_target = render_target;
         GetState(state).device->CreateRenderTargetView(buffer.Get(), nullptr, render_target);
         render_target.ptr += increment;
     }
     if (GetState(state).frame_aux) static_cast<void>(GetState(state).frame_aux->Initialize(GetState(state).device, GetState(state).render_queue,
-        GetState(state).source_swap_chain, std::span(buffers).first(GetState(state).frames.size()),
+        GetState(state).source_swap_chain, std::span(buffers).first(GetState(state).targets.size()),
         GetState(state).render_target_format, epoch));
     GetState(state).back_buffers_pending = false;
     GetState(state).initial_swap_chain_attach = false;
@@ -688,7 +680,10 @@ bool Initialize(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         return false;
     }
 
-    GetState(state).frames.resize(description.BufferCount);
+    // After the host signals its own frame fence, our overlay for that buffer
+    // can still be in flight. Give command recording and ImGui one spare slot.
+    GetState(state).targets.resize(description.BufferCount);
+    GetState(state).frames.resize(description.BufferCount + 1);
     for (auto& frame : GetState(state).frames) {
         if (FAILED(device->CreateCommandAllocator(
                 D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)))) {
@@ -738,6 +733,9 @@ bool Initialize(EmbeddedState& state, IDXGISwapChain* swap_chain) {
         return false;
     }
     GetState(state).render_queue = queue;
+    if (GetState(state).preserve_queue_on_plain_resize) {
+        GetState(state).initial_render_queue = queue;
+    }
     GetState(state).render_target_format = description.BufferDesc.Format;
     GetState(state).initialized = true;
     state.render_api = EmbeddedRenderApi::D3D12;
@@ -815,9 +813,14 @@ bool BeginFrame(EmbeddedState& state, IDXGISwapChain* swap_chain, ID3D12CommandQ
             RearmSmokeProbeAfterResize(GetState(state).pixel_probe.policy);
         }
     }
-    if (index >= GetState(state).frames.size()) return false;
-    frame.context = &GetState(state).frames[index];
-    if (!frame.context->queue_confirmed) {
+    auto& device = GetState(state);
+    if (index >= device.targets.size()) return false;
+    auto& target = device.targets[index];
+    frame.render_target = target.render_target;
+    // Flip order is independent of submission order. A cancelled draw uses
+    // no slot, while every submitted frame keeps its allocator until fenced.
+    frame.context = &device.frames[(device.next_fence_value - 1) % device.frames.size()];
+    if (!target.queue_confirmed) {
         // A missed ResizeBuffers1 may supply a different queue per index.
         auto writer = BufferQueue(state, frame.back_buffer.Get());
         if (!writer) {
@@ -832,7 +835,7 @@ bool BeginFrame(EmbeddedState& state, IDXGISwapChain* swap_chain, ID3D12CommandQ
             SuspendForMissingQueue(state, "Mixed presentation queues on replacement buffers");
             return false;
         }
-        frame.context->queue_confirmed = true;
+        target.queue_confirmed = true;
     }
     if (submission && !SameComObject(submission, GetState(state).render_queue)) return false;
     if (state.renderer.load() == RendererLifecycle::WaitingForQueue) {
@@ -863,7 +866,7 @@ bool BeginFrame(EmbeddedState& state, IDXGISwapChain* swap_chain, ID3D12CommandQ
 }
 
 bool Submit(EmbeddedState& state, const Frame& current,
-    std::optional<UINT> submission_present, bool sampled) {
+    std::optional<UINT> submission_present, bool sampled, bool replay) {
     auto& frame = *current.context;
     PerformanceTimer command_timer(
         state.performance, EmbeddedPerformanceStage::RenderCommands, sampled);
@@ -885,12 +888,17 @@ bool Submit(EmbeddedState& state, const Frame& current,
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         GetState(state).command_list->ResourceBarrier(1, &to_render_target);
     }
-    GetState(state).command_list->OMSetRenderTargets(1, &frame.render_target, FALSE, nullptr);
+    GetState(state).command_list->OMSetRenderTargets(1, &current.render_target, FALSE, nullptr);
     ID3D12DescriptorHeap* heaps[]{GetState(state).shader_heap};
     GetState(state).command_list->SetDescriptorHeaps(1, heaps);
     abc::glass::BeginD3D12Frame(GetState(state).command_list, current.back_buffer.Get(),
-        frame.render_target, GetState(state).shader_heap);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), GetState(state).command_list);
+        current.render_target, GetState(state).shader_heap);
+    {
+        abc::glass::detail::DrawCallbackScope callbacks;
+        if (auto* data = ImGui::GetDrawData(); data && callbacks.Prepare(*data, replay)) {
+            ImGui_ImplDX12_RenderDrawData(data, GetState(state).command_list);
+        }
+    }
     if (current.probing) {
         auto to_copy = Transition(
             current.back_buffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1002,6 +1010,7 @@ void ReleaseDevice(RenderState& device) {
     }
     for (auto& frame : device.frames) Release(frame.allocator);
     device.frames.clear();
+    device.targets.clear();
     Release(device.fence);
     Release(device.command_list);
     Release(device.shader_heap);
@@ -1020,6 +1029,7 @@ void ReleaseSwapChain(EmbeddedState& state) {
     GetState(state).last_present_count.reset();
     GetState(state).submitted_present_count.reset();
     ClearPendingResizeQueue(state);
+    GetState(state).initial_render_queue.Reset();
     Release(GetState(state).render_queue);
     Release(GetState(state).swap_chain);
 }

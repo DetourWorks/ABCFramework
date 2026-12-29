@@ -1,4 +1,5 @@
 #include <abc/brand_config.hpp>
+#include <abc/path_utf8.hpp>
 #include "abc/safe_zip.hpp"
 
 #include "abc/plugin_package.hpp"
@@ -77,14 +78,14 @@ SafeZipResult ExtractZip(const std::filesystem::path& zip_file,
     std::error_code size_error;
     const auto archive_size = std::filesystem::file_size(zip_file, size_error);
     if (size_error) {
-        return Fail(SafeZipError::SourceUnavailable, "cannot inspect archive: " + zip_file.string());
+        return Fail(SafeZipError::SourceUnavailable, "cannot inspect archive: " + PathToUtf8(zip_file));
     }
     if (archive_size > kMaximumZipArchiveBytes) {
         return Fail(SafeZipError::LimitExceeded, "archive exceeds compressed size limit");
     }
     std::vector<unsigned char> archive;
     if (!ReadFile(zip_file, archive)) {
-        return Fail(SafeZipError::SourceUnavailable, "cannot read archive: " + zip_file.string());
+        return Fail(SafeZipError::SourceUnavailable, "cannot read archive: " + PathToUtf8(zip_file));
     }
 
     mz_zip_archive zip;

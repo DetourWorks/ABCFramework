@@ -4,6 +4,7 @@
 #include <array>
 #include <iterator>
 #include <span>
+#include <vector>
 ABC_NAMESPACE_BEGIN
 namespace glass::detail {
 extern const std::span<const BYTE> full_screen_vs;
@@ -11,6 +12,33 @@ extern const std::span<const BYTE> surface_vs;
 extern const std::span<const BYTE> downsample_ps;
 extern const std::span<const BYTE> blur_ps;
 extern const std::span<const BYTE> surface_ps;
+
+// Keep exceptions from third-party draw callbacks inside the backend's
+// submission loop so ImGui still restores the device and its render state.
+class DrawCallbackScope final {
+public:
+    DrawCallbackScope() = default;
+    DrawCallbackScope(const DrawCallbackScope&) = delete;
+    DrawCallbackScope& operator=(const DrawCallbackScope&) = delete;
+    ~DrawCallbackScope();
+    [[nodiscard]] bool Prepare(ImDrawData& data, bool replay) noexcept;
+    [[nodiscard]] bool HasExternal() const noexcept { return !entries_.empty(); }
+    [[nodiscard]] bool HasMaterials() const noexcept { return has_materials_; }
+
+private:
+    struct Entry {
+        ImDrawCmd* command;
+        ImDrawCallback callback;
+        void* user;
+
+        void Restore() const noexcept {
+            command->UserCallback = callback;
+            command->UserCallbackData = user;
+        }
+    };
+    std::vector<Entry> entries_;
+    bool has_materials_{};
+};
 
 struct alignas(16) PassConstants final {
     float texel[4]{};

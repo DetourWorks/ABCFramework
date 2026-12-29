@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 ABC_NAMESPACE_BEGIN
 // Input adapters normalize platform-specific scan codes before publishing them
@@ -146,8 +147,8 @@ struct InputSnapshot final {
     [[nodiscard]] bool WasReleased(InputControl control) const noexcept;
 };
 
-// This is the host-normalized state for one input ingress. Pressed and released
-// edges are derived by comparing it with the preceding InputSnapshot.
+// Normalized state at input ingress. Message-based hosts can also report
+// presses completed between two samples, including their original modifiers.
 struct InputFrameState final {
     std::uint64_t timestamp_milliseconds{};
     InputModifierMask modifiers{};
@@ -159,6 +160,9 @@ struct InputFrameState final {
     std::array<bool, kInputKeyCount> keys{};
     std::array<bool, kInputMouseButtonCount> mouse_buttons{};
     bool window_focused{true};
+    // A zero mask is a plain press. An empty optional means no down event.
+    std::array<std::optional<std::uint8_t>, kInputKeyCount> key_presses{};
+    std::array<std::optional<std::uint8_t>, kInputMouseButtonCount> mouse_presses{};
 };
 
 // UI data is only an ingress-time routing decision. It is intentionally absent
@@ -384,6 +388,9 @@ struct UiWindowRequest final {
     bool default_open{true};
 };
 
+// Internal begin_window request. Consume before passing flags to ImGui.
+inline constexpr std::uint32_t kPresentHostWindow = 1U << 30U;
+
 struct UiWindowPersistentState final {
     std::string stable_id;
     bool open{true};
@@ -442,6 +449,21 @@ struct UiTextureRequest final {
     std::shared_ptr<void> shared_d3d12_handle;
 };
 
+// An internal transfer from the image worker. The cache keys travel with
+// the bytes they were computed from. Only the registry can consume them.
+class PreparedUiTexture final {
+public:
+    explicit PreparedUiTexture(UiTextureRequest request) noexcept;
+    PreparedUiTexture(PreparedUiTexture&&) noexcept = default;
+    PreparedUiTexture& operator=(PreparedUiTexture&&) noexcept = default;
+
+private:
+    friend class IPluginUiResourceRegistry;
+    friend class UiResourceRegistry;
+    UiTextureRequest request_;
+    std::array<std::uint64_t, 2> fingerprints_;
+};
+
 struct UiResourceSnapshot final {
     UiResourceHandle handle;
     // Canonical logical resource identity shared by duplicate font/texture
@@ -461,6 +483,8 @@ struct UiResourceSnapshot final {
     UiTextureFormat texture_format{UiTextureFormat::Auto};
     std::uint32_t texture_width{};
     std::uint32_t texture_height{};
+    // Pin immutable input for the raster worker without copying a font on Render.
+    std::shared_ptr<const std::vector<std::uint8_t>> font_bytes;
 };
 
 struct UiFontSnapshot final {
@@ -522,6 +546,10 @@ public:
     [[nodiscard]] virtual UiResourceHandle RequestTexture(
         const std::shared_ptr<PluginScope>& scope, UiTextureRequest request,
         UiResourceStagingReservation reservation = {}) = 0;
+    [[nodiscard]] virtual UiResourceHandle RequestPreparedTexture(
+        const std::shared_ptr<PluginScope>& scope, PreparedUiTexture texture) {
+        return RequestTexture(scope, std::move(texture.request_));
+    }
     [[nodiscard]] virtual std::optional<UiFontSnapshot> FontState(
         const std::shared_ptr<PluginScope>& scope, UiResourceHandle handle) const = 0;
     [[nodiscard]] virtual std::optional<UiTextureSnapshot> TextureState(
@@ -703,6 +731,10 @@ public:
         IPluginUiResourceRegistry& registry, const std::shared_ptr<PluginScope>& scope,
         UiResourceHandle handle) noexcept = 0;
 
+    // Commit the complete font set together, after every live handle has been
+    // prepared. A backend can defer the upload until old frames are retired.
+    virtual void CommitFontAtlas(IPluginUiResourceRegistry&) noexcept {}
+
     // Queued textures have already been decoded to RGBA8 by a Worker. The
     // render bridge records the bounded GPU upload before plugin Draw starts,
     // which lets plugins observe a Ready state without having to issue a
@@ -716,6 +748,8 @@ public:
     virtual void CollectGarbage(IPluginUiResourceRegistry& registry) noexcept = 0;
     virtual void OnDeviceLost() noexcept = 0;
     virtual bool OnDeviceRebuilt(std::uint64_t device_generation) noexcept = 0;
+    // Texture-only hosts leave font requests queued for a capable backend.
+    [[nodiscard]] virtual bool SupportsFontAtlas() const noexcept { return true; }
 };
 struct PluginUiServices final {
     std::shared_ptr<IPluginInputService> input;

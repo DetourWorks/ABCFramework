@@ -44,6 +44,7 @@ struct PluginShadowGeneration {
     std::filesystem::path package_root;
     std::filesystem::path entry_file;
     PluginManifest manifest;
+    std::string manifest_bytes;
 };
 
 struct PluginShadowResult {

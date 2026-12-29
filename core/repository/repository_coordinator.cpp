@@ -2,6 +2,7 @@
 #include "abc/repository_coordinator.hpp"
 
 #include "abc/artifact_crypto.hpp"
+#include "abc/file_move.hpp"
 #include "abc/plugin_manifest.hpp"
 #include "abc/plugin_package.hpp"
 #include "abc/plugin_repository_config.hpp"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -61,9 +63,9 @@ bool WriteTextAtomic(const std::filesystem::path& path, std::string_view text) {
     output.write(text.data(), static_cast<std::streamsize>(text.size()));
     output.flush();
     output.close();
-    if (!output || MoveFileExW(
-            temporary.c_str(), path.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+    if (output) MoveFileWithSharingRetry(
+        temporary, path, ec, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!output || ec) {
         std::filesystem::remove(temporary, ec);
         return false;
     }
@@ -334,14 +336,17 @@ public:
             return {false, 0, "plugin repositories are not enabled"};
         }
         if (refresh_queued_) return {false, 0, "repository refresh is already queued"};
+        RepositoryOperationSubmission submission{true, 0, "repository refresh queued"};
+        std::string reason;
+        if (sources_.empty()) reason = "refreshing plugin repositories";
+        queue_.push_back({WorkKind::Refresh, 0, {}, config_generation_});
         refresh_queued_ = true;
-        queue_.push_back({WorkKind::Refresh, 0, {}});
-        if (snapshot_.plugins.empty()) {
+        if (sources_.empty()) {
             snapshot_.state = RepositoryCoordinatorState::Refreshing;
-            snapshot_.reason = "refreshing plugin repositories";
+            snapshot_.reason = std::move(reason);
         }
         ready_.notify_one();
-        return {true, 0, "repository refresh queued"};
+        return submission;
     }
 
     RepositoryOperationSubmission QueueInstall(std::string_view plugin_id, std::string_view version) {
@@ -355,24 +360,7 @@ public:
         });
         if (found == snapshot_.plugins.end()) return {false, 0, "plugin is not in the catalog"};
         if (!found->compatible) return {false, 0, found->compatibility_reason};
-        const bool pending = std::ranges::any_of(snapshot_.operations, [&](const auto& operation) {
-            return operation.plugin_id == plugin_id &&
-                operation.state != RepositoryOperationState::Succeeded &&
-                operation.state != RepositoryOperationState::Failed &&
-                operation.state != RepositoryOperationState::Cancelled;
-        });
-        if (pending) return {false, 0, "plugin operation is already pending"};
-
-        RepositoryOperationView operation;
-        operation.id = next_operation_id_++;
-        operation.kind = RepositoryOperationKind::Install;
-        operation.plugin_id = found->entry.internal_name;
-        operation.version = found->entry.version;
-        operation.message = "queued";
-        snapshot_.operations.push_back(operation);
-        queue_.push_back({WorkKind::Install, operation.id, *found, config_generation_});
-        ready_.notify_one();
-        return {true, operation.id, "plugin install queued"};
+        return QueueOperationLocked(*found, WorkKind::Install);
     }
 
     RepositoryOperationSubmission QueueUninstall(std::string_view plugin_id) {
@@ -386,24 +374,7 @@ public:
         if (found == snapshot_.plugins.end()) {
             return {false, 0, "plugin is not in the third-party catalog"};
         }
-        const bool pending = std::ranges::any_of(snapshot_.operations, [&](const auto& operation) {
-            return operation.plugin_id == plugin_id &&
-                operation.state != RepositoryOperationState::Succeeded &&
-                operation.state != RepositoryOperationState::Failed &&
-                operation.state != RepositoryOperationState::Cancelled;
-        });
-        if (pending) return {false, 0, "plugin operation is already pending"};
-
-        RepositoryOperationView operation;
-        operation.id = next_operation_id_++;
-        operation.kind = RepositoryOperationKind::Uninstall;
-        operation.plugin_id = found->entry.internal_name;
-        operation.version = found->entry.version;
-        operation.message = "queued";
-        snapshot_.operations.push_back(operation);
-        queue_.push_back({WorkKind::Uninstall, operation.id, *found, config_generation_});
-        ready_.notify_one();
-        return {true, operation.id, "plugin uninstall queued"};
+        return QueueOperationLocked(*found, WorkKind::Uninstall);
     }
 
     PluginRepositoryConfig Configuration() const {
@@ -416,7 +387,8 @@ public:
         if (!started_.load(std::memory_order_acquire)) {
             return {false, 0, "repository coordinator has not started"};
         }
-        // Persist first, so the on-disk configuration and in-memory state agree.
+        // Empty rows are drafts. Persistence omits them, so normalize before publication too.
+        std::erase_if(new_config.repositories, [](const auto& row) { return row.url.empty(); });
         std::string validation_error;
         if (!ValidateConfiguration(new_config, validation_error)) {
             return {false, 0, std::move(validation_error)};
@@ -425,7 +397,16 @@ public:
             std::scoped_lock lock(mutex_);
             if (stopping_) return {false, 0, "plugin repositories are stopping"};
         }
-        if (!WriteTextAtomic(ConfigurationPath(), SerializePluginRepositoryConfig(new_config))) {
+        std::string serialized;
+        try {
+            serialized = SerializePluginRepositoryConfig(new_config);
+        } catch (const std::exception&) {
+            return {false, 0, "could not serialize the plugin channel configuration"};
+        }
+        if (serialized.size() > kMaximumPluginRepositoryConfigBytes) {
+            return {false, 0, "plugin repository config is too large"};
+        }
+        if (!WriteTextAtomic(ConfigurationPath(), serialized)) {
             return {false, 0, "could not write the plugin channel configuration"};
         }
 
@@ -444,7 +425,10 @@ public:
                     operation.message = "plugin channel configuration changed";
                 }
             }
-            std::erase_if(queue_, [](const Work& work) { return work.kind != WorkKind::Refresh; });
+            // Every queued item belongs to the previous configuration. In
+            // particular an old refresh must not repopulate disabled sources.
+            queue_.clear();
+            refresh_queued_ = false;
             const auto active = ActiveRepositoryUrls();
             snapshot_.configured_sources = active.size();
             sources_.clear();
@@ -479,6 +463,40 @@ private:
         RepositoryPluginView plugin;
         std::uint64_t config_generation{};
     };
+
+    RepositoryOperationSubmission QueueOperationLocked(
+        const RepositoryPluginView& plugin, const WorkKind kind) {
+        const bool pending = std::ranges::any_of(snapshot_.operations, [&](const auto& operation) {
+            return operation.plugin_id == plugin.entry.internal_name &&
+                operation.state != RepositoryOperationState::Succeeded &&
+                operation.state != RepositoryOperationState::Failed &&
+                operation.state != RepositoryOperationState::Cancelled;
+        });
+        if (pending) return {false, 0, "plugin operation is already pending"};
+
+        const bool install = kind == WorkKind::Install;
+        RepositoryOperationSubmission submission{true, next_operation_id_,
+            install ? "plugin install queued" : "plugin uninstall queued"};
+        RepositoryOperationView operation;
+        operation.id = submission.operation_id;
+        operation.kind = install ? RepositoryOperationKind::Install : RepositoryOperationKind::Uninstall;
+        operation.plugin_id = plugin.entry.internal_name;
+        operation.version = plugin.entry.version;
+        operation.message = "queued";
+
+        // Publish the receipt and the worker item together. A failed enqueue
+        // must not leave an operation that permanently blocks the next request.
+        snapshot_.operations.push_back(std::move(operation));
+        try {
+            queue_.push_back({kind, submission.operation_id, plugin, config_generation_});
+        } catch (...) {
+            snapshot_.operations.pop_back();
+            throw;
+        }
+        ++next_operation_id_;
+        ready_.notify_one();
+        return submission;
+    }
 
     [[nodiscard]] std::filesystem::path ConfigurationPath() const {
         return options_.configuration_file.is_absolute()
@@ -551,7 +569,7 @@ private:
             }
             if (!target_exists && backup_exists) {
                 std::filesystem::create_directories(plugins, operation_error);
-                if (!operation_error) std::filesystem::rename(backup, target, operation_error);
+                if (!operation_error) MoveFileWithSharingRetry(backup, target, operation_error);
             }
             operation_error.clear();
             const bool recovered_target = std::filesystem::exists(target, operation_error);
@@ -581,7 +599,7 @@ private:
             const auto text = ReadText(CachePath(url), kMaximumPluginListBytes);
             if (text.empty()) continue;
             auto parsed = ParsePluginList(text);
-            if (parsed.Ok() && !parsed.entries.empty()) {
+            if (parsed.Ok()) {
                 cached.push_back({url, std::move(parsed.entries), true});
             }
         }
@@ -589,7 +607,9 @@ private:
         sources_ = std::move(cached);
         snapshot_.cached_sources = sources_.size();
         snapshot_.plugins = BuildCatalog(sources_, options_, config_);
-        if (!snapshot_.plugins.empty()) {
+        // An empty array is an authoritative list too. Its channel remains
+        // browsable offline without reviving any removed package.
+        if (!sources_.empty()) {
             snapshot_.state = RepositoryCoordinatorState::Degraded;
             snapshot_.reason = refresh_pending ? "using cached plugin lists while refreshing"
                                                : "using cached plugin lists";
@@ -614,38 +634,33 @@ private:
                 if (work.kind == WorkKind::Refresh) refresh_queued_ = false;
             }
             try {
-                if (work.kind == WorkKind::Refresh) RefreshOnline(token);
+                if (work.kind == WorkKind::Refresh) RefreshOnline(token, work.config_generation);
                 else if (work.kind == WorkKind::Install) Install(work, token);
                 else Uninstall(work, token);
             } catch (const std::exception& error) {
                 if (work.kind != WorkKind::Refresh) {
                     SetOperation(work.operation_id, RepositoryOperationState::Failed, error.what());
                 } else {
-                    SetRefreshFailure(error.what());
+                    SetRefreshFailure(work.config_generation, error.what());
                 }
             } catch (...) {
                 if (work.kind != WorkKind::Refresh) {
                     SetOperation(work.operation_id, RepositoryOperationState::Failed,
                                  "repository operation failed");
                 } else {
-                    SetRefreshFailure("repository refresh failed");
+                    SetRefreshFailure(work.config_generation, "repository refresh failed");
                 }
             }
         }
     }
 
-    void RefreshOnline(std::stop_token token) {
-        // Snapshot the channel list the moment this refresh begins. A concurrent
-        // Configure bumps config_generation_; if it changes while we work, our
-        // results are stale and must not clobber the newer configuration.
+    void RefreshOnline(std::stop_token token, std::uint64_t generation) {
         std::vector<std::string> active;
-        std::uint64_t generation{};
         {
             std::scoped_lock lock(mutex_);
+            if (generation != config_generation_) return;
             active = ActiveRepositoryUrls();
-            generation = config_generation_;
         }
-
         std::vector<RepositorySource> next;
         std::size_t online{};
         std::size_t cached{};
@@ -653,6 +668,7 @@ private:
         const auto downloads = StateDirectory() / L"downloads";
 
         for (std::size_t index = 0; index < active.size() && !token.stop_requested(); ++index) {
+            if (!GenerationCurrent(generation)) return;
             const auto& url = active[index];
             const auto destination = downloads / (L"list-" + std::to_wstring(index) + L".json");
             const auto downloaded =
@@ -663,7 +679,14 @@ private:
                 std::filesystem::remove(destination, ignored);
                 auto parsed = ParsePluginList(json);
                 if (parsed.Ok()) {
-                    static_cast<void>(WriteTextAtomic(CachePath(url), json));
+                    // Cache publication and configuration changes share the
+                    // package commit boundary. A superseded response must not
+                    // replace the last good list seen after an offline restart.
+                    {
+                        std::scoped_lock commit_lock(install_commit_mutex_);
+                        if (!GenerationCurrent(generation)) return;
+                        static_cast<void>(WriteTextAtomic(CachePath(url), json));
+                    }
                     next.push_back({url, std::move(parsed.entries), false});
                     ++online;
                     continue;
@@ -678,7 +701,7 @@ private:
             const auto cache_text = ReadText(CachePath(url), kMaximumPluginListBytes);
             if (!cache_text.empty()) {
                 auto parsed = ParsePluginList(cache_text);
-                if (parsed.Ok() && !parsed.entries.empty()) {
+                if (parsed.Ok()) {
                     next.push_back({url, std::move(parsed.entries), true});
                     ++cached;
                 }
@@ -708,8 +731,7 @@ private:
     void Install(const Work& work, std::stop_token token) {
         const auto& entry = work.plugin.entry;
         if (!GenerationCurrent(work.config_generation)) {
-            SetOperation(work.operation_id, RepositoryOperationState::Cancelled,
-                         "plugin channel configuration changed");
+            SetOperation(work.operation_id, RepositoryOperationState::Cancelled);
             return;
         }
         const auto transaction = TransactionDirectory() /
@@ -734,18 +756,13 @@ private:
                                                 : entry.download_link_install;
         const auto downloaded =
             network_->FetchToFile({url, archive, kMaximumZipArchiveBytes}).get();
-        if (!downloaded.Ok() || token.stop_requested() ||
-            !GenerationCurrent(work.config_generation)) {
+        const bool cancelled = token.stop_requested() || !GenerationCurrent(work.config_generation);
+        if (!downloaded.Ok() || cancelled) {
             std::error_code ignored;
             std::filesystem::remove(archive, ignored);
-            const bool superseded = !GenerationCurrent(work.config_generation);
-            SetOperation(work.operation_id,
-                         token.stop_requested() || superseded
-                             ? RepositoryOperationState::Cancelled
-                             : RepositoryOperationState::Failed,
-                         token.stop_requested() ? "repository stopped"
-                             : superseded ? "plugin channel configuration changed"
-                                          : downloaded.message);
+            SetOperation(work.operation_id, cancelled ? RepositoryOperationState::Cancelled
+                                                      : RepositoryOperationState::Failed,
+                         downloaded.message);
             return;
         }
 
@@ -771,8 +788,6 @@ private:
                     SetOperation(work.operation_id, RepositoryOperationState::Succeeded,
                                  message, downloaded.bytes);
                 }
-            } else {
-                message = "plugin channel configuration changed";
             }
         }
 
@@ -789,18 +804,14 @@ private:
     void Uninstall(const Work& work, std::stop_token token) {
         const auto& entry = work.plugin.entry;
         if (token.stop_requested() || !GenerationCurrent(work.config_generation)) {
-            SetOperation(work.operation_id, RepositoryOperationState::Cancelled,
-                token.stop_requested() ? "repository stopped"
-                                       : "plugin channel configuration changed");
+            SetOperation(work.operation_id, RepositoryOperationState::Cancelled);
             return;
         }
         SetOperation(work.operation_id, RepositoryOperationState::Uninstalling, "uninstalling");
 
         std::scoped_lock commit_lock(install_commit_mutex_);
         if (token.stop_requested() || !GenerationCurrent(work.config_generation)) {
-            SetOperation(work.operation_id, RepositoryOperationState::Cancelled,
-                token.stop_requested() ? "repository stopped"
-                                       : "plugin channel configuration changed");
+            SetOperation(work.operation_id, RepositoryOperationState::Cancelled);
             return;
         }
         RecoverInterruptedInstalls();
@@ -830,7 +841,7 @@ private:
             return;
         }
         const auto backup = transaction / L"backup";
-        std::filesystem::rename(target, backup, ec);
+        MoveFileWithSharingRetry(target, backup, ec);
         if (ec) {
             std::error_code ignored;
             std::filesystem::remove_all(transaction, ignored);
@@ -859,18 +870,31 @@ private:
 
         std::filesystem::remove_all(backup, ec);
         const bool had_existing = std::filesystem::exists(target, ec);
+        if (ec) {
+            error = "installed plugin cannot be inspected";
+            return false;
+        }
         if (had_existing) {
-            std::filesystem::rename(target, backup, ec);
+            // A channel ID names a destination, not necessarily its current
+            // owner. Apply the same identity check as uninstall before moving it.
+            if (!std::filesystem::is_directory(target, ec)) {
+                error = "plugin destination is not a directory";
+                return false;
+            }
+            if (!std::filesystem::is_empty(target, ec) && !ValidateInstalledPlugin(target, id, error)) {
+                return false;
+            }
+            MoveFileWithSharingRetry(target, backup, ec);
             if (ec) {
                 error = "cannot replace the installed plugin";
                 return false;
             }
         }
-        std::filesystem::rename(staging, target, ec);
+        MoveFileWithSharingRetry(staging, target, ec);
         if (ec) {
             if (had_existing) {
                 std::error_code restore;
-                std::filesystem::rename(backup, target, restore);
+                MoveFileWithSharingRetry(backup, target, restore);
             }
             error = "cannot place the plugin into the plugins directory";
             return false;
@@ -902,24 +926,27 @@ private:
         return !stopping_ && generation == config_generation_;
     }
 
-    void SetOperation(std::uint64_t id, RepositoryOperationState state, std::string message,
+    void SetOperation(std::uint64_t id, RepositoryOperationState state, std::string message = {},
                       std::uint64_t received = 0) {
         std::scoped_lock lock(mutex_);
         const auto found = std::ranges::find(snapshot_.operations, id, &RepositoryOperationView::id);
         if (found == snapshot_.operations.end()) return;
-        if (found->state == RepositoryOperationState::Cancelled &&
-            state != RepositoryOperationState::Cancelled) {
-            return;
+        // Configure can cancel a running operation before the worker returns.
+        // A later shutdown must not overwrite that already published reason.
+        if (found->state == RepositoryOperationState::Cancelled) return;
+        if (state == RepositoryOperationState::Cancelled) {
+            message = stopping_ ? "repository stopped" : "plugin channel configuration changed";
         }
         found->state = state;
         found->message = std::move(message);
         if (received != 0) found->received_bytes = received;
     }
 
-    void SetRefreshFailure(std::string message) {
+    void SetRefreshFailure(std::uint64_t generation, std::string message) {
         std::scoped_lock lock(mutex_);
-        snapshot_.state = snapshot_.plugins.empty() ? RepositoryCoordinatorState::Unavailable
-                                                     : RepositoryCoordinatorState::Degraded;
+        if (generation != config_generation_) return;
+        snapshot_.state = sources_.empty() ? RepositoryCoordinatorState::Unavailable
+                                           : RepositoryCoordinatorState::Degraded;
         snapshot_.reason = std::move(message);
     }
 

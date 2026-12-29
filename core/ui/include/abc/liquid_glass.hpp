@@ -118,7 +118,7 @@ inline constexpr std::size_t kD3D12DescriptorCount = 8;
 void BeginD3D12Frame(ID3D12GraphicsCommandList* list, ID3D12Resource* back_buffer,
     D3D12_CPU_DESCRIPTOR_HANDLE frame_rtv, ID3D12DescriptorHeap* host_heap) noexcept;
 void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
-    ID3D11RenderTargetView* target = nullptr) noexcept;
+    ID3D11RenderTargetView* target = nullptr, bool replay = false) noexcept;
 void ShutdownRenderer() noexcept;
 [[nodiscard]] bool RendererAvailable() noexcept;
 // The renderer is installed and Reduce Transparency is off.

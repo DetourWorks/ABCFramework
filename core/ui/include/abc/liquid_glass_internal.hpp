@@ -54,6 +54,8 @@ struct Command final {
     ImRect blurred_region;
     bool bounded_copy{};
     bool can_reuse_surface_state{};
+    bool followed_by_surface{};
+    bool light_blur_only{};
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)

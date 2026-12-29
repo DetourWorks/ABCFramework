@@ -6,6 +6,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef enum @ABC_BRAND_PASCAL@ModHotStateV1 {
+    @ABC_BRAND_UPPER@_MOD_HOT_V1_UNKNOWN = 0,
+    @ABC_BRAND_UPPER@_MOD_HOT_V1_APPLIED = 1,
+    @ABC_BRAND_UPPER@_MOD_HOT_V1_RELOAD_REQUIRED = 2,
+    @ABC_BRAND_UPPER@_MOD_HOT_V1_FAILED = 3
+} @ABC_BRAND_PASCAL@ModHotStateV1;
 typedef struct @ABC_BRAND_PASCAL@ModEntryV1 {
     uint32_t struct_size;
     uint32_t enabled;
@@ -27,6 +33,9 @@ typedef struct @ABC_BRAND_PASCAL@ModEntryV1 {
     // Compare only within this service lifetime. Zero means unavailable.
     uint64_t catalog_revision;
 #endif
+    // Optional tail: @ABC_BRAND_PASCAL@ModHotStateV1 for this selection after a hot pass.
+    // APPLIED includes successful disables. It does not imply resident objects were refreshed.
+    uint32_t hot_state;
 } @ABC_BRAND_PASCAL@ModEntryV1;
 typedef int (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@ModVisitorV1)(void* user, const @ABC_BRAND_PASCAL@ModEntryV1* entry);
 typedef int (@ABC_BRAND_UPPER@_CALL *@ABC_BRAND_PASCAL@ModAssetVisitorV1)(void* user, @ABC_BRAND_PASCAL@StringViewV1 package_path);

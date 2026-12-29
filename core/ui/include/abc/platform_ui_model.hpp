@@ -1,6 +1,12 @@
 #pragma once
 #include <abc/brand_config.hpp>
 #include <abc/ui_config.hpp>
+#if __has_include(<abc/product_names.hpp>)
+#include <abc/product_names.hpp>
+#endif
+#ifndef ABC_COMPATIBILITY_FIELD
+#define ABC_COMPATIBILITY_FIELD compatibility
+#endif
 
 #include "abc/plugin_catalog.hpp"
 #include "abc/plugin_dependency_resolver.hpp"
@@ -15,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -297,12 +304,14 @@ struct PlatformUiSnapshot final {
     std::uint64_t revision{};
     PlatformRuntimeSummary runtime_summary;
     std::vector<InstalledPluginView> installed_plugins;
-    EngineCompatibilitySnapshot compatibility;
+    EngineCompatibilitySnapshot ABC_COMPATIBILITY_FIELD;
     PlatformDiagnosticsSummary diagnostics;
     RepositoryCoordinatorSnapshot repository;
     std::vector<PlatformUiAffectedSetPreflight> operation_plans;
     std::vector<PlatformUiOperationResult> operation_results;
 
+    [[nodiscard]] EngineCompatibilitySnapshot& Compatibility() noexcept { return ABC_COMPATIBILITY_FIELD; }
+    [[nodiscard]] const EngineCompatibilitySnapshot& Compatibility() const noexcept { return ABC_COMPATIBILITY_FIELD; }
     [[nodiscard]] const std::vector<InstalledPluginView>& InstalledCatalog() const noexcept {
         return installed_plugins;
     }
@@ -338,6 +347,8 @@ struct PlatformUiIntentSubmission final {
 [[nodiscard]] bool IsMutationIntent(PlatformUiIntentKind kind) noexcept;
 [[nodiscard]] bool MatchesPluginSearch(
     const InstalledPluginView& plugin, std::string_view search) noexcept;
+[[nodiscard]] bool MatchesPluginSearch(
+    const RepositoryPluginView& plugin, std::string_view search) noexcept;
 [[nodiscard]] bool MatchesPluginFilter(
     const InstalledPluginView& plugin, PlatformUiPluginFilter filter,
     const std::unordered_set<std::string>& favorites = {}) noexcept;
@@ -405,9 +416,16 @@ public:
     explicit PlatformUiModel(PlatformUiSnapshot snapshot);
 
     void Publish(PlatformUiSnapshot snapshot);
+    // Supply the sorted runtime summary only when window visibility changed.
+    void PublishStatus(PlatformDiagnosticsSummary diagnostics, RepositoryCoordinatorSnapshot repository,
+        std::span<const PluginView> visibility = {});
     [[nodiscard]] const PlatformUiSnapshot& Snapshot() const noexcept { return snapshot_; }
     [[nodiscard]] const PlatformUiState& State() const noexcept { return state_; }
     [[nodiscard]] PlatformUiState& State() noexcept { return state_; }
+    // Borrowed from Snapshot() until the next Publish(). Use VisiblePlugins
+    // for an owning copy when the rows need to outlive the snapshot.
+    [[nodiscard]] std::vector<const InstalledPluginView*> VisiblePluginRows(
+        bool include_developer = true) const;
     [[nodiscard]] std::vector<InstalledPluginView> VisiblePlugins(
         bool include_developer = true) const;
     [[nodiscard]] PlatformUiPluginFilterCounts FilterCounts(

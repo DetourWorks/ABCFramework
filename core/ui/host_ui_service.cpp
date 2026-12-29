@@ -1,4 +1,6 @@
 #include <abc/host_ui_service.hpp>
+#include "host_ui_navigation.hpp"
+#include <abc/plugin_ui_contracts.hpp>
 #include <abc/liquid_glass.hpp>
 #include <abc/platform_ui_theme.hpp>
 #include <abc/thread_local_value.hpp>
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +42,7 @@ constexpr std::uint32_t Rgba(std::uint32_t red, std::uint32_t green,
 
 std::atomic_bool g_menus_collapsed{};
 std::atomic_bool g_all_hidden{};
+std::atomic_bool g_presented_window{};
 std::atomic_bool g_menu_state_pending{true};
 std::atomic_bool g_management_expansion_requested{};
 std::atomic_bool g_developer_mode{};
@@ -50,6 +54,7 @@ std::optional<std::string> g_pending_external_url;
 ThreadLocalScalar<bool> g_apply_menu_state;
 ThreadLocalScalar<bool> g_frame_menus_collapsed;
 std::unordered_map<ImGuiID, bool> g_window_locks;
+ImRect g_navigation_bounds;
 
 struct HostUiWindowScope {
     bool plugin_body_child_open{};
@@ -65,6 +70,9 @@ constexpr float kPluginWindowActionGap = 4.0F;
 constexpr float kPluginWindowActionRightInset = 12.0F;
 struct PluginWindowChromeState {
     bool manually_collapsed{};
+    bool presented{};
+    bool center_after_fit{};
+    bool fit_after_expand{};
     bool host_collapsed{};
     bool pinned{};
     bool auto_fit_after_expand{};
@@ -72,6 +80,7 @@ struct PluginWindowChromeState {
     std::uint8_t body_auto_fit_frames_x{};
     std::uint8_t body_auto_fit_frames_y{};
     ImVec2 expanded_size{};
+    ImVec2 viewport_size{};
 };
 
 std::unordered_map<ImGuiID, PluginWindowChromeState> g_plugin_window_chrome;
@@ -123,7 +132,7 @@ bool SynchronizePluginWindowHostCollapse(
     const bool was_collapsed = IsPluginWindowCollapsed(state);
     const bool host_was_collapsed = state.host_collapsed;
     state.host_collapsed =
-        g_frame_menus_collapsed.Get() && !state.pinned && !IsWindowLocked(window.ID);
+        g_frame_menus_collapsed.Get() && !state.presented && !state.pinned && !IsWindowLocked(window.ID);
     const bool collapsed = IsPluginWindowCollapsed(state);
     if (!host_was_collapsed && state.host_collapsed && !state.manually_collapsed) {
         state.auto_fit_after_expand = CapturePluginWindowExpandedSize(state, window);
@@ -131,9 +140,10 @@ bool SynchronizePluginWindowHostCollapse(
     return was_collapsed != collapsed;
 }
 
-void SetNextPluginWindowCollapsedSize(const ImGuiWindow& window) {
-    ImGui::SetNextWindowSize(
-        ImVec2(window.SizeFull.x, kPluginWindowHeaderHeight), ImGuiCond_Always);
+void SetNextPluginWindowCollapsedSize(const float header_width) {
+    const auto width = ImGui::GetMainViewport()->Size.x;
+    const auto fitted = width > 0.0F && header_width > width ? width * 0.94F : header_width;
+    ImGui::SetNextWindowSize(ImVec2(fitted, kPluginWindowHeaderHeight), ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints(
         ImVec2(0.0F, kPluginWindowHeaderHeight),
         ImVec2((std::numeric_limits<float>::max)(), kPluginWindowHeaderHeight));
@@ -152,9 +162,9 @@ void SetPluginWindowSizeFromChromeState(
 }
 
 void SetNextPluginWindowSizeFromChromeState(
-    const ImGuiWindow& window, PluginWindowChromeState& state) {
+    const float header_width, PluginWindowChromeState& state) {
     if (IsPluginWindowCollapsed(state)) {
-        SetNextPluginWindowCollapsedSize(window);
+        SetNextPluginWindowCollapsedSize(header_width);
     } else if (HasPluginWindowExpandedSize(state) || state.auto_fit_after_expand) {
         state.auto_fit_recovery = PluginWindowNeedsAutoFitRecovery(state);
         state.auto_fit_after_expand = false;
@@ -472,45 +482,250 @@ void ABC_CALL SetNextWindowSize(void*, float width, float height, std::uint32_t 
     ImGui::SetNextWindowSize(ImVec2(width, height), static_cast<ImGuiCond>(condition));
 }
 
+class SmallCString final {
+public:
+    explicit SmallCString(abi::StringViewV1 value) {
+        if (value.data == nullptr || value.size == 0) {
+            inline_buf_[0] = '\0';
+            ptr_ = inline_buf_;
+            size_ = 0;
+        } else if (value.size < sizeof(inline_buf_)) {
+            std::memcpy(inline_buf_, value.data, value.size);
+            inline_buf_[value.size] = '\0';
+            ptr_ = inline_buf_;
+            size_ = value.size;
+        } else {
+            heap_.assign(value.data, value.size);
+            ptr_ = heap_.c_str();
+            size_ = heap_.size();
+        }
+    }
+
+    [[nodiscard]] const char* c_str() const noexcept { return ptr_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
+    char inline_buf_[256];
+    std::string heap_;
+    const char* ptr_{};
+    std::size_t size_{};
+};
+
 int ABC_CALL BeginWindow(
     void*, abi::StringViewV1 title, int* open, std::uint32_t flags) {
     const ImVec2 requested_size =
         (GImGui->NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSize) != 0
         ? GImGui->NextWindowData.SizeVal : ImVec2(0.0F, 0.0F);
-    const std::string id = Copy(title);
-    std::string text = id;
-    if (id.find("###") == std::string::npos) {
-        text += "###";
-        text += id;
+    const std::string_view id = title.data == nullptr
+        ? std::string_view{} : std::string_view(title.data, title.size);
+    // The ABI title is counted, not necessarily NUL-terminated. Keep explicit
+    // window IDs inline on the common path, preserving the full ID for long titles.
+    std::string generated;
+    if (id.find("###") == std::string_view::npos) {
+        generated.reserve(id.size() * 2 + 3);
+        generated.append(id).append("###").append(id);
     }
+    const SmallCString explicit_title(generated.empty() ? title : abi::StringViewV1{});
+    const std::string_view text = generated.empty()
+        ? std::string_view(explicit_title.c_str(), explicit_title.size()) : std::string_view(generated);
     const bool management_shell = IsManagementShellTitle(text);
-    ImGuiWindowFlags window_flags = static_cast<ImGuiWindowFlags>(flags);
+    const bool present = (flags & kPresentHostWindow) != 0;
+    ImGuiWindowFlags window_flags = static_cast<ImGuiWindowFlags>(flags & ~kPresentHostWindow);
 #if ABC_UI_WINDOW_MATERIAL_POLICY == 1
     const bool glass_body = (window_flags & ImGuiWindowFlags_NoBackground) == 0;
     if (glass_body && glass::Active()) window_flags |= ImGuiWindowFlags_NoBackground;
 #endif
-    ImGuiWindow* const existing = ImGui::FindWindowByName(text.c_str());
+    ImGuiWindow* const existing = ImGui::FindWindowByName(text.data());
+    ImVec2 auto_limit{FLT_MAX, FLT_MAX};
+    float header_width = existing ? existing->SizeFull.x : 0.0F;
     if (!management_shell) {
         window_flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
             ImGuiWindowFlags_NoScrollWithMouse;
+        const auto window_id = existing ? existing->ID : ImHashStr(text.data());
+        auto& chrome = g_plugin_window_chrome[window_id];
+        if (!g_all_hidden.load() && (g_apply_menu_state.Get() || !g_frame_menus_collapsed.Get()))
+            chrome.presented = false;
+        ImVec2 next_size = requested_size;
+        bool apply_size = false;
+        const auto* saved = !existing && !(window_flags & ImGuiWindowFlags_NoSavedSettings)
+            ? ImGui::FindWindowSettingsByID(window_id) : nullptr;
+        auto& next = GImGui->NextWindowData;
+        const auto* viewport = ImGui::GetMainViewport();
+        const ImVec2 limit{viewport->Size.x * 0.94F, viewport->Size.y * 0.92F};
+        // A plugin can repeat a fixed size or minimum every frame. A minimum
+        // larger than the display would push the centred title bar off screen.
+        if (next.HasFlags & ImGuiNextWindowDataFlags_HasSizeConstraint) {
+            auto& bounds = next.SizeConstraintRect;
+            if (bounds.Min.x > viewport->Size.x) bounds.Min.x = bounds.Max.x = limit.x;
+            if (bounds.Min.y > viewport->Size.y) bounds.Min.y = bounds.Max.y = limit.y;
+            auto_limit = bounds.Max;
+        }
+        // Resolve the request before converting it into a viewport-fitted size.
+        // Begin re-enables Appearing when the window skipped at least one frame.
+        const bool accepts_size = (next.HasFlags & ImGuiNextWindowDataFlags_HasSize) &&
+            (existing ? (existing->SetWindowSizeAllowFlags & next.SizeCond) != 0 ||
+                (next.SizeCond == ImGuiCond_Appearing && existing->LastFrameActive < GImGui->FrameCount - 1)
+                : !saved || next.SizeCond != ImGuiCond_FirstUseEver);
+        const bool force_size = present && accepts_size;
+        if (!present && accepts_size) {
+            if (next.SizeVal.x > viewport->Size.x) next.SizeVal.x = limit.x;
+            if (next.SizeVal.y > viewport->Size.y) next.SizeVal.y = limit.y;
+        }
         if (existing == nullptr) {
-            const auto* saved = ImGui::FindWindowSettingsByID(ImHashStr(text.c_str()));
             const float collapsed_height =
                 (std::max)(kPluginWindowHeaderHeight, ImGui::GetStyle().WindowMinSize.y);
             if (saved != nullptr && saved->Size.y > 0 && saved->Size.y <= collapsed_height) {
-                // Restore lost expanded axes before Begin clamps a saved custom header.
-                ImGui::SetNextWindowSize(ImVec2(saved->Size.x > collapsed_height
-                    ? static_cast<float>(saved->Size.x) : requested_size.x,
-                    requested_size.y), ImGuiCond_Always);
+                // Recover the expanded height before Begin clamps the header to the
+                // plugin minimum. A first-use default must not replace the saved width.
+                if (!accepts_size && saved->Size.x > collapsed_height) {
+                    next_size.x = static_cast<float>(saved->Size.x);
+                }
+                apply_size = true;
+            } else if (present && saved && !force_size && saved->Size.x > 0 && saved->Size.y > 0) {
+                next_size = ImVec2(static_cast<float>(saved->Size.x), static_cast<float>(saved->Size.y));
             }
         }
+        // Save the full body before fitting a header that collapses on this frame.
+        const bool collapse_changed = existing && !present &&
+            SynchronizePluginWindowHostCollapse(chrome, *existing);
+        // Saved geometry may come from a larger display. For live windows
+        // only refit on shrink, leaving explicit moves and drags alone.
+        const auto previous = chrome.viewport_size;
+        const bool has_viewport = viewport->Size.x > 0.0F && viewport->Size.y > 0.0F;
+        if (has_viewport) chrome.viewport_size = viewport->Size;
+        const bool can_fit = !present && (saved || (existing && GImGui->MovingWindow != existing)) &&
+            !(next.HasFlags & ImGuiNextWindowDataFlags_HasPos);
+        if (!can_fit) chrome.fit_after_expand = false;
+        if (can_fit && has_viewport && (saved ||
+            (chrome.fit_after_expand && !IsPluginWindowCollapsed(chrome)) ||
+            previous.x > viewport->Size.x || previous.y > viewport->Size.y)) {
+            auto edge = Offset(viewport->Pos, viewport->Size.x, viewport->Size.y);
+            const auto pos = existing ? existing->Pos : ImVec2(saved->Pos.x, saved->Pos.y);
+            const bool folded = existing && (IsPluginWindowCollapsed(chrome) || collapse_changed);
+            // Use this frame's accepted dimensions. A zero axis is automatic,
+            // so keep its measured extent until the child completes layout.
+            auto size = existing ? existing->SizeFull : ImVec2(saved->Size.x, saved->Size.y);
+            if (apply_size) {
+                size = next_size;
+            } else if (accepts_size) {
+                if (next.SizeVal.x > 0.0F) size.x = next.SizeVal.x;
+                if (next.SizeVal.y > 0.0F) size.y = next.SizeVal.y;
+            }
+            const bool header_only = IsPluginWindowCollapsed(chrome);
+            chrome.fit_after_expand = folded ? header_only || PluginWindowNeedsAutoFitRecovery(chrome) :
+                size.x <= 0.0F || size.y <= 0.0F || (existing && PluginWindowHasPendingAutoFit(*existing));
+            if (folded) {
+                if (chrome.expanded_size.x > viewport->Size.x) chrome.expanded_size.x = limit.x;
+                if (chrome.expanded_size.y > viewport->Size.y) chrome.expanded_size.y = limit.y;
+                if (header_only) {
+                    // Only the title is visible. Keep its controls on screen without
+                    // moving a panel whose body may be smaller when it reopens.
+                    size = {existing->SizeFull.x > viewport->Size.x ? limit.x : existing->SizeFull.x,
+                        kPluginWindowHeaderHeight};
+                    const float available = edge.x - pos.x;
+                    if (available >= 2 * kPluginWindowActionRightInset + 3 * kPluginWindowActionSize +
+                            2 * kPluginWindowActionGap) {
+                        size.x = (std::min)(size.x, available);
+                    }
+                } else {
+                    if (accepts_size) {
+                        if (next.SizeVal.x > 0) chrome.expanded_size.x = next.SizeVal.x;
+                        if (next.SizeVal.y > 0) chrome.expanded_size.y = next.SizeVal.y;
+                    }
+                    size.x = chrome.expanded_size.x > 0 ? chrome.expanded_size.x : existing->SizeFull.x;
+                    size.y = chrome.expanded_size.y > 0 ? chrome.expanded_size.y : existing->SizeFull.y;
+                }
+            }
+            // The plugin's min/max constraints also apply to the restored body.
+            if (!header_only && (next.HasFlags & ImGuiNextWindowDataFlags_HasSizeConstraint)) {
+                const auto& bounds = next.SizeConstraintRect;
+                size = ImClamp(size, bounds.Min, bounds.Max);
+            }
+            const bool right = pos.x + size.x > edge.x;
+            bool bottom = pos.y + size.y > edge.y;
+            // Keep a displaced panel above the live route bar when both fit.
+            // An intentional drag over the bar still belongs to the plugin.
+            if ((right || bottom) && size.y > 0 && g_navigation_bounds.Min.y - size.y >= viewport->Pos.y) {
+                const float x = right ? edge.x - size.x : pos.x;
+                const float y = bottom ? edge.y - size.y : pos.y;
+                if (ImRect(x, y, x + size.x, y + size.y).Overlaps(g_navigation_bounds)) {
+                    edge.y = g_navigation_bounds.Min.y;
+                    bottom = true;
+                }
+            }
+            if (folded) {
+                if (header_only) header_width = size.x;
+                if (right || bottom) {
+                    ImGui::SetNextWindowPos({right ? edge.x - size.x : pos.x,
+                        bottom ? edge.y - size.y : pos.y}, ImGuiCond_Always);
+                }
+            } else if (right || bottom) {
+                // Anchor only the overflowing edges. Recentering a corner
+                // window can steal clicks from the compact plugin list.
+                ImGui::SetNextWindowPos({right ? edge.x : pos.x, bottom ? edge.y : pos.y},
+                    ImGuiCond_Always, {right ? 1.0F : 0.0F, bottom ? 1.0F : 0.0F});
+            }
+            if (!folded && (!accepts_size || apply_size) && !(window_flags & ImGuiWindowFlags_AlwaysAutoResize) &&
+                (size.x > viewport->Size.x || size.y > viewport->Size.y)) {
+                next_size = {size.x > viewport->Size.x ? limit.x : size.x,
+                    size.y > viewport->Size.y ? limit.y : size.y};
+                apply_size = true;
+            }
+        }
+        if (present) {
+            // Resolve the pre-collapse size before fitting it to the current viewport.
+            // The window may have been collapsed on a different display.
+            if (existing && IsPluginWindowCollapsed(chrome)) {
+                if (!force_size && (HasPluginWindowExpandedSize(chrome) || chrome.auto_fit_after_expand)) {
+                    next_size = chrome.expanded_size;
+                    apply_size = true;
+                }
+                chrome.auto_fit_recovery = !force_size && PluginWindowNeedsAutoFitRecovery(chrome);
+                chrome.auto_fit_after_expand = false;
+            } else if (existing && !force_size) {
+                // Ignore consumed defaults even while one axis is still being measured.
+                next_size = existing->SizeFull;
+                if (existing->AutoFitFramesX > 0) next_size.x = 0.0F;
+                if (existing->AutoFitFramesY > 0) next_size.y = 0.0F;
+            }
+            chrome.presented = true;
+            chrome.manually_collapsed = false;
+            ImGui::SetNextWindowFocus();
+            chrome.center_after_fit = true;
+            if (next_size.x > limit.x || next_size.y > limit.y) {
+                next_size.x = (std::min)(next_size.x, limit.x);
+                next_size.y = (std::min)(next_size.y, limit.y);
+                apply_size = true;
+            }
+        }
+        // The body child needs another layout pass before the root has its
+        // measured size. Keep the pivot through that pass, without refocusing
+        // the window or overriding a later drag or explicit position.
+        if (chrome.center_after_fit) {
+            if (present || (existing && existing->LastFrameActive == GImGui->FrameCount - 1 &&
+                    GImGui->MovingWindow != existing && !(next.HasFlags & ImGuiNextWindowDataFlags_HasPos))) {
+                ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5F, 0.5F});
+            } else {
+                chrome.center_after_fit = false;
+            }
+        }
+        if (apply_size) ImGui::SetNextWindowSize(next_size, ImGuiCond_Always);
+        if (window_flags & ImGuiWindowFlags_AlwaysAutoResize) {
+            // A fixed dimension takes precedence over automatic sizing on that axis.
+            const auto padding = ImGui::GetStyle().DisplaySafeAreaPadding;
+            const bool fixed = (next.HasFlags & ImGuiNextWindowDataFlags_HasSize) && next.SizeCond == ImGuiCond_Always;
+            auto_limit.x = fixed && next.SizeVal.x > 0.0F ? 0.0F :
+                (std::min)(auto_limit.x, viewport->WorkSize.x - 2.0F * padding.x);
+            auto_limit.y = fixed && next.SizeVal.y > 0.0F ? 0.0F :
+                (std::min)(auto_limit.y, viewport->WorkSize.y - 2.0F * padding.y);
+        }
+        if (chrome.presented && g_all_hidden.load()) g_presented_window.store(true);
         if (existing != nullptr) {
-            PluginWindowChromeState& chrome = g_plugin_window_chrome[existing->ID];
-            const bool collapse_changed = SynchronizePluginWindowHostCollapse(chrome, *existing);
+            if (present) SynchronizePluginWindowHostCollapse(chrome, *existing);
             if (IsPluginWindowCollapsed(chrome) ||
                 (collapse_changed &&
                     (HasPluginWindowExpandedSize(chrome) || chrome.auto_fit_after_expand))) {
-                SetNextPluginWindowSizeFromChromeState(*existing, chrome);
+                SetNextPluginWindowSizeFromChromeState(header_width, chrome);
             }
         }
     }
@@ -537,7 +752,7 @@ int ABC_CALL BeginWindow(
         ImGui::PushStyleVar(
             ImGuiStyleVar_WindowPadding, ImVec2(kPluginWindowBodyPadding, kPluginWindowBodyPadding));
     }
-    const bool result = ImGui::Begin(text.c_str(), open == nullptr ? nullptr : &visible, window_flags);
+    const bool result = ImGui::Begin(text.data(), open == nullptr ? nullptr : &visible, window_flags);
     if (!management_shell) {
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
@@ -591,6 +806,7 @@ int ABC_CALL BeginWindow(
     const bool body_auto_fit_pending = chrome.body_auto_fit_frames_x > 0 ||
         chrome.body_auto_fit_frames_y > 0;
     const bool auto_fit_pending = PluginWindowHasPendingAutoFit(*window) || body_auto_fit_pending;
+    if (!auto_fit_pending || IsPluginWindowCollapsed(chrome)) chrome.center_after_fit = false;
     if (!IsPluginWindowCollapsed(chrome) && !auto_fit_pending &&
         window->SizeFull.y <= kPluginWindowHeaderHeight) {
         // Older settings may contain the custom collapsed size. FirstUseEver
@@ -627,13 +843,22 @@ int ABC_CALL BeginWindow(
     if (root_auto_fit_y && chrome.body_auto_fit_frames_y == 0) {
         chrome.body_auto_fit_frames_y = 2;
     }
-    const bool body_auto_fit_x = root_always_auto_resize || root_auto_fit_x ||
+    const bool body_auto_fit_x = (root_always_auto_resize && auto_limit.x > 0.0F) || root_auto_fit_x ||
         chrome.body_auto_fit_frames_x > 0;
-    const bool body_auto_fit_y = root_always_auto_resize || root_auto_fit_y ||
+    const bool body_auto_fit_y = (root_always_auto_resize && auto_limit.y > 0.0F) || root_auto_fit_y ||
         chrome.body_auto_fit_frames_y > 0;
     ImGuiChildFlags body_flags = ImGuiChildFlags_AlwaysUseWindowPadding;
     if (body_auto_fit_x) body_flags |= ImGuiChildFlags_AutoResizeX;
     if (body_auto_fit_y) body_flags |= ImGuiChildFlags_AutoResizeY;
+    // The root has no scrollbars. A wider child would report unreachable
+    // space to right-aligned controls and hide the vertical scrollbar.
+    if (root_always_auto_resize && (auto_limit.x > 0.0F || auto_limit.y > 0.0F)) {
+        const float width = auto_limit.x > 0.0F ?
+            (std::max)(1.0F, auto_limit.x - 2.0F * kPluginWindowBodyPadding) : FLT_MAX;
+        const float height = auto_limit.y > 0.0F ?
+            (std::max)(1.0F, auto_limit.y - kPluginWindowHeaderHeight - kPluginWindowBodyPadding) : FLT_MAX;
+        ImGui::SetNextWindowSizeConstraints({0.0F, 0.0F}, {width, height});
+    }
     ImGui::PushStyleVar(
         ImGuiStyleVar_WindowPadding, ImVec2(0.0F, kPluginWindowBodyPadding));
     const bool body_visible = ImGui::BeginChild(
@@ -683,35 +908,6 @@ void ABC_CALL EndWindow(void*) {
     ImGui::End();
 }
 
-class SmallCString final {
-public:
-    explicit SmallCString(abi::StringViewV1 value) {
-        if (value.data == nullptr || value.size == 0) {
-            inline_buf_[0] = '\0';
-            ptr_ = inline_buf_;
-            size_ = 0;
-        } else if (value.size < sizeof(inline_buf_)) {
-            std::memcpy(inline_buf_, value.data, value.size);
-            inline_buf_[value.size] = '\0';
-            ptr_ = inline_buf_;
-            size_ = value.size;
-        } else {
-            heap_.assign(value.data, value.size);
-            ptr_ = heap_.c_str();
-            size_ = heap_.size();
-        }
-    }
-
-    [[nodiscard]] const char* c_str() const noexcept { return ptr_; }
-    [[nodiscard]] std::size_t size() const noexcept { return size_; }
-
-private:
-    char inline_buf_[256];
-    std::string heap_;
-    const char* ptr_{};
-    std::size_t size_{};
-};
-
 void ABC_CALL Text(void*, abi::StringViewV1 value) {
     if (value.data == nullptr || value.size == 0) {
         ImGui::TextUnformatted("", "");
@@ -759,7 +955,7 @@ int ABC_CALL ButtonEnabled(
 int ABC_CALL ButtonSelected(
     void*, abi::StringViewV1 label, float width, float height,
     int selected, int enabled) {
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     const char* const visible_end = ImGui::FindRenderedTextEnd(text.c_str());
     const auto& style = ImGui::GetStyle();
     const float natural_width = ImGui::CalcTextSize(text.c_str(),visible_end).x + style.FramePadding.x*2;
@@ -769,9 +965,10 @@ int ABC_CALL ButtonSelected(
     for (const char* cursor = text.c_str(); cursor < visible_end;) {
         const char* end = ImGui::GetFont()->CalcWordWrapPositionA(
             ImGui::GetFontSize()/ImGui::GetFont()->FontSize,cursor,visible_end,wrap_width);
-        if (end == cursor) {
+        // ImGui may force one byte of progress when even the first glyph is too wide.
+        if (end == cursor || (end < visible_end && (static_cast<unsigned char>(*end) & 0xc0U) == 0x80U)) {
             unsigned int character{};
-            end += (std::max)(1,ImTextCharFromUtf8(&character,cursor,visible_end));
+            end = cursor + (std::max)(1, ImTextCharFromUtf8(&character, cursor, visible_end));
         }
         wrapped.append(cursor,end);
         cursor = end;
@@ -781,7 +978,7 @@ int ABC_CALL ButtonSelected(
     }
     // Preserve the original ID when wrapping or changing selection state.
     wrapped += "###";
-    wrapped += text;
+    wrapped.append(text.c_str(), text.size());
     if (selected != 0) {
         const auto& theme = PlatformUiTheme();
         ImGui::PushStyleColor(ImGuiCol_Button,ThemeColor(theme.accent));
@@ -827,7 +1024,7 @@ int ABC_CALL TextLink(
     try {
         const std::string destination = Copy(url);
         if (!IsExternalHttpUrl(destination)) return 0;
-        const std::string text = Copy(label);
+        const SmallCString text(label);
         return ImGui::TextLink(text.c_str()) && QueueExternalUrl(destination) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -878,14 +1075,14 @@ ImGuiTabItemFlags ToImGuiTabItemFlags(const std::uint32_t flags) noexcept {
 
 int ABC_CALL BeginTabBar(
     void*, abi::StringViewV1 id, const std::uint32_t flags) {
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     return glass::BeginTabBar(text.c_str(), ToImGuiTabBarFlags(flags)) ? 1 : 0;
 }
 
 int ABC_CALL BeginTabItem(
     void*, abi::StringViewV1 label, int* open, const std::uint32_t flags,
     const int enabled) {
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     bool visible = open == nullptr || *open != 0;
     if (enabled == 0) ImGui::BeginDisabled();
     const bool result = ImGui::BeginTabItem(
@@ -906,7 +1103,7 @@ void ABC_CALL EndTabBar(void*) { glass::EndTabBar(); }
 
 int ABC_CALL Checkbox(void*, abi::StringViewV1 label, int* value) {
     if (value == nullptr) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     bool checked = *value != 0;
     const bool changed = glass::Switch(text.c_str(), &checked);
     *value = checked ? 1 : 0;
@@ -915,7 +1112,7 @@ int ABC_CALL Checkbox(void*, abi::StringViewV1 label, int* value) {
 
 int ABC_CALL CheckboxSquare(void*, abi::StringViewV1 label, int* value) {
     if (value == nullptr) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     bool checked = *value != 0;
     const bool changed = ImGui::Checkbox(text.c_str(), &checked);
     *value = checked ? 1 : 0;
@@ -926,7 +1123,7 @@ int ABC_CALL SliderFloat(
     void*, abi::StringViewV1 label, float* value, float minimum, float maximum) {
     if (value == nullptr || !std::isfinite(minimum) || !std::isfinite(maximum) ||
         minimum >= maximum) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     return glass::SliderFloat(text.c_str(), value, minimum, maximum) ? 1 : 0;
 }
 
@@ -935,27 +1132,67 @@ int ABC_CALL SliderFloatEnabled(
     float minimum, float maximum, int enabled) {
     if (value == nullptr || !std::isfinite(minimum) || !std::isfinite(maximum) ||
         minimum >= maximum) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     ImGui::BeginDisabled(enabled == 0);
     const bool changed = glass::SliderFloat(text.c_str(), value, minimum, maximum);
     ImGui::EndDisabled();
     return enabled != 0 && changed ? 1 : 0;
 }
 
+bool EditUInt32(const char* label, std::uint32_t& value) {
+    // InputScalar parses through %u, which can wrap before the host sees the number.
+    char buffer[64];
+    ImFormatString(buffer, sizeof(buffer), "%u", value);
+    if (!ImGui::InputText(label, buffer, sizeof(buffer), ImGuiInputTextFlags_AutoSelectAll)) return false;
+
+    ImStrTrimBlanks(buffer);
+    std::string_view digits(buffer);
+    if (digits.starts_with('+')) digits.remove_prefix(1);
+    std::uint32_t next{};
+    const auto end = digits.data() + digits.size();
+    const auto parsed = std::from_chars(digits.data(), end, next);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || next == value) return false;
+    value = next;
+    return true;
+}
+
 int ABC_CALL InputUInt32(
     void*, abi::StringViewV1 label, std::uint32_t* value,
     std::uint32_t step, std::uint32_t step_fast) {
     if (value == nullptr) return 0;
-    const std::string text = Copy(label);
-    ImU32 input = static_cast<ImU32>(*value);
-    const ImU32 small_step = static_cast<ImU32>(step);
-    const ImU32 fast_step = static_cast<ImU32>(step_fast);
-    const bool changed = ImGui::InputScalar(
-        text.c_str(), ImGuiDataType_U32, &input,
-        step == 0U ? nullptr : &small_step,
-        step_fast == 0U ? nullptr : &fast_step,
-        "%u");
-    if (changed) *value = static_cast<std::uint32_t>(input);
+    const SmallCString text(label);
+    if (step == 0U) return EditUInt32(text.c_str(), *value) ? 1 : 0;
+
+    const auto& style = ImGui::GetStyle();
+    const float size = ImGui::GetFrameHeight();
+    const float gap = style.ItemInnerSpacing.x;
+    ImGui::BeginGroup();
+    ImGui::PushID(text.c_str());
+    ImGui::SetNextItemWidth((std::max)(1.0F, ImGui::CalcItemWidth() - 2.0F * (size + gap)));
+    // InputText can replay an edit the plugin rejected when a step button takes focus.
+    const ImU32 step_base = *value;
+    bool changed = EditUInt32("", *value);
+
+    const ImU32 delta = ImGui::GetIO().KeyCtrl && step_fast != 0U ? step_fast : step;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.y, style.FramePadding.y));
+    ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+    for (const char* op : {"-", "+"}) {
+        ImGui::SameLine(0.0F, gap);
+        if (ImGui::Button(op, ImVec2(size, size))) {
+            ImGui::DataTypeApplyOp(ImGuiDataType_U32, *op, value, &step_base, &delta);
+            changed = *value != step_base;
+        }
+    }
+    ImGui::PopItemFlag();
+    ImGui::PopStyleVar();
+    const char* const visible_end = ImGui::FindRenderedTextEnd(text.c_str());
+    if (visible_end != text.c_str()) {
+        ImGui::SameLine(0.0F, gap);
+        ImGui::TextUnformatted(text.c_str(), visible_end);
+    }
+    ImGui::PopID();
+    ImGui::EndGroup();
+    if (changed) ImGui::MarkItemEdited(ImGui::GetItemID());
     return changed ? 1 : 0;
 }
 
@@ -966,7 +1203,7 @@ void ABC_CALL SetNextItemWidth(void*, float width) {
 int ABC_CALL InputDouble(
     void*, abi::StringViewV1 label, double* value, double step, double step_fast) {
     if (value == nullptr) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     return ImGui::InputDouble(text.c_str(), value, step, step_fast, "%.17g") ? 1 : 0;
 }
 
@@ -987,7 +1224,7 @@ int ABC_CALL InputText(
         std::find(buffer, buffer + buffer_capacity, '\0') == buffer + buffer_capacity) {
         return 0;
     }
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     ImGuiInputTextFlags imgui_flags = ImGuiInputTextFlags_None;
     ImGuiInputTextCallback callback{};
     if ((flags & abi::kUI_TEXT_INPUT_V1_DIGITS) != 0) {
@@ -1007,7 +1244,7 @@ int ABC_CALL DeveloperModeEnabled(void*) {
 
 int ABC_CALL ColorEdit4(void*, abi::StringViewV1 label, float rgba[4]) {
     if (rgba == nullptr) return 0;
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     return ImGui::ColorEdit4(text.c_str(), rgba) ? 1 : 0;
 }
 
@@ -1015,14 +1252,14 @@ void ABC_CALL Separator(void*) { ImGui::Separator(); }
 
 int ABC_CALL BeginChild(
     void*, abi::StringViewV1 id, float width, float height, std::uint32_t flags) {
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     return ImGui::BeginChild(
         text.c_str(), ImVec2(width, height), static_cast<ImGuiChildFlags>(flags)) ? 1 : 0;
 }
 
 int ABC_CALL BeginChildAutoFitY(
     void*, abi::StringViewV1 id, float width, float max_height) {
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     const float available_height = ImGui::GetContentRegionAvail().y;
     float height_limit = std::isfinite(available_height)
         ? (std::max)(1.0F, available_height) : 1.0F;
@@ -1047,7 +1284,7 @@ int ABC_CALL BeginTable(
         abi::kUI_TABLE_V1_SIZING_STRETCH_PROP;
     if (columns <= 0 || (flags & ~kKnownFlags) != 0 ||
         (flags & kKnownFlags) == kKnownFlags) return 0;
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     ImGuiTableFlags imgui_flags = ImGuiTableFlags_None;
     if ((flags & abi::kUI_TABLE_V1_SIZING_FIXED_FIT) != 0) {
         imgui_flags |= ImGuiTableFlags_SizingFixedFit;
@@ -1067,20 +1304,20 @@ int ABC_CALL TableNextColumn(void*) { return ImGui::TableNextColumn() ? 1 : 0; }
 void ABC_CALL EndTable(void*) { ImGui::EndTable(); }
 
 int ABC_CALL BeginMenu(void*, abi::StringViewV1 label, int enabled) {
-    const std::string text = Copy(label);
+    const SmallCString text(label);
     return ImGui::BeginMenu(text.c_str(), enabled != 0) ? 1 : 0;
 }
 
 void ABC_CALL EndMenu(void*) { ImGui::EndMenu(); }
 
 void ABC_CALL OpenPopup(void*, abi::StringViewV1 id) {
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     ImGui::OpenPopup(text.c_str());
 }
 
 int ABC_CALL BeginPopupModal(
     void*, abi::StringViewV1 id, int* open, std::uint32_t flags) {
-    const std::string text = Copy(id);
+    const SmallCString text(id);
     bool visible = open == nullptr || *open != 0;
     const int result = ImGui::BeginPopupModal(
         text.c_str(), open == nullptr ? nullptr : &visible, static_cast<ImGuiWindowFlags>(flags)) ? 1 : 0;
@@ -1555,12 +1792,11 @@ void ABC_CALL OverlayText(void*, float x, float y, abi::StringViewV1 value,
         value.data, value.data + value.size);
 }
 
-int ABC_CALL DrawScreenPrimitives(
-    void*, const abi::UiScreenPrimitiveV1* primitives, const std::size_t count) {
+int DrawPrimitives(ImDrawList* draw_list, const ImVec2 origin,
+    const abi::UiScreenPrimitiveV1* primitives, const std::size_t count) {
     constexpr std::size_t kMaximumPrimitives = 1U << 20U;
     if (primitives == nullptr || count == 0 || count > kMaximumPrimitives)
         return 0;
-    ImDrawList* draw_list = ImGui::GetBackgroundDrawList();
     for (std::size_t index{}; index != count; ++index) {
         const auto& primitive = primitives[index];
         if (primitive.struct_size < sizeof(primitive) ||
@@ -1568,10 +1804,10 @@ int ABC_CALL DrawScreenPrimitives(
             !std::isfinite(primitive.width) || !std::isfinite(primitive.height) ||
             !std::isfinite(primitive.thickness))
             return 0;
-        const ImVec2 first(primitive.x, primitive.y);
+        const ImVec2 first(origin.x + primitive.x, origin.y + primitive.y);
         if (primitive.kind == abi::kUI_SCREEN_PRIMITIVE_V1_LINE) {
             draw_list->AddLine(
-                first, ImVec2(primitive.width, primitive.height),
+                first, ImVec2(origin.x + primitive.width, origin.y + primitive.height),
                 primitive.color_rgba,
                 primitive.thickness > 0.0F ? primitive.thickness : 1.0F);
         } else if (primitive.kind == abi::kUI_SCREEN_PRIMITIVE_V1_FILLED_RECT) {
@@ -1597,6 +1833,45 @@ int ABC_CALL DrawScreenPrimitives(
     }
     return 1;
 }
+
+int ABC_CALL DrawScreenPrimitives(
+    void*, const abi::UiScreenPrimitiveV1* primitives, const std::size_t count) {
+    return DrawPrimitives(ImGui::GetBackgroundDrawList(), {}, primitives, count);
+}
+
+#if ABC_SDK_UI_HAS_ITEM_DRAWING
+int ABC_CALL ItemHoverFraction(void*, float* fraction) {
+    if (!fraction || !ImGui::IsItemHovered()) return 0;
+    const float width = ImGui::GetItemRectSize().x;
+    if (width <= 0.0F) return 0;
+    *fraction = std::clamp((ImGui::GetMousePos().x - ImGui::GetItemRectMin().x) / width,
+        0.0F, 1.0F);
+    return 1;
+}
+
+int ABC_CALL DrawItemPrimitives(
+    void*, const abi::UiScreenPrimitiveV1* primitives, const std::size_t count) {
+    if (!ImGui::IsItemVisible()) return 0;
+    auto* list = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetItemRectMin();
+    list->PushClipRect(origin, ImGui::GetItemRectMax(), true);
+    struct RestoreClip {
+        ImDrawList* list;
+        ~RestoreClip() { list->PopClipRect(); }
+    } restore{list};
+    return DrawPrimitives(list, origin, primitives, count);
+}
+
+int ABC_CALL ItemPointer(void*, float* x, float* y, std::int32_t* pressed) {
+    if (!x || !y || !pressed || !ImGui::IsItemHovered()) return 0;
+    const auto origin = ImGui::GetItemRectMin();
+    const auto mouse = ImGui::GetMousePos();
+    *x = mouse.x - origin.x;
+    *y = mouse.y - origin.y;
+    *pressed = ImGui::IsMouseClicked(ImGuiMouseButton_Left) ? 1 : 0;
+    return 1;
+}
+#endif
 
 #if ABC_SDK_UI_HAS_LAYOUT
 int ABC_CALL GetLayoutMetrics(void*, abi::UiLayoutMetricsV1* metrics) {
@@ -1628,8 +1903,8 @@ int ABC_CALL Combo(void*, abi::StringViewV1 label,
         if (items == nullptr || selected_index == nullptr || item_count == 0U ||
             item_count > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
             *selected_index >= item_count) return 0;
-        const std::string label_text = Copy(label);
-        const std::string preview = Copy(items[*selected_index]);
+        const SmallCString label_text(label);
+        const SmallCString preview(items[*selected_index]);
         bool changed{};
         if (ImGui::BeginCombo(label_text.c_str(), preview.c_str())) {
             struct EndCombo {
@@ -1644,7 +1919,7 @@ int ABC_CALL Combo(void*, abi::StringViewV1 label,
             while (clipper.Step()) {
                 for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                     const auto index = static_cast<std::size_t>(i);
-                    const std::string text = Copy(items[index]);
+                    const SmallCString text(items[index]);
                     const bool selected = index == *selected_index;
                     ImGui::PushID(i);
                     if (ImGui::Selectable(text.c_str(), selected) && !selected) {
@@ -1686,6 +1961,9 @@ const abi::UiServiceV1 kUiService{
 #if ABC_SDK_UI_HAS_COMBO
     , Combo
 #endif
+#if ABC_SDK_UI_HAS_ITEM_DRAWING
+    , ItemHoverFraction, DrawItemPrimitives, ItemPointer
+#endif
 };
 
 }  // namespace
@@ -1712,6 +1990,7 @@ void SetHostUiAllHidden(bool hidden) noexcept {
 }
 
 bool HostUiAllHidden() noexcept { return g_all_hidden.load(); }
+bool HostUiHasPresentedWindow() noexcept { return g_presented_window.load(); }
 
 void RequestHostUiManagementExpansion() noexcept {
     g_management_expansion_requested.store(true);
@@ -1781,7 +2060,13 @@ void SetHostUiCurrentWindowLocked(const bool locked) noexcept {
     g_window_locks[window->ID] = locked;
 }
 
+void SetHostUiNavigationBounds(const ImRect& bounds) noexcept {
+    g_navigation_bounds = bounds;
+}
+
 void PrepareHostUiFrame() noexcept {
+    g_navigation_bounds = {};
+    g_presented_window.store(false);
     g_apply_menu_state.Set(!g_all_hidden.load() && g_menu_state_pending.exchange(false));
     g_frame_menus_collapsed.Set(g_menus_collapsed.load());
 }

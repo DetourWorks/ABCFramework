@@ -152,6 +152,11 @@ public:
     [[nodiscard]] abi::StatusV1 CancelTask(
         const ScopedPluginServiceOwner& owner, abi::GenerationHandleV1 handle) noexcept;
 
+#if ABC_SDK_HAS_UE5
+    [[nodiscard]] static bool IsCurrentGameCallback(const PluginScope& scope) noexcept;
+    [[nodiscard]] abi::StatusV1 RequestCameraControl(PluginScope& scope, std::uint32_t priority);
+#endif
+
     [[nodiscard]] abi::StatusV1 RegisterGameStopCleanup(
         const ScopedPluginServiceOwner& owner, abi::GameStopCleanupV1 callback,
         void* callback_user, abi::GenerationHandleV1* handle) noexcept;

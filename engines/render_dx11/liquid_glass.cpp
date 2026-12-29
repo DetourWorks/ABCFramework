@@ -1,7 +1,7 @@
 #include <abc/liquid_glass.hpp>
 #include <abc/render_glass_internal.hpp>
 #include <backends/imgui_impl_dx11.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -13,6 +13,67 @@ namespace glass {
 namespace {
 using Microsoft::WRL::ComPtr;
 using namespace detail;
+// External callbacks can replace constants and samplers outside the
+// ImGui slots, even when the caller already bound the render target.
+// On D3D11.1 preserve buffer ranges as well as buffer identities.
+struct CallbackBindings final {
+    static constexpr UINT kBuffers = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+    static constexpr UINT kSamplers = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
+    struct Stage {
+        ID3D11Buffer* buffers[kBuffers];
+        UINT offsets[kBuffers];
+        UINT sizes[kBuffers];
+        ID3D11SamplerState* samplers[kSamplers];
+    } stages[6];
+    ID3D11DeviceContext* context;
+    ComPtr<ID3D11DeviceContext1> ranged;
+
+    explicit CallbackBindings(ID3D11DeviceContext* ctx) noexcept : context(ctx) {
+        if (!ctx) return;
+        ctx->QueryInterface(IID_PPV_ARGS(&ranged));
+        for (UINT i = 0; i < std::size(stages); ++i) {
+            auto& s = stages[i];
+            if (ranged) {
+                (ranged.Get()->*methods[i].get_ranges)(0, kBuffers, s.buffers, s.offsets, s.sizes);
+            } else {
+                (context->*methods[i].get_buffers)(0, kBuffers, s.buffers);
+            }
+            (context->*methods[i].get_samplers)(0, kSamplers, s.samplers);
+        }
+    }
+    ~CallbackBindings() {
+        if (!context) return;
+        for (UINT i = 0; i < std::size(stages); ++i) {
+            auto& s = stages[i];
+            if (ranged) {
+                (ranged.Get()->*methods[i].set_ranges)(0, kBuffers, s.buffers, s.offsets, s.sizes);
+            } else {
+                (context->*methods[i].set_buffers)(0, kBuffers, s.buffers);
+            }
+            (context->*methods[i].set_samplers)(0, kSamplers, s.samplers);
+            for (auto* buffer : s.buffers) if (buffer) buffer->Release();
+            for (auto* sampler : s.samplers) if (sampler) sampler->Release();
+        }
+    }
+private:
+    struct Methods {
+        decltype(&ID3D11DeviceContext::VSGetConstantBuffers) get_buffers;
+        decltype(&ID3D11DeviceContext::VSSetConstantBuffers) set_buffers;
+        decltype(&ID3D11DeviceContext1::VSGetConstantBuffers1) get_ranges;
+        decltype(&ID3D11DeviceContext1::VSSetConstantBuffers1) set_ranges;
+        decltype(&ID3D11DeviceContext::VSGetSamplers) get_samplers;
+        decltype(&ID3D11DeviceContext::VSSetSamplers) set_samplers;
+    };
+#define ABC_DX11_STAGE(stage) \
+    { &ID3D11DeviceContext::stage##GetConstantBuffers, &ID3D11DeviceContext::stage##SetConstantBuffers, \
+      &ID3D11DeviceContext1::stage##GetConstantBuffers1, &ID3D11DeviceContext1::stage##SetConstantBuffers1, \
+      &ID3D11DeviceContext::stage##GetSamplers, &ID3D11DeviceContext::stage##SetSamplers }
+    static constexpr Methods methods[]{
+        ABC_DX11_STAGE(VS), ABC_DX11_STAGE(PS), ABC_DX11_STAGE(GS),
+        ABC_DX11_STAGE(HS), ABC_DX11_STAGE(DS), ABC_DX11_STAGE(CS)};
+#undef ABC_DX11_STAGE
+};
+
 struct RenderTarget final {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> view;
@@ -30,7 +91,7 @@ struct Renderer final {
     ComPtr<ID3D11PixelShader> blur;
     ComPtr<ID3D11PixelShader> glass;
     ComPtr<ID3D11Buffer> glass_constants;
-    ComPtr<ID3D11Buffer> pass_constants;
+    std::array<ComPtr<ID3D11Buffer>, std::size(kBlurPasses)> pass_constants;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11BlendState> opaque;
     ComPtr<ID3D11BlendState> blend;
@@ -38,6 +99,7 @@ struct Renderer final {
     ComPtr<ID3D11DepthStencilState> depth_off;
     ComPtr<ID3D11Texture2D> backdrop;
     ComPtr<ID3D11ShaderResourceView> backdrop_view;
+    D3D11_VIEWPORT surface_viewport{};
     UINT backdrop_width{};
     UINT backdrop_height{};
     DXGI_FORMAT backdrop_format{DXGI_FORMAT_UNKNOWN};
@@ -103,6 +165,7 @@ bool EnsureTargets(Renderer& renderer, const D3D11_TEXTURE2D_DESC& source) noexc
             renderer.backdrop_view.Reset();
             return false;
         }
+        renderer.pass_constants = {};
         renderer.backdrop_width = source.Width;
         renderer.backdrop_height = source.Height;
         renderer.backdrop_format = source.Format;
@@ -147,6 +210,27 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
     const CapturePlan plan = PlanCapture(*command, {description.Width, description.Height},
         {renderer->half.width, renderer->half.height}, {renderer->quarter.width, renderer->quarter.height});
     if (!HasPixels(plan.copy)) return;
+    const RenderTarget* const levels[LevelCount]{nullptr, &renderer->half, &renderer->half_scratch,
+        &renderer->quarter, &renderer->scratch};
+    // The sample spacing changes only on resize. Prepare the required passes
+    // before touching the host pipeline, including any newly requested deep blur.
+    if (plan.count && !renderer->pass_constants[plan.count - 1]) {
+        D3D11_BUFFER_DESC buffer{};
+        buffer.ByteWidth = sizeof(PassConstants);
+        buffer.Usage = D3D11_USAGE_IMMUTABLE;
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        for (std::size_t i = 0; i < plan.count; ++i) {
+            if (renderer->pass_constants[i]) continue;
+            const BlurPass& pass = kBlurPasses[i];
+            const RenderTarget* source = levels[pass.source];
+            const PassConstants constants{{
+                1.0f / static_cast<float>(source ? source->width : description.Width),
+                1.0f / static_cast<float>(source ? source->height : description.Height),
+                pass.dx, pass.dy}, {pass.spread}};
+            const D3D11_SUBRESOURCE_DATA initial{&constants};
+            if (FAILED(renderer->device->CreateBuffer(&buffer, &initial, &renderer->pass_constants[i]))) return;
+        }
+    }
     ID3D11ShaderResourceView* const unbound[3]{};
     context->PSSetShaderResources(0, 3, unbound);
     const RECT& r = plan.copy;
@@ -172,36 +256,38 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
     context->OMSetBlendState(renderer->opaque.Get(), blend_factor, 0xffffffffU);
     context->OMSetDepthStencilState(renderer->depth_off.Get(), 0);
     context->RSSetState(renderer->pass_rasterizer.Get());
-    context->PSSetConstantBuffers(0, 1, renderer->pass_constants.GetAddressOf());
-    const RenderTarget* const levels[LevelCount]{nullptr, &renderer->half, &renderer->half_scratch,
-        &renderer->quarter, &renderer->scratch};
     UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
     context->RSGetViewports(&viewport_count, viewports.data());
+    ID3D11PixelShader* active_shader{};
+    const RenderTarget* previous{};
     for (std::size_t i = 0; i < plan.count; ++i) {
         if (!HasPixels(plan.passes[i])) continue;
         const BlurPass& pass = kBlurPasses[i];
         const RenderTarget* source = levels[pass.source];
         const RenderTarget& target = *levels[pass.target];
         ID3D11ShaderResourceView* srv = source ? source->resource.Get() : renderer->backdrop_view.Get();
-        context->PSSetShaderResources(0, 3, unbound);
+        // Only slot zero is rebound by a blur pass. The initial copy
+        // already cleared all three glass inputs.
+        if (previous) context->PSSetShaderResources(0, 1, unbound);
         context->OMSetRenderTargets(1, target.view.GetAddressOf(), nullptr);
-        const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target.width),
-            static_cast<float>(target.height), 0.0f, 1.0f};
-        context->RSSetViewports(1, &viewport);
-        PassConstants constants;
-        constants.texel[0] = 1.0f / static_cast<float>(source ? source->width : description.Width);
-        constants.texel[1] = 1.0f / static_cast<float>(source ? source->height : description.Height);
-        constants.texel[2] = pass.dx;
-        constants.texel[3] = pass.dy;
-        constants.pass[0] = pass.spread;
-        Upload(context, renderer->pass_constants.Get(), constants);
-        context->PSSetShader(pass.spread ? renderer->blur.Get() : renderer->downsample.Get(), nullptr, 0);
+        if (!previous || previous->width != target.width || previous->height != target.height) {
+            const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(target.width),
+                static_cast<float>(target.height), 0.0f, 1.0f};
+            context->RSSetViewports(1, &viewport);
+            previous = &target;
+        }
+        context->PSSetConstantBuffers(0, 1, renderer->pass_constants[i].GetAddressOf());
+        auto* const shader = pass.spread ? renderer->blur.Get() : renderer->downsample.Get();
+        if (shader != active_shader) {
+            context->PSSetShader(shader, nullptr, 0);
+            active_shader = shader;
+        }
         context->PSSetShaderResources(0, 1, &srv);
         context->RSSetScissorRects(1, &plan.passes[i]);
         context->Draw(3, 0);
     }
-    context->PSSetShaderResources(0, 3, unbound);
+    context->PSSetShaderResources(0, 1, unbound);
     context->OMSetRenderTargets(1, output.GetAddressOf(), depth.Get());
     context->RSSetViewports(viewport_count, viewports.data());
     renderer->captured_frame = command->frame;
@@ -209,16 +295,19 @@ void CaptureCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
 }
 
 void SurfaceCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
-    const auto* const recorded = static_cast<const Command*>(draw_command->UserCallbackData);
-    if (recorded == nullptr) return;
+    const auto* const command = static_cast<const Command*>(draw_command->UserCallbackData);
     Renderer* const renderer = g_renderer.get();
-    const Command* const command = recorded;
-    if (renderer == nullptr) return;
+    if (command == nullptr || renderer == nullptr) return;
     ID3D11DeviceContext* const context = renderer->context.Get();
-    UINT viewport_count = 1;
-    D3D11_VIEWPORT viewport{};
-    context->RSGetViewports(&viewport_count, &viewport);
-    if (viewport_count == 0 || viewport.Width <= 0.0f || viewport.Height <= 0.0f) return;
+    // The viewport stays fixed within a consecutive run of glass panes.
+    // Every capture, ImGui draw or foreign callback ends the run.
+    auto& viewport = renderer->surface_viewport;
+    if (!command->can_reuse_surface_state) {
+        UINT viewport_count = 1;
+        context->RSGetViewports(&viewport_count, &viewport);
+        if (viewport_count == 0) viewport = {};
+    }
+    if (viewport.Width <= 0.0f || viewport.Height <= 0.0f) return;
     GlassConstants constants = command->constants;
     constants.screen[0] = viewport.Width;
     constants.screen[1] = viewport.Height;
@@ -235,22 +324,26 @@ void SurfaceCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
         constants.light[3] = 1.0f;
     }
     Upload(context, renderer->glass_constants.Get(), constants);
-    context->IASetInputLayout(nullptr);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    context->VSSetShader(renderer->quad.Get(), nullptr, 0);
-    context->PSSetShader(renderer->glass.Get(), nullptr, 0);
-    context->VSSetConstantBuffers(0, 1, renderer->glass_constants.GetAddressOf());
-    context->PSSetConstantBuffers(0, 1, renderer->glass_constants.GetAddressOf());
-    ID3D11ShaderResourceView* resources[3]{};
-    if (backdrop_ready) {
-        resources[0] = renderer->desktop_sharp ? renderer->desktop_views[0].Get() : renderer->backdrop_view.Get();
-        resources[1] = renderer->desktop_blur ? renderer->desktop_views[2].Get() : renderer->quarter.resource.Get();
-        resources[2] = renderer->desktop_blur ? renderer->desktop_views[1].Get() : renderer->half.resource.Get();
+    // Adjacent glass commands use the same backdrop and pipeline. Captures,
+    // ordinary geometry and foreign callbacks all end a run in BoundFrameCaptures.
+    if (!command->can_reuse_surface_state) {
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context->VSSetShader(renderer->quad.Get(), nullptr, 0);
+        context->PSSetShader(renderer->glass.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, renderer->glass_constants.GetAddressOf());
+        context->PSSetConstantBuffers(0, 1, renderer->glass_constants.GetAddressOf());
+        ID3D11ShaderResourceView* resources[3]{};
+        if (backdrop_ready) {
+            resources[0] = renderer->desktop_sharp ? renderer->desktop_views[0].Get() : renderer->backdrop_view.Get();
+            resources[1] = renderer->desktop_blur ? renderer->desktop_views[2].Get() : renderer->quarter.resource.Get();
+            resources[2] = renderer->desktop_blur ? renderer->desktop_views[1].Get() : renderer->half.resource.Get();
+        }
+        context->PSSetShaderResources(0, 3, resources);
+        context->PSSetSamplers(0, 1, renderer->sampler.GetAddressOf());
+        const float blend_factor[4]{};
+        context->OMSetBlendState(renderer->blend.Get(), blend_factor, 0xffffffffU);
     }
-    context->PSSetShaderResources(0, 3, resources);
-    context->PSSetSamplers(0, 1, renderer->sampler.GetAddressOf());
-    const float blend_factor[4]{};
-    context->OMSetBlendState(renderer->blend.Get(), blend_factor, 0xffffffffU);
     D3D11_RECT scissor{0, 0, static_cast<LONG>(viewport.Width),
         static_cast<LONG>(viewport.Height)};
     if (command->clip) {
@@ -258,12 +351,16 @@ void SurfaceCallback(const ImDrawList*, const ImDrawCmd* draw_command) {
         scissor.top = (std::max)(0L, static_cast<LONG>(draw_command->ClipRect.y));
         scissor.right = (std::min)(scissor.right, static_cast<LONG>(draw_command->ClipRect.z));
         scissor.bottom = (std::min)(scissor.bottom, static_cast<LONG>(draw_command->ClipRect.w));
-        if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) return;
     }
-    context->RSSetScissorRects(1, &scissor);
-    context->Draw(4, 0);
-    ID3D11ShaderResourceView* const unbound[3]{};
-    context->PSSetShaderResources(0, 3, unbound);
+    if (scissor.right > scissor.left && scissor.bottom > scissor.top) {
+        context->RSSetScissorRects(1, &scissor);
+        context->Draw(4, 0);
+    }
+    // A fully clipped last pane still owns the bindings for its run.
+    if (!command->followed_by_surface) {
+        ID3D11ShaderResourceView* const unbound[3]{};
+        context->PSSetShaderResources(0, 3, unbound);
+    }
 }
 
 
@@ -296,8 +393,6 @@ bool InitializeRenderer(ID3D11Device* device, ID3D11DeviceContext* context,
         buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         buffer.ByteWidth = sizeof(GlassConstants);
         if (FAILED(device->CreateBuffer(&buffer, nullptr, &renderer->glass_constants))) return false;
-        buffer.ByteWidth = sizeof(PassConstants);
-        if (FAILED(device->CreateBuffer(&buffer, nullptr, &renderer->pass_constants))) return false;
 
         D3D11_SAMPLER_DESC sampler{};
         sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -342,7 +437,7 @@ bool InitializeRenderer(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
-    ID3D11RenderTargetView* target) noexcept {
+    ID3D11RenderTargetView* target, bool replay) noexcept {
     if (context == nullptr || data == nullptr) return;
     // A hidden UI has no lists to submit. Leave the game's pipeline untouched;
     // callback-only lists still need submission even when they have no vertices.
@@ -351,48 +446,80 @@ void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
     // Only the ImGui and glass shaders are known to write PS slots 0..2
     // exclusively. An external callback may also populate previously null
     // slots, in which case the entire input table must be restored.
-    const auto known_callbacks = [&] {
-        for (const ImDrawList* list : data->CmdLists) {
-            for (const ImDrawCmd& draw : list->CmdBuffer) {
-                const auto fn = draw.UserCallback;
-                if (fn && fn != ImDrawCallback_ResetRenderState &&
-                    fn != CaptureCallback && fn != SurfaceCallback) return false;
-            }
-        }
-        return true;
+    detail::DrawCallbackScope callbacks;
+    if (!callbacks.Prepare(*data, replay)) return;
+    const bool known = !callbacks.HasExternal();
+    // A render-only back buffer cannot be bound as an SRV. On that common
+    // path there is no input alias for OMSetRenderTargets to clear.
+    const auto needs_all_inputs = [&] {
+        if (!known) return true;
+        if (!target) return false;
+        ComPtr<ID3D11Resource> resource;
+        target->GetResource(&resource);
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(resource.As(&texture))) return true;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        return (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
     };
+    CallbackBindings callback_bindings(known ? nullptr : context);
     // Save once per submission, rather than issuing COM queries for every
     // card. Preserve outputs before binding the overlay: DX11 automatically
     // clears any SRV of the same texture when it becomes a render target.
     struct MaterialBindings final {
         enum : UINT { kResources = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, kUavs = 64 }; // D3D11.1; feature level 11.0 uses eight.
         ID3D11DeviceContext* context;
-        ID3D11Buffer* constants{};
+        ComPtr<ID3D11DeviceContext1> ranged;
+        ComPtr<ID3D11Buffer> vertex_constants;
+        ComPtr<ID3D11Buffer> pixel_constants;
+        UINT vertex_begin{}, vertex_size{}, pixel_begin{}, pixel_size{};
         ID3D11HullShader* hull{};
         ID3D11DomainShader* domain{};
         ID3D11ComputeShader* compute{};
         ID3D11ClassInstance* instances[3][D3D11_SHADER_MAX_INTERFACES]{};
         UINT instance_counts[3]{D3D11_SHADER_MAX_INTERFACES,
             D3D11_SHADER_MAX_INTERFACES, D3D11_SHADER_MAX_INTERFACES};
-        ID3D11ShaderResourceView* resources[6][kResources]{};
-        UINT restore_counts[6]{3};
+        // The Get calls populate the requested slots, including null entries.
+        // Unqueried slots never enter the restore or release ranges.
+        ID3D11ShaderResourceView* resources[6][kResources];
+        UINT restore_counts[6]{};
         ID3D11RenderTargetView* outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
         ID3D11DepthStencilView* depth{};
-        ID3D11UnorderedAccessView* output_uavs[kUavs]{};
-        ID3D11UnorderedAccessView* compute_uavs[kUavs]{};
+        ID3D11UnorderedAccessView* output_uavs[kUavs];
+        ID3D11UnorderedAccessView* compute_uavs[kUavs];
         UINT output_count{};
-        UINT uav_count{};
-        bool full_inputs{};
+        UINT output_uav_count{};
+        UINT compute_uav_count{};
 
-        MaterialBindings(ID3D11DeviceContext* value, bool bind_target, bool trim) noexcept
-            : context(value), full_inputs(bind_target) {
+        bool external;
+        bool save_materials;
+
+        MaterialBindings(ID3D11DeviceContext* value, bool full_inputs, const detail::DrawCallbackScope& callbacks) noexcept
+            : context(value), external(callbacks.HasExternal()), save_materials(external || callbacks.HasMaterials()) {
+            const bool trim = !external;
             // ImGui's DX11 backend clears HS/DS/CS during setup but only
             // backs up VS/PS/GS. Preserve dynamic-linkage instances as well.
             context->HSGetShader(&hull, instances[0], &instance_counts[0]);
             context->DSGetShader(&domain, instances[1], &instance_counts[1]);
             context->CSGetShader(&compute, instances[2], &instance_counts[2]);
-            context->PSGetConstantBuffers(0, 1, &constants);
-            context->PSGetShaderResources(0, full_inputs ? kResources : 3, resources[0]);
+            // Plain ImGui only touches PS slot zero and backs it up itself.
+            // A target alias still requires the original inputs before OMSetRenderTargets.
+            // The ImGui backend restores the VS buffer with SetConstantBuffers,
+            // which resets its D3D11.1 range. Glass also replaces PS slot zero.
+            // Foreign callbacks already have a complete CallbackBindings backup.
+            if (!external) {
+                if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) {
+                    ranged->VSGetConstantBuffers1(0, 1, &vertex_constants, &vertex_begin, &vertex_size);
+                    if (save_materials) {
+                        ranged->PSGetConstantBuffers1(0, 1, &pixel_constants, &pixel_begin, &pixel_size);
+                    }
+                } else if (save_materials) {
+                    context->PSGetConstantBuffers(0, 1, &pixel_constants);
+                }
+            }
+            if (save_materials) restore_counts[0] = 3;
+            if (full_inputs || save_materials)
+                context->PSGetShaderResources(0, full_inputs ? kResources : 3, resources[0]);
             if (full_inputs) {
                 context->VSGetShaderResources(0, kResources, resources[1]);
                 context->GSGetShaderResources(0, kResources, resources[2]);
@@ -418,12 +545,17 @@ void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
             context->GetDevice(&device);
             const auto level = device->GetFeatureLevel();
             device->Release();
-            uav_count = level >= D3D_FEATURE_LEVEL_11_1 ? kUavs :
+            const UINT uav_count = level >= D3D_FEATURE_LEVEL_11_1 ? kUavs :
                 level >= D3D_FEATURE_LEVEL_11_0 ? D3D11_PS_CS_UAV_REGISTER_COUNT : 0;
             if (uav_count != 0) {
                 context->OMGetRenderTargetsAndUnorderedAccessViews(
                     0, nullptr, nullptr, 0, uav_count, output_uavs);
                 context->CSGetUnorderedAccessViews(0, uav_count, compute_uavs);
+                output_uav_count = compute_uav_count = uav_count;
+                if (trim) {
+                    while (output_uav_count && !output_uavs[output_uav_count - 1]) --output_uav_count;
+                    while (compute_uav_count && !compute_uavs[compute_uav_count - 1]) --compute_uav_count;
+                }
             }
         }
         ~MaterialBindings() {
@@ -431,24 +563,35 @@ void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
             // append/consume counters, and use the actual RTV count: binding
             // eight slots (even null ones) would silently clear pixel UAVs.
             UINT counters[kUavs];
-            std::fill(std::begin(counters), std::end(counters), UINT(-1));
-            if (uav_count != 0) {
-                if (output_count < uav_count) {
-                    context->OMSetRenderTargetsAndUnorderedAccessViews(output_count,
-                        outputs, depth, output_count, uav_count - output_count,
-                        output_uavs + output_count, counters);
-                } else {
-                    context->OMSetRenderTargets(output_count, outputs, depth);
-                }
-                context->CSSetUnorderedAccessViews(0, uav_count, compute_uavs, counters);
+            if (output_count < output_uav_count || compute_uav_count) {
+                std::fill(std::begin(counters), std::end(counters), UINT(-1));
+            }
+            if (output_count < output_uav_count) {
+                context->OMSetRenderTargetsAndUnorderedAccessViews(output_count,
+                    outputs, depth, output_count, output_uav_count - output_count,
+                    output_uavs + output_count, counters);
             } else {
                 context->OMSetRenderTargets(output_count, outputs, depth);
             }
-            context->HSSetShader(hull, instances[0], instance_counts[0]);
-            context->DSSetShader(domain, instances[1], instance_counts[1]);
-            context->CSSetShader(compute, instances[2], instance_counts[2]);
-            context->PSSetConstantBuffers(0, 1, &constants);
-            context->PSSetShaderResources(0, restore_counts[0], resources[0]);
+            if (compute_uav_count) {
+                context->CSSetUnorderedAccessViews(0, compute_uav_count, compute_uavs, counters);
+            }
+            // ImGui unbinds these stages. Only a foreign callback can make
+            // a previously empty stage non-empty.
+            if (hull || external) context->HSSetShader(hull, instances[0], instance_counts[0]);
+            if (domain || external) context->DSSetShader(domain, instances[1], instance_counts[1]);
+            if (compute || external) context->CSSetShader(compute, instances[2], instance_counts[2]);
+            if (vertex_constants) {
+                ranged->VSSetConstantBuffers1(0, 1, vertex_constants.GetAddressOf(), &vertex_begin, &vertex_size);
+            }
+            if (save_materials && !external) {
+                if (ranged && pixel_constants) {
+                    ranged->PSSetConstantBuffers1(0, 1, pixel_constants.GetAddressOf(), &pixel_begin, &pixel_size);
+                } else {
+                    context->PSSetConstantBuffers(0, 1, pixel_constants.GetAddressOf());
+                }
+            }
+            if (restore_counts[0]) context->PSSetShaderResources(0, restore_counts[0], resources[0]);
             if (restore_counts[1]) context->VSSetShaderResources(0, restore_counts[1], resources[1]);
             if (restore_counts[2]) context->GSSetShaderResources(0, restore_counts[2], resources[2]);
             if (restore_counts[3]) context->HSSetShaderResources(0, restore_counts[3], resources[3]);
@@ -457,18 +600,18 @@ void RenderDrawData(ID3D11DeviceContext* context, ImDrawData* data,
             if (hull != nullptr) hull->Release();
             if (domain != nullptr) domain->Release();
             if (compute != nullptr) compute->Release();
-            for (auto& stage : instances)
-                for (auto* instance : stage) if (instance != nullptr) instance->Release();
-            if (constants != nullptr) constants->Release();
+            for (UINT stage = 0; stage < std::size(instances); ++stage)
+                for (UINT i = 0; i < instance_counts[stage]; ++i)
+                    if (instances[stage][i]) instances[stage][i]->Release();
             for (UINT stage = 0; stage < std::size(resources); ++stage)
                 for (UINT i = 0; i < restore_counts[stage]; ++i)
                     if (resources[stage][i]) resources[stage][i]->Release();
-            for (auto* output : outputs) if (output != nullptr) output->Release();
-            for (auto* uav : output_uavs) if (uav != nullptr) uav->Release();
-            for (auto* uav : compute_uavs) if (uav != nullptr) uav->Release();
+            for (UINT i = 0; i < output_count; ++i) if (outputs[i]) outputs[i]->Release();
+            for (UINT i = 0; i < output_uav_count; ++i) if (output_uavs[i]) output_uavs[i]->Release();
+            for (UINT i = 0; i < compute_uav_count; ++i) if (compute_uavs[i]) compute_uavs[i]->Release();
             if (depth != nullptr) depth->Release();
         }
-    } bindings(context, target != nullptr, target && known_callbacks());
+    } bindings(context, needs_all_inputs(), callbacks);
     if (target != nullptr) context->OMSetRenderTargets(1, &target, nullptr);
     try {
         ImGui_ImplDX11_RenderDrawData(data);

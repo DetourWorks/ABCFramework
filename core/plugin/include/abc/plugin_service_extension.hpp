@@ -48,6 +48,8 @@ struct PluginExtensionServiceView final {
     std::string id; // Native, complete service ID, including its brand prefix.
     std::uint32_t version{};
     bool published{};
+    // Scoped SDK services belong in plugin diagnostics, not in the adapter registry.
+    bool plugin_only{};
 };
 
 class IPluginServiceExtension {
@@ -76,6 +78,8 @@ struct PluginHostOptions final {
     bool manual_mapping{};
     bool atomic_shadow_publish{true};
     PluginLoadPolicy load_policy;
+    // Hosts with a background cache sweeper skip synchronous maintenance.
+    bool reclaim_cache_on_startup{true};
 };
 
 ABC_NAMESPACE_END

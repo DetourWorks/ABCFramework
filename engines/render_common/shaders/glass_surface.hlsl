@@ -95,23 +95,31 @@ float4 ps_glass(float4 position : SV_Position) : SV_Target {
         : saturate(0.5 - d);
 
     // Outside the edge: a soft shadow and a hairline of contact.
-    float shadow_distance =
-        max(shape_distance(p - float2(0.0, g_shadow.y), center, half_size, radius), 0.0);
-    float shadow = g_shadow.x *
-        pow(saturate(1.0 - shadow_distance / max(g_shadow.z, 1.0)), 2.4);
-    float contact = g_extra.w * (1.0 - smoothstep(0.0, 1.25 * s, max(d, 0.0)));
-    float outside = 1.0 - (1.0 - shadow) * (1.0 - contact);
-    if (coverage <= 0.0) return float4(0.0, 0.0, 0.0, outside * g_shape.w);
+    float outside = 0.0;
+    [branch] if (coverage < 1.0) {
+        float shadow_distance =
+            max(shape_distance(p - float2(0.0, g_shadow.y), center, half_size, radius), 0.0);
+        float shadow = g_shadow.x *
+            pow(saturate(1.0 - shadow_distance / max(g_shadow.z, 1.0)), 2.4);
+        float contact = g_extra.w * (1.0 - smoothstep(0.0, 1.25 * s, max(d, 0.0)));
+        outside = 1.0 - (1.0 - shadow) * (1.0 - contact);
+        if (coverage <= 0.0) return float4(0.0, 0.0, 0.0, outside * g_shape.w);
+    }
 
-    float2 e = float2(1.0, 0.0);
-    float2 n = float2(
-        shape_distance(p + e.xy, center, half_size, radius) -
-            shape_distance(p - e.xy, center, half_size, radius),
-        shape_distance(p + e.yx, center, half_size, radius) -
-            shape_distance(p - e.yx, center, half_size, radius));
-    n = n / max(length(n), 1e-4);
     float inside = max(-d, 0.0);
     float bevel_width = min(max(g_extra.x * s, 1.0), min(half_size.x, half_size.y));
+    // Refraction, shoulder shading and the rim highlight all vanish beyond
+    // the wider of the bevel and the specular line.
+    float2 n = 0.0;
+    [branch] if (inside < max(bevel_width, 1.15 * s)) {
+        float2 e = float2(1.0, 0.0);
+        n = float2(
+            shape_distance(p + e.xy, center, half_size, radius) -
+                shape_distance(p - e.xy, center, half_size, radius),
+            shape_distance(p + e.yx, center, half_size, radius) -
+                shape_distance(p - e.yx, center, half_size, radius));
+        n = n / max(length(n), 1e-4);
+    }
     // x runs from 0 on the rim to 1 where the shoulder meets the flat face.
     // The shoulder is a quarter circle, so its slope -- and the bending --
     // climbs steeply toward the rim.
@@ -136,8 +144,12 @@ float4 ps_glass(float4 position : SV_Position) : SV_Target {
     float face_blur = g_optics.z;
     float blur = lerp(face_blur, min(face_blur, g_edge.y), shoulder);
     float4 color = sample_blurred(uv + offset, blur);
-    color.r = sample_blurred(uv + offset * (1.0 + split), blur).r;
-    color.b = sample_blurred(uv + offset * (1.0 - split), blur).b;
+    // The flat face has no chromatic displacement. Only the shoulder
+    // needs an additional pair of filtered samples.
+    [branch] if (bend != 0.0) {
+        color.r = sample_blurred(uv + offset * (1.0 + split), blur).r;
+        color.b = sample_blurred(uv + offset * (1.0 - split), blur).b;
+    }
 
     // The backdrop is premultiplied, so the body stays premultiplied until the
     // lighting, which is applied to the straight colour.

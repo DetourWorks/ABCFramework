@@ -14,6 +14,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,8 +31,8 @@ constexpr ULONG kNtFileSynchronousIoNonAlert = 0x00000020;
 constexpr ULONG kNtFileOpenReparsePoint = 0x00200000;
 constexpr std::size_t kIoChunkBytes = 16U * 1024U * 1024U;
 // The public winternl.h enum omits the native FileRenameInformationEx value.
-constexpr FILE_INFORMATION_CLASS kNtFileRenameInformationEx =
-    static_cast<FILE_INFORMATION_CLASS>(65);
+using NtFileInformationClass = std::underlying_type_t<FILE_INFORMATION_CLASS>;
+constexpr NtFileInformationClass kNtFileRenameInformationEx = 65;
 constexpr ULONG kNtFileRenameReplaceIfExists = 0x00000001;
 constexpr ULONG kNtFileRenamePosixSemantics = 0x00000002;
 constexpr ULONG kNtFileRenameIgnoreReadonlyAttribute = 0x00000040;
@@ -90,7 +91,7 @@ using NtCreateFileFunction = NTSTATUS(NTAPI*)(
     PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER,
     ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 using NtSetInformationFileFunction = NTSTATUS(NTAPI*)(
-    HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+    HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, NtFileInformationClass);
 using RtlNtStatusToDosErrorFunction = ULONG(NTAPI*)(NTSTATUS);
 
 template <typename Function>
@@ -401,10 +402,13 @@ public:
             if (!ReadFile(file.get(), read.bytes.data() + offset, requested, &count, nullptr)) {
                 return {Failure(StorageError::IoFailure, GetLastError(), offset), {}};
             }
-            if (count == 0) break;
+            // A concurrent truncate can reach EOF before the size reported
+            // by the same open handle. Never parse the prefix as a full save.
+            if (count == 0) {
+                return {Failure(StorageError::IoFailure, ERROR_HANDLE_EOF, offset), {}};
+            }
             offset += count;
         }
-        read.bytes.resize(offset);
         read.result = Success(offset);
         return read;
     }
@@ -562,7 +566,9 @@ private:
         return RequireRegularFile(target.get());
     }
 
-    StorageResult CreateTemp(HANDLE parent, UniqueHandle& temp) const noexcept {
+    // Formatting the branded filename can allocate. Let WriteAtomic's
+    // exception boundary translate failure before any file is created.
+    StorageResult CreateTemp(HANDLE parent, UniqueHandle& temp) const {
         static constinit std::atomic<std::uint64_t> sequence{};
         for (std::uint32_t attempt = 0; attempt < 128; ++attempt) {
             const std::uint64_t token =

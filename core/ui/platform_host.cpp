@@ -1,16 +1,25 @@
+#include <abc/adapter_service_registry.hpp>
 #include <abc/game_update_gate.hpp>
+#include <abc/dispatcher.hpp>
+#include <abc/runtime_session.hpp>
 #include <abc/imgui_win32_loader.hpp>
 #include <abc/platform_host.hpp>
+#include <abc/embedded_ui_session.hpp>
+#include <abc/path_utf8.hpp>
 #include <abc/ui_config.hpp>
 #include <abc/platform_window_region.hpp>
 #include <abc/standalone_ui_resource_render_backend.hpp>
 
 #include <abc/host_ui_service.hpp>
+#include "host_ui_navigation.hpp"
 #include <abc/liquid_glass.hpp>
-#include <abc/platform_ui_layout.hpp>
+#include "platform_ui_controls.hpp"
+#include "platform_ui_layout_internal.hpp"
 #include <abc/platform_ui_model.hpp>
 #include <abc/platform_ui_input_policy.hpp>
 #include <abc/platform_ui_theme.hpp>
+#include <abc/prepared_font_atlas.hpp>
+#include <abc/dx11_font_upload.hpp>
 #include <abc/platform_notice.hpp>
 #include <abc/plugin_scope.hpp>
 #include <abc/ui_resource_decoder.hpp>
@@ -50,8 +59,10 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -63,6 +74,18 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 ABC_NAMESPACE_BEGIN
+// An unavailable publication is different from a published, unready store.
+// A transient read failure must leave the last snapshot and unsaved draft intact.
+[[nodiscard]] std::optional<abc::PlatformSettingsSnapshot> ReadPlatformSettings(
+    const std::function<abc::PlatformSettingsSnapshot()>& provider) noexcept {
+    if (!provider) return std::nullopt;
+    try {
+        return provider();
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 namespace {
 
 // Half extent of the clip rectangle a theme sticker draws under. It is far
@@ -71,7 +94,11 @@ namespace {
 constexpr float kThemeStickerClipExtent = 16384.0f;
 
 struct HostWindow {
+    bool running{true};
     HWND window{};
+    std::jthread local_lifecycle;
+    abc::PreparedFontInputs font_inputs;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> font_view;
     PlatformWindowAppearance appearance;
     HWND target{};
     std::chrono::steady_clock::time_point next_target_search{};
@@ -380,7 +407,8 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
                 static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
         }
     }
-    if (!abc::HostUiAllHidden() && ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
+    if ((!abc::HostUiAllHidden() || abc::HostUiHasPresentedWindow()) &&
+        ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
     switch (message) {
     case WM_COMMAND:
         if (lparam == 0 && g_window != nullptr && g_window->appearance.menu_command) {
@@ -416,7 +444,7 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
             if (g_window->attached && g_window->appearance.close_collapses_attached_menu) {
                 abc::SetHostUiMenusCollapsed(true);
             } else if (g_window->appearance.close_exits) {
-                PostQuitMessage(0);
+                g_window->running = false;
             } else {
                 g_window->visible = false;
                 ShowWindow(window, SW_HIDE);
@@ -424,7 +452,12 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         }
         return 0;
     case WM_DESTROY:
-        PostQuitMessage(0);
+        // A window can be destroyed before the first pump. A thread-wide
+        // WM_QUIT would then terminate the next preview on this worker.
+        if (g_window != nullptr && g_window->window == window) {
+            g_window->window = nullptr;
+            g_window->running = false;
+        }
         return 0;
     default:
         break;
@@ -489,6 +522,7 @@ bool CreateDevice(HostWindow& host) {
 }
 
 void DestroyDevice(HostWindow& host) {
+    host.font_view.Reset();
     ReleaseRenderTarget(host);
     if (host.header_logo != nullptr) {
         if (g_standalone_header_logo == host.header_logo) g_standalone_header_logo = nullptr;
@@ -702,6 +736,7 @@ const std::array<std::string, static_cast<std::size_t>(ShellGlyph::Count)> g_she
 
 const std::string kProductHubPaletteLabel = ABC_TEXT(ABC_BRAND_PASCAL "Hub");
 const std::string kPlatformUiWindowOwner = ABC_SERVICE_ID("host.platform-ui");
+const std::string kPlatformUiDispatcherOwner = ABC_SERVICE_ID("platform.ui");
 const std::string kPluginWindowNameMarker = ABC_TEXT(ABC_BRAND_LOWER "-plugin:");
 const std::string kHubPaletteChoiceId = ABC_TEXT("palette-" ABC_UI_HUB_PALETTE_ID);
 const std::string kPaletteSearchKeywords = ABC_UI_FLAT_CONTENT_STYLE
@@ -738,7 +773,6 @@ constexpr float kPlatformGloballyCollapsedWidth = 132.0f;
 constexpr float kPlatformInitialShellWidth = 1180.0f;
 constexpr float kPlatformInitialShellHeight = 700.0f;
 constexpr float kPlatformStandardShellWidth = 900.0f;
-constexpr float kPlatformStandardShellHeight = 600.0f;
 constexpr float kPlatformMinimumShellWidth = 760.0f;
 constexpr float kPlatformMinimumShellHeight = 500.0f;
 constexpr float kPlatformMaximumShellWidth = 1560.0f;
@@ -895,43 +929,46 @@ struct ThemeImage final {
 // resolved to a drawable target.
 struct ThemeLayoutState final {
     std::uint64_t version{};
+    std::uint64_t controls_revision{};
     bool available{};
     std::string message;
     abc::PlatformUiLayoutDocument layout;
     ThemeImage background;
+    // One resource per source, one index per placement. Device preparation and
+    // release visit each owned handle exactly once, even across draw layers.
     std::vector<ThemeImage> stickers;
+    std::vector<std::size_t> sticker_sources;
 };
 
-// One parsed theme layout plus every image it names, already decoded on the
-// worker. The layout worker publishes a new immutable cache whenever the file
-// changes, so the render thread only swaps a shared pointer and never touches
-// disk. Handing the registry decoded pixels rather than encoded bytes is what
-// keeps host-owned theme art independent of the plugin resource worker: the
-// render backend uploads an `Rgba8` payload directly.
+// The launcher and both runtime hosts share the same decoder and total
+// staging limit. Only the shell needs the revision of its pending edit.
 struct ThemeLayoutCache final {
-    std::uint64_t version{};
-    bool available{};
-    std::string message;
-    abc::PlatformUiLayoutDocument layout;
-    abc::UiRgba8Image background;
-    std::vector<abc::UiRgba8Image> stickers;
+    abc::PlatformUiLayoutSnapshot snapshot;
+    std::vector<std::size_t> sticker_sources;
+    std::uint64_t controls_revision{};
+    std::vector<abc::PreparedUiTexture> textures;
+
+    void PrepareTextures() {
+        // Slot zero is the background. Keep empty slots so an unavailable
+        // sticker never shifts the images belonging to later placements.
+        textures.reserve(1 + snapshot.stickers.size());
+        const auto prepare = [this](abc::UiRgba8Image& image) {
+            abc::UiTextureRequest request;
+            request.format = abc::UiTextureFormat::Rgba8;
+            request.width = image.width;
+            request.height = image.height;
+            request.encoded_bytes = std::move(image.pixels);
+            textures.emplace_back(std::move(request));
+        };
+        prepare(snapshot.background);
+        for (auto& image : snapshot.stickers) prepare(image);
+    }
 };
 
 struct ThemeLayoutFileStamp final {
     bool present{};
     std::filesystem::file_time_type write_time{};
     std::uintmax_t size{};
-};
-
-// One "open an image" request in the settings page. The modal dialog runs on the
-// UI thread, because the shell picker aborts when this process opens it from a
-// background thread; the copy, the layout write and the reload stay on the theme
-// worker, which owns every file operation.
-struct ThemeBackgroundPick final {
-    bool cancelled{};
-    std::filesystem::path source;
-    std::string relative_path;
-    std::string message;
 };
 
 // Copies the user's own picture into the runtime root, because a layout path has
@@ -943,6 +980,21 @@ struct ThemeBackgroundPick final {
     const std::filesystem::path& runtime_root) noexcept {
     return runtime_root / std::filesystem::path(abc::kPlatformUiLayoutDirectory) /
         std::filesystem::path(abc::kPlatformUiLayoutSharedFileName);
+}
+
+// Only a missing file starts an empty layout. An unreadable file or an
+// editor's incomplete document must survive a change from the settings page.
+abc::PlatformUiLayoutDocument ReadSharedLayoutForEdit(const std::filesystem::path& path) {
+    const auto read = abc::ReadUiResourceBytes(path, abc::kPlatformUiLayoutMaximumBytes);
+    if (!read) {
+        if (read.native_error == ERROR_FILE_NOT_FOUND || read.native_error == ERROR_PATH_NOT_FOUND)
+            return {};
+        throw std::runtime_error("the layout file could not be read");
+    }
+    auto parsed = abc::ParsePlatformUiLayout(
+        {reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size()});
+    if (!parsed.ok) throw std::runtime_error(parsed.message);
+    return std::move(parsed.layout);
 }
 
 // FNV-1a over the file bytes: the digest goes into the copied file's name, so
@@ -958,8 +1010,9 @@ bool ImportThemeBackground(const std::filesystem::path& root, const std::filesys
     std::error_code code;
     const auto local = std::filesystem::relative(source, root, code);
     std::filesystem::path checked;
-    if (!code && abc::ResolvePlatformUiLayoutPath(root, local.generic_string(), checked)) {
-        relative = local.generic_string();
+    const auto local_name = code ? std::string{} : abc::GenericPathToUtf8(local);
+    if (!code && abc::ResolvePlatformUiLayoutPath(root, local_name, checked)) {
+        relative = local_name;
         return true;
     }
     std::uint64_t digest = 1469598103934665603ULL;
@@ -968,11 +1021,12 @@ bool ImportThemeBackground(const std::filesystem::path& root, const std::filesys
     std::snprintf(name, sizeof(name), "background-%016llx", static_cast<unsigned long long>(digest));
     const auto directory = root / L"assets" / L"custom";
     std::filesystem::create_directories(directory, code);
-    const auto target = directory / (std::string(name) + source.extension().string());
+    auto target = std::filesystem::path(L"assets/custom") / name;
+    target += source.extension();
     if (code) { error = "the background directory could not be created"; return false; }
-    relative = "assets/custom/" + target.filename().generic_string();
+    relative = abc::GenericPathToUtf8(target);
     abc::ReliableStorage storage(root.native());
-    if (!storage.WriteAtomic(std::filesystem::path(relative).native(), std::as_bytes(std::span(read.bytes)))) {
+    if (!storage.WriteAtomic(target.native(), std::as_bytes(std::span(read.bytes)))) {
         error = "the background image could not be stored";
         return false;
     }
@@ -1044,107 +1098,6 @@ ThemeLayoutFileStamp ReadThemeLayoutStamp(const std::filesystem::path& path) noe
     return stamp;
 }
 
-// Reads and decodes one layout image through the shared decoder, which already
-// rejects reparse points, oversized files and non-regular files.
-abc::UiRgba8Image ReadThemeLayoutImage(
-    const std::filesystem::path& runtime_root, const std::string& relative_path) noexcept {
-    try {
-        std::filesystem::path resolved;
-        if (!abc::ResolvePlatformUiLayoutPath(runtime_root, relative_path, resolved)) {
-            return {};
-        }
-        const auto read = abc::ReadUiResourceBytes(
-            resolved, abc::kDefaultUiResourceEncodedByteLimit);
-        if (!read) return {};
-        const auto decoded = abc::DecodeUiImageRgba8(read.bytes);
-        if (!decoded) return {};
-        return decoded.image;
-    } catch (...) {
-        return {};
-    }
-}
-
-std::shared_ptr<ThemeLayoutCache> LoadThemeLayoutCache(
-    const std::filesystem::path& runtime_root, const std::filesystem::path& layout_path,
-    const std::uint64_t version) noexcept {
-    auto cache = std::make_shared<ThemeLayoutCache>();
-    cache->version = version;
-    try {
-        // A layout file that was never written is an empty layout, not a fault.
-        // The settings page can only create one while the layout counts as
-        // usable, so reporting absence as an error would lock the very controls
-        // that produce the file. The document is created on first change.
-        if (!std::filesystem::is_regular_file(layout_path)) {
-            cache->available = true;
-            return cache;
-        }
-        const auto read = abc::ReadUiResourceBytes(
-            layout_path, abc::kPlatformUiLayoutMaximumBytes);
-        if (!read) {
-            cache->message = "the layout file could not be read";
-            return cache;
-        }
-        const std::string text(
-            reinterpret_cast<const char*>(read.bytes.data()), read.bytes.size());
-        auto parsed = abc::ParsePlatformUiLayout(text);
-        if (!parsed.ok) {
-            cache->message = std::move(parsed.message);
-            return cache;
-        }
-        cache->layout = std::move(parsed.layout);
-        cache->available = true;
-        // A theme file supplies the wallpaper that theme ships with, and an
-        // enabled picture in the shared file is the one the user chose. The choice
-        // wins, because otherwise the picker would look broken inside any theme
-        // that ships artwork of its own. Clearing the choice is what brings the
-        // shipped wallpaper back, and turning the fill mode off does exactly that.
-        const std::filesystem::path shared = SharedPlatformUiLayoutFile(runtime_root);
-        if (layout_path != shared) {
-            if (const auto shared_read = abc::ReadUiResourceBytes(
-                    shared, abc::kPlatformUiLayoutMaximumBytes)) {
-                const std::string shared_text(
-                    reinterpret_cast<const char*>(shared_read.bytes.data()),
-                    shared_read.bytes.size());
-                const auto shared_parsed = abc::ParsePlatformUiLayout(shared_text);
-                if (shared_parsed.ok) {
-                    // The veil is a user preference rather than theme artwork, so
-                    // the shared value always applies. Letting a theme keep its own
-                    // would make the visibility control dead inside that theme.
-                    cache->layout.surface_opacity = shared_parsed.layout.surface_opacity;
-                    if (shared_parsed.layout.background.mode !=
-                            abc::PlatformUiBackgroundMode::Disabled &&
-                        !shared_parsed.layout.background.path.empty()) {
-                        cache->layout.background = shared_parsed.layout.background;
-                    }
-                }
-            }
-        }
-
-        // Identical files are read once; a repeated sticker reuses the pixels.
-        std::map<std::string, std::size_t> loaded;
-        if (cache->layout.background.mode != abc::PlatformUiBackgroundMode::Disabled) {
-            cache->background = ReadThemeLayoutImage(
-                runtime_root, cache->layout.background.path);
-        }
-        cache->stickers.resize(cache->layout.stickers.size());
-        for (std::size_t index = 0; index < cache->layout.stickers.size(); ++index) {
-            const std::string& path = cache->layout.stickers[index].path;
-            const auto found = loaded.find(path);
-            if (found != loaded.end()) {
-                cache->stickers[index] = cache->stickers[found->second];
-                continue;
-            }
-            cache->stickers[index] = ReadThemeLayoutImage(runtime_root, path);
-            loaded.emplace(path, index);
-        }
-        return cache;
-    } catch (...) {
-        cache->available = false;
-        cache->message = "the layout could not be prepared";
-        return cache;
-    }
-}
-
 [[nodiscard]] std::uint32_t ThemeTintRgba(
     const abc::PlatformUiColor& color, const float alpha) noexcept {
 #if ABC_UI_FLAT_CONTENT_STYLE
@@ -1203,13 +1156,94 @@ void RecordPluginWindowRects() {
     return true;
 }
 
+struct StopEvent final {
+    HANDLE handle{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    ~StopEvent() { if (handle != nullptr) CloseHandle(handle); }
+};
+
+struct ChangeNotification final {
+    HANDLE contents{INVALID_HANDLE_VALUE};
+    HANDLE parent{INVALID_HANDLE_VALUE};
+    ~ChangeNotification() { Reset(); }
+    static void Close(HANDLE& handle) noexcept {
+        if (handle != INVALID_HANDLE_VALUE) FindCloseChangeNotification(handle);
+        handle = INVALID_HANDLE_VALUE;
+    }
+    void Reset() noexcept { Close(contents); Close(parent); }
+};
+
+// Watching a child handle inside themes prevents Windows from renaming
+// its config parent. Watch config itself and filter out unrelated saves.
+// A second, non-recursive watch on the runtime root follows config changes.
+struct ThemeDirectoryWatch final {
+    HANDLE directory{INVALID_HANDLE_VALUE};
+    OVERLAPPED operation{};
+    alignas(DWORD) std::array<std::byte, 8192> buffer{};
+    bool pending{};
+
+    ~ThemeDirectoryWatch() { Close(); }
+
+    void Close() noexcept {
+        if (directory == INVALID_HANDLE_VALUE) return;
+        if (pending) {
+            CancelIoEx(directory, &operation);
+            DWORD ignored{};
+            GetOverlappedResult(directory, &operation, &ignored, TRUE);
+            pending = false;
+        }
+        CloseHandle(directory);
+        directory = INVALID_HANDLE_VALUE;
+    }
+
+    bool Arm(const std::filesystem::path& path, bool subtree) noexcept {
+        if (pending) return true;
+        if (directory == INVALID_HANDLE_VALUE) {
+            directory = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+            if (directory == INVALID_HANDLE_VALUE) return false;
+        }
+        // Exactly one outstanding read per handle, so the directory itself
+        // is the completion object in WaitForMultipleObjects.
+        operation = {};
+        const DWORD filter = FILE_NOTIFY_CHANGE_DIR_NAME | (subtree ?
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME : 0);
+        pending = ReadDirectoryChangesW(directory, buffer.data(), static_cast<DWORD>(buffer.size()),
+            subtree, filter, nullptr, &operation, nullptr) != FALSE;
+        if (!pending) Close();
+        return pending;
+    }
+
+    bool Changed(std::wstring_view child) noexcept {
+        DWORD bytes{};
+        pending = false;
+        if (!GetOverlappedResult(directory, &operation, &bytes, TRUE)) {
+            Close();
+            return true;
+        }
+        // A notification overflow means Windows discarded the individual names.
+        if (bytes == 0) return true;
+        for (DWORD offset = 0; offset < bytes;) {
+            const auto& item = *reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer.data() + offset);
+            const std::wstring_view name(item.FileName, item.FileNameLength / sizeof(wchar_t));
+            if (name.size() >= child.size() && (name.size() == child.size() || name[child.size()] == L'\\') &&
+                CompareStringOrdinal(name.data(), static_cast<int>(child.size()),
+                    child.data(), static_cast<int>(child.size()), TRUE) == CSTR_EQUAL) return true;
+            if (!item.NextEntryOffset) break;
+            offset += item.NextEntryOffset;
+        }
+        return false;
+    }
+};
+
 class PlatformUi final : public std::enable_shared_from_this<PlatformUi> {
 public:
     PlatformUi(
         PluginManager& plugins,
         PlatformDiagnostics diagnostics,
         abc::PlatformUiState state = {},
-        std::shared_ptr<PluginManager> plugin_owner = {})
+        std::shared_ptr<PluginManager> plugin_owner = {},
+        std::shared_ptr<bool> session_notice = {})
         : plugins_(plugins), plugin_owner_(std::move(plugin_owner)),
           management_window_scope_(std::make_shared<abc::PluginScope>(
               std::make_shared<abc::ResourceLedger>(),
@@ -1219,6 +1253,8 @@ public:
           , contact_(LoadContactInformation(diagnostics_.runtime_root / L"CONTACT"))
 #endif
           {
+        session_notice_ = std::move(session_notice);
+        notice_accepted_ = session_notice_ && *session_notice_;
         if (diagnostics_.translator == nullptr) {
             diagnostics_.translator =
                 abc::ParseHostCatalog(abc::Locale::EnUs).translator;
@@ -1252,24 +1288,14 @@ public:
         }
         const std::filesystem::path directory = plugins_.Directory();
         const abc::Locale locale = diagnostics_.translator->locale();
-        catalog_worker_ = std::jthread([this, directory, locale](std::stop_token stop_token) {
+        catalog_worker_ = std::jthread([this, directory, locale, policy = plugins_.LoadPolicy()](
+            std::stop_token stop_token) {
+            abc::PluginCatalogReader reader;
 #if ABC_UI_CONTACT_ON_CATALOG_WORKER
             const auto contact = LoadContactInformation(diagnostics_.runtime_root / L"CONTACT");
 #endif
-            struct ChangeNotification final {
-                HANDLE contents{INVALID_HANDLE_VALUE};
-                HANDLE parent{INVALID_HANDLE_VALUE};
-                ~ChangeNotification() { Close(contents); Close(parent); }
-                static void Close(HANDLE& handle) noexcept {
-                    if (handle != INVALID_HANDLE_VALUE) FindCloseChangeNotification(handle);
-                    handle = INVALID_HANDLE_VALUE;
-                }
-                void Reset() noexcept { Close(contents); Close(parent); }
-            } change;
-            struct StopEvent final {
-                HANDLE handle{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-                ~StopEvent() { if (handle != nullptr) CloseHandle(handle); }
-            } stop;
+            ChangeNotification change;
+            StopEvent stop;
             std::stop_callback wake(stop_token, [&stop] {
                 if (stop.handle != nullptr) SetEvent(stop.handle);
             });
@@ -1291,7 +1317,7 @@ public:
 #if ABC_UI_CONTACT_ON_CATALOG_WORKER
                     next->contact = contact;
 #endif
-                    next->catalog = abc::DiscoverPluginCatalog(directory);
+                    next->catalog = reader.Read(directory, policy);
                     next->dependencies = abc::ResolvePluginDependencies(*next->catalog);
                     for (const auto& entry : next->catalog->Entries()) {
                         if (!entry.manifest) continue;
@@ -1313,6 +1339,7 @@ public:
                     {
                         std::scoped_lock lock(catalog_mutex_);
                         catalog_cache_ = std::move(next);
+                        catalog_refresh_pending_.store(true, std::memory_order_release);
                     }
                 } catch (...) {
                     // Keep the last good catalog visible when a package is being
@@ -1348,38 +1375,36 @@ public:
         // render loop keeps drawing while the user browses.
         theme_picker_worker_ = std::jthread([this](const std::stop_token stop_token) {
             while (!stop_token.stop_requested()) {
-                std::shared_ptr<ThemeBackgroundPick> dialog_request;
                 {
                     std::unique_lock lock(theme_layout_write_mutex_);
                     theme_wait_condition_.wait(lock, stop_token, [this] {
-                        return theme_picker_dialog_request_ != nullptr;
+                        return theme_picker_dialog_pending_;
                     });
                     if (stop_token.stop_requested()) return;
-                    dialog_request =
-                        std::exchange(theme_picker_dialog_request_, nullptr);
                 }
-                if (!dialog_request) continue;
-                std::filesystem::path chosen;
+                // Keep the request visible to the button for the entire modal loop.
                 std::string failure;
-                chosen = ChooseThemeImage(stop_token, failure);
+                auto chosen = ChooseThemeImage(stop_token, failure);
                 {
                     std::scoped_lock lock(theme_layout_write_mutex_);
+                    theme_picker_dialog_pending_ = false;
                     if (!chosen.empty()) {
-                        dialog_request->source = std::move(chosen);
-                        theme_background_pick_request_ = std::move(dialog_request);
-                    } else {
-                        dialog_request->cancelled = failure.empty();
-                        dialog_request->message = std::move(failure);
-                        theme_background_pick_result_ = std::move(dialog_request);
+                        theme_background_pick_request_ = std::move(chosen);
+                    } else if (!failure.empty()) {
+                        theme_layout_write_result_ = std::make_shared<const std::string>(std::move(failure));
                     }
                 }
                 theme_wait_condition_.notify_all();
             }
         });
-        StartThemeWatcher(diagnostics_.runtime_root / std::filesystem::path(abc::kPlatformUiLayoutDirectory));
+        theme_watcher_ = std::jthread(
+            [this, themes = diagnostics_.runtime_root / std::filesystem::path(abc::kPlatformUiLayoutDirectory)]
+            (std::stop_token stop) { WatchThemeDirectory(themes, stop); });
         theme_worker_ = std::jthread(
-            [this, root = diagnostics_.runtime_root](std::stop_token stop_token) {
+            [this, root = diagnostics_.runtime_root, embedded = !HostOwnsD3D11Device()]
+            (std::stop_token stop_token) {
                 std::uint64_t version = 0;
+                std::uint64_t controls_revision = 0;
                 ThemeLayoutFileStamp previous;
                 std::filesystem::path previous_path;
                 bool primed = false;
@@ -1420,114 +1445,56 @@ public:
                             previous = stamp;
                             previous_path = layout_file;
                             primed = true;
-                            auto cache = LoadThemeLayoutCache(root, layout_file, ++version);
+                            auto cache = std::make_shared<ThemeLayoutCache>();
+                            cache->snapshot = abc::PreparePlatformUiLayout(root, layout_file, ++version,
+                                &cache->sticker_sources);
+                            if (embedded) cache->PrepareTextures();
+                            cache->controls_revision = controls_revision;
                             std::scoped_lock lock(theme_layout_mutex_);
                             theme_layout_published_ = std::move(cache);
                         }
-                        // The checkbox and the mode combo only publish an intent;
-                        // the read-modify-write of the shared file happens here,
-                        // because the render thread must never touch the disk.
-                        int mode_request = -1;
+                        // A mode and veil changed together belong in the same file update.
+                        int mode_request;
+                        float opacity_request;
                         {
                             std::scoped_lock lock(theme_layout_write_mutex_);
-                            mode_request =
-                                std::exchange(theme_background_mode_request_, -1);
+                            mode_request = std::exchange(theme_background_mode_request_, -1);
+                            opacity_request = std::exchange(theme_surface_opacity_request_, -1.0f);
+                            controls_revision = theme_controls_revision_;
                         }
-                        if (mode_request >= 0) {
-                            const std::filesystem::path shared =
-                                SharedPlatformUiLayoutFile(root);
-                            abc::PlatformUiLayoutDocument document;
-                            if (const auto read = abc::ReadUiResourceBytes(
-                                    shared, abc::kPlatformUiLayoutMaximumBytes)) {
-                                const std::string text(
-                                    reinterpret_cast<const char*>(read.bytes.data()),
-                                    read.bytes.size());
-                                const auto parsed = abc::ParsePlatformUiLayout(text);
-                                if (parsed.ok) document = parsed.layout;
-                            }
-                            document.background.mode =
-                                static_cast<abc::PlatformUiBackgroundMode>(mode_request);
-                            if (mode_request != static_cast<int>(
-                                    abc::PlatformUiBackgroundMode::Disabled) &&
-                                document.background.opacity <= 0.0f) {
-                                document.background.opacity = 1.0f;
-                            }
-                            // Turning a fill mode on is a request to see the picture,
-                            // so an opaque surface is relaxed exactly like a pick does.
-                            if (mode_request != static_cast<int>(
-                                    abc::PlatformUiBackgroundMode::Disabled) &&
-                                document.surface_opacity >= 1.0f) {
-                                document.surface_opacity =
-                                    abc::kPlatformUiLayoutSurfaceOpacityDefault;
-                            }
-                            std::string error;
-                            auto result = std::make_shared<std::string>();
-                            if (abc::WritePlatformUiLayout(shared, document, error)) {
-                                theme_layout_reload_.store(true, std::memory_order_relaxed);
-                            } else {
-                                *result = error;
-                            }
-                            std::scoped_lock lock(theme_layout_write_mutex_);
-                            theme_layout_write_result_ = std::move(result);
-                        }
-                        // The background visibility slider writes the veil into the
-                        // shared document, so it survives a palette switch exactly
-                        // like the background picture does.
-                        float opacity_request = -1.0f;
-                        {
-                            std::scoped_lock lock(theme_layout_write_mutex_);
-                            opacity_request =
-                                std::exchange(theme_surface_opacity_request_, -1.0f);
-                        }
-                        if (opacity_request >= 0.0f) {
-                            const std::filesystem::path shared =
-                                SharedPlatformUiLayoutFile(root);
-                            abc::PlatformUiLayoutDocument document;
-                            if (const auto read = abc::ReadUiResourceBytes(
-                                    shared, abc::kPlatformUiLayoutMaximumBytes)) {
-                                const std::string text(
-                                    reinterpret_cast<const char*>(read.bytes.data()),
-                                    read.bytes.size());
-                                const auto parsed = abc::ParsePlatformUiLayout(text);
-                                if (parsed.ok) document = parsed.layout;
-                            }
-                            document.surface_opacity = opacity_request;
-                            std::string error;
-                            auto result = std::make_shared<std::string>();
-                            if (abc::WritePlatformUiLayout(shared, document, error)) {
-                                theme_layout_reload_.store(true, std::memory_order_relaxed);
-                            } else {
-                                *result = error;
-                            }
-                            std::scoped_lock lock(theme_layout_write_mutex_);
-                            theme_layout_write_result_ = std::move(result);
-                        }
-                        // "打开图片" hands the file the UI thread picked over to
-                        // here. The copy, the layout write and the reload all stay
-                        // on this thread, where every other file operation lives.
-                        std::shared_ptr<ThemeBackgroundPick> pick;
-                        {
-                            std::scoped_lock lock(theme_layout_write_mutex_);
-                            pick = std::exchange(theme_background_pick_request_, nullptr);
-                        }
-                        if (pick && !stop_token.stop_requested()) {
-                            if (ImportThemeBackground(
-                                    root, pick->source, pick->relative_path, pick->message)) {
-                                // Reading the shared file and rewriting only the
-                                // background keeps every sticker that shares it,
-                                // which a document rebuilt from memory would drop.
-                                const std::filesystem::path shared =
-                                    SharedPlatformUiLayoutFile(root);
-                                abc::PlatformUiLayoutDocument document;
-                                if (const auto read = abc::ReadUiResourceBytes(
-                                        shared, abc::kPlatformUiLayoutMaximumBytes)) {
-                                    const std::string text(
-                                        reinterpret_cast<const char*>(read.bytes.data()),
-                                        read.bytes.size());
-                                    const auto parsed = abc::ParsePlatformUiLayout(text);
-                                    if (parsed.ok) document = parsed.layout;
+                        if (mode_request >= 0 || opacity_request >= 0.0f) {
+                            // Also refresh on failure. A control must be able to retry the
+                            // same change when a document viewer releases the file.
+                            theme_layout_reload_.store(true, std::memory_order_relaxed);
+                            const auto shared = SharedPlatformUiLayoutFile(root);
+                            auto document = ReadSharedLayoutForEdit(shared);
+                            if (mode_request >= 0) {
+                                document.background.mode =
+                                    static_cast<abc::PlatformUiBackgroundMode>(mode_request);
+                                if (document.background.mode != abc::PlatformUiBackgroundMode::Disabled) {
+                                    if (document.background.opacity <= 0.0f)
+                                        document.background.opacity = 1.0f;
+                                    if (document.surface_opacity >= 1.0f)
+                                        document.surface_opacity = abc::kPlatformUiLayoutSurfaceOpacityDefault;
                                 }
-                                document.background.path = pick->relative_path;
+                            }
+                            if (opacity_request >= 0.0f) document.surface_opacity = opacity_request;
+                            std::string error;
+                            const bool written = abc::WritePlatformUiLayout(shared, document, error);
+                            std::scoped_lock lock(theme_layout_write_mutex_);
+                            theme_layout_write_result_ = written ? nullptr
+                                : std::make_shared<const std::string>(std::move(error));
+                        }
+                        std::filesystem::path pick;
+                        {
+                            std::scoped_lock lock(theme_layout_write_mutex_);
+                            pick = std::exchange(theme_background_pick_request_, {});
+                        }
+                        if (!pick.empty() && !stop_token.stop_requested()) {
+                            const auto shared = SharedPlatformUiLayoutFile(root);
+                            auto document = ReadSharedLayoutForEdit(shared);
+                            std::string error;
+                            if (ImportThemeBackground(root, pick, document.background.path, error)) {
                                 // A picture the user just picked is meant to be seen,
                                 // so a disabled or invisible background is corrected
                                 // rather than silently ignored.
@@ -1545,28 +1512,19 @@ public:
                                     document.surface_opacity =
                                         abc::kPlatformUiLayoutSurfaceOpacityDefault;
                                 }
-                                std::string error;
-                                if (!abc::WritePlatformUiLayout(shared, document, error)) {
-                                    pick->message = error;
-                                } else {
+                                if (abc::WritePlatformUiLayout(shared, document, error))
                                     theme_layout_reload_.store(true, std::memory_order_relaxed);
-                                }
                             }
                             std::scoped_lock lock(theme_layout_write_mutex_);
-                            theme_background_pick_result_ = std::move(pick);
+                            theme_layout_write_result_ = std::make_shared<const std::string>(std::move(error));
                         }
                     } catch (const std::exception& failure) {
-                        // The worker owns every file operation; a failure must stay
-                        // here, because an exception leaving a std::jthread body
-                        // calls std::terminate and aborts the whole process. Report
-                        // it through the pick result so the page explains itself.
                         std::scoped_lock lock(theme_layout_write_mutex_);
-                        theme_background_pick_result_ = std::make_shared<ThemeBackgroundPick>();
-                        theme_background_pick_result_->message = failure.what();
+                        theme_layout_write_result_ = std::make_shared<const std::string>(failure.what());
                     } catch (...) {
                         std::scoped_lock lock(theme_layout_write_mutex_);
-                        theme_background_pick_result_ = std::make_shared<ThemeBackgroundPick>();
-                        theme_background_pick_result_->message = "cannot apply the background image";
+                        theme_layout_write_result_ = std::make_shared<const std::string>(
+                            "cannot apply the background image");
                     }
                 }
             });
@@ -1575,11 +1533,13 @@ public:
         if (management_window_) {
             if (const auto window = plugins_.UiResources().WindowState(
                     management_window_scope_, management_window_)) {
+                // Identity is immutable for the lifetime of this registration.
+                management_window_title_ = window->title + "###" + window->stable_id;
                 if (!window->open) abc::SetHostUiMenusCollapsed(true);
                 if (window->width > 0.0F && window->height > 0.0F) {
                     management_shell_expanded_size_ = {window->width, window->height};
-                    if (window->width < kPlatformInitialShellWidth ||
-                        window->height < kPlatformStandardShellHeight) {
+                    if (window->width < kPlatformMinimumShellWidth ||
+                        window->height < kPlatformMinimumShellHeight) {
                         management_shell_expanded_size_ = {
                             kPlatformInitialShellWidth, kPlatformInitialShellHeight};
                     }
@@ -1592,43 +1552,18 @@ public:
         catalog_worker_.request_stop();
         StopThemeWorker();
         theme_worker_.join();
-        theme_watcher_.request_stop();
-        if (theme_watch_stop_ != nullptr) {
-            SetEvent(theme_watch_stop_);
-            theme_watcher_.join();
-            CloseHandle(theme_watch_stop_);
-            theme_watch_stop_ = nullptr;
-        }
+        theme_watcher_.join();
         ReleaseThemeTextures();
         RevokeManagementWindow();
     }
 
     void StopThemeWorker() noexcept {
-        if (theme_watch_stop_ != nullptr) SetEvent(theme_watch_stop_);
+        theme_watcher_.request_stop();
         theme_picker_worker_.request_stop();
         theme_worker_.request_stop();
         theme_wait_condition_.notify_all();
     }
 
-
-    // Blocks on the directory change notification: a theme edited outside the UI reloads at once, and an
-    // idle one costs nothing because there is no interval to wake up on.
-    // Watches a directory until the UI stops. `on_change` runs on this thread and must not block.
-    void WatchDirectory(const std::filesystem::path& directory, const HANDLE stop_event,
-        const std::function<void()>& on_change) noexcept {
-        const HANDLE change = FindFirstChangeNotificationW(
-            directory.c_str(), TRUE,
-            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME |
-                FILE_NOTIFY_CHANGE_DIR_NAME);
-        if (change == INVALID_HANDLE_VALUE) return;
-        for (;;) {
-            const HANDLE handles[] = {change, stop_event};
-            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) != WAIT_OBJECT_0) break;
-            on_change();
-            if (FindNextChangeNotification(change) == FALSE) break;
-        }
-        FindCloseChangeNotification(change);
-    }
 
     // Everything the theme worker has to look at. Read under the mutex the
     // settings page and the picker post their intents with, so the wait cannot
@@ -1637,7 +1572,7 @@ public:
     [[nodiscard]] bool ThemeWorkerPending() const noexcept {
         return theme_layout_reload_.load(std::memory_order_relaxed) ||
             theme_background_mode_request_ >= 0 || theme_surface_opacity_request_ >= 0.0f ||
-            theme_background_pick_request_ != nullptr;
+            !theme_background_pick_request_.empty();
     }
 
     // Posts a reload request. The flag is set while the mutex the worker waits on
@@ -1651,21 +1586,37 @@ public:
         theme_wait_condition_.notify_all();
     }
 
-    void WatchThemeDirectory() noexcept {
-        WatchDirectory(theme_watch_directory_, theme_watch_stop_, [this] {
-            RequestThemeReload();
+    void WatchThemeDirectory(const std::filesystem::path& themes, std::stop_token token) {
+        StopEvent stop;
+        std::stop_callback wake(token, [&stop] {
+            if (stop.handle != nullptr) SetEvent(stop.handle);
         });
-    }
-
-    void StartThemeWatcher(const std::filesystem::path& themes_directory) noexcept {
-        std::error_code error;
-        // The config parent survives creation or replacement of the themes directory.
-        const auto directory = themes_directory.parent_path();
-        if (!std::filesystem::is_directory(directory, error) || error) return;
-        theme_watch_directory_ = directory;
-        theme_watch_stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (theme_watch_stop_ == nullptr) return;
-        theme_watcher_ = std::jthread([this](std::stop_token) { WatchThemeDirectory(); });
+        const auto config = themes.parent_path();
+        const auto root = config.parent_path();
+        const auto config_name = config.filename();
+        const auto themes_name = themes.filename();
+        ThemeDirectoryWatch parent, contents;
+        bool reload = true;
+        while (!token.stop_requested()) {
+            const bool watching_root = parent.Arm(root, false);
+            const bool watching_config = contents.Arm(config, true);
+            if (reload) RequestThemeReload();
+            if (stop.handle == nullptr) return;
+            HANDLE handles[]{stop.handle, parent.directory, contents.directory};
+            DWORD count = watching_root ? 2 : 1;
+            if (watching_config) handles[count++] = contents.directory;
+            const DWORD reason = WaitForMultipleObjects(count, handles, FALSE,
+                watching_root ? INFINITE : 1000);
+            if (reason == WAIT_OBJECT_0 || reason == WAIT_FAILED) return;
+            if (reason == WAIT_TIMEOUT) {
+                reload = true;
+            } else if (handles[reason - WAIT_OBJECT_0] == parent.directory) {
+                reload = parent.Changed(config_name.native());
+                if (reload) contents.Close();
+            } else {
+                reload = contents.Changed(themes_name.native());
+            }
+        }
     }
 
     // The plugin directory is watched instead of rescanned: a package appearing, vanishing or being
@@ -1703,7 +1654,7 @@ public:
 
     [[nodiscard]] bool CanReap() const noexcept {
         std::scoped_lock lock(lifetime_mutex_);
-        return active_callbacks_ == 0 && outstanding_invocations_ == 0;
+        return !flushing_ && active_callbacks_ == 0 && outstanding_invocations_ == 0;
     }
 
     [[nodiscard]] bool Closing() const noexcept {
@@ -1727,12 +1678,40 @@ public:
         return model_.State();
     }
 
+    // Maintenance shares the lifetime fence used by menu commands. A host
+    // can post work without providing a separate queue drain operation.
+    [[nodiscard]] std::weak_ptr<void> PostMaintenance() {
+        auto request = BeginInvocation();
+        if (!request) return {};
+        static_cast<void>(diagnostics_.lifecycle_post([request] {
+            auto& ui = *request->owner;
+            if (request->TryClaim() && !ui.Closing())
+                static_cast<void>(ui.plugins_.MaintenancePluginState());
+        }));
+        return request;
+    }
+
     void Flush() {
-        std::scoped_lock submission_lock(submission_mutex_);
+        // Embedded hosts submit on a worker. Queue swaps use operation_mutex_,
+        // but the dispatcher may need the plugin lock owned by the next frame.
+        // Keep one submitter without holding the frame gate across a callback.
         {
             std::scoped_lock lock(lifetime_mutex_);
-            if (closing_) return;
+            if (closing_ || flushing_) return;
+            flushing_ = true;
         }
+        struct FlushScope final {
+            PlatformUi* owner;
+            ~FlushScope() {
+                {
+                    std::scoped_lock lock(owner->lifetime_mutex_);
+                    owner->flushing_ = false;
+                    // Only shutdown waits for a flush to finish.
+                    if (!owner->closing_) return;
+                }
+                owner->lifetime_condition_.notify_all();
+            }
+        } scope{this};
         FlushActions();
     }
 
@@ -1746,10 +1725,6 @@ public:
     [[nodiscard]] ShutdownResult BeginShutdown(
         std::chrono::milliseconds drain_timeout = std::chrono::seconds(5)) {
         abc::SetHostUiDeveloperMode(false);
-        // A retired owner must not leave plugin drawing suppressed behind it.
-#if !ABC_UI_DRAW_SUPPRESSION_UNTIL_DRAIN
-        abc::SetHostUiPluginDrawSuppressed(false);
-#endif
         const auto bounded_timeout = (std::max)(drain_timeout, std::chrono::milliseconds::zero());
         const auto deadline = bounded_timeout == std::chrono::milliseconds::max()
             ? std::chrono::steady_clock::time_point::max()
@@ -1763,10 +1738,8 @@ public:
             return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
         };
         {
-            // Serialize with a frame that is already drawing or flushing,
-            // then release the submission gate before waiting on lifecycle
-            // callbacks. A callback may re-enter the public Flush entrypoint;
-            // keeping this mutex held while draining would deadlock it.
+            // Close admission after the current frame. No frame lock may be
+            // held while waiting for the worker or the lifecycle dispatcher.
             std::scoped_lock submission_lock(submission_mutex_);
             std::scoped_lock lock(lifetime_mutex_);
             closing_ = true;
@@ -1776,6 +1749,15 @@ public:
         // retained by the global handoff below until this method succeeds.
         catalog_worker_.request_stop();
         StopThemeWorker();
+        {
+            // A post already inside the dispatcher must finish before its
+            // queue can be drained. Late callbacks still observe closing_.
+            std::unique_lock lock(lifetime_mutex_);
+            if (!lifetime_condition_.wait_for(lock, remaining(), [this] { return !flushing_; })) {
+                lock.unlock();
+                return QuarantineResult();
+            }
+        }
         if (diagnostics_.lifecycle_drain) {
             const bool drained = diagnostics_.lifecycle_drain(remaining());
             if (!drained) {
@@ -1807,7 +1789,7 @@ public:
         return {model_.State(), true};
     }
 
-    void Draw() {
+    void Draw(const std::optional<PlatformSettingsSnapshot>* sampled_settings) {
         const bool measure = PerformanceDiagnosticsEnabled();
         auto phase_started = measure ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
@@ -1824,7 +1806,19 @@ public:
         RecordPerformance(
             PlatformUiPerformanceStage::OperationLockWait, phase_started);
         // Set before the early returns: it must answer while the shell is closed.
-        const bool notice_pending = NoticeGateClosed();
+        // The notice and controls must see the same settings for this frame.
+        // Preserve the lazy read when a session-only notice or hidden UI defers refresh.
+        std::optional<abc::PlatformSettingsSnapshot> frame_settings;
+        const auto settings = [&]() -> const abc::PlatformSettingsSnapshot* {
+            if (!sampled_settings) {
+                frame_settings = ReadPlatformSettings(diagnostics_.settings_snapshot);
+                sampled_settings = &frame_settings;
+            }
+            return sampled_settings->has_value() ? &sampled_settings->value() : nullptr;
+        };
+        const bool persistent = diagnostics_.features.notice_behavior ==
+            PlatformHostNoticeBehavior::PersistentAcceptance;
+        const bool notice_pending = !notice_accepted_ && (!persistent || NoticeGateClosed(settings()));
         abc::SetHostUiPluginDrawSuppressed(notice_pending);
         // Every session must accept the notice before the shell can be hidden.
         if (notice_pending && !notice_revealed_) {
@@ -1835,49 +1829,63 @@ public:
         }
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        const auto window = plugins_.UiResources().WindowState(
+        const bool window_open = plugins_.UiResources().ShouldDrawWindow(
             management_window_scope_, management_window_);
         RecordPerformance(PlatformUiPerformanceStage::WindowState, phase_started);
-        if (!window || !window->open) { settings_hotkey_capture_ = false; return; }
+        if (!window_open) { settings_hotkey_capture_ = false; return; }
         settings_hotkey_capture_drawn_ = false;
         const bool collapsed_now = ManagementShellCollapsed();
         const bool need_full_diagnostics =
             !collapsed_now && model_.State().route == Route::Diagnostics;
         const std::uint64_t current_plugins_gen = plugins_.PluginsGeneration();
         const std::uint64_t current_window_vis_gen =
-            plugins_.UiResources().WindowVisibilityGeneration();
+            plugins_.WindowVisibilityGeneration();
         const bool has_pending_work =
             !model_.PendingOperations().empty() || !awaiting_batches_.empty();
         const ULONGLONG now_ms = GetTickCount64();
         const ULONGLONG refresh_interval_ms = diagnostics_.features.defer_hidden_snapshots ? 100ULL :
             collapsed_now ? 1000ULL : (need_full_diagnostics || has_pending_work ? 100ULL : 250ULL);
+        const bool plugins_changed = current_plugins_gen != last_snapshot_plugins_gen_ ||
+            current_window_vis_gen != last_snapshot_window_vis_gen_;
         const bool need_snapshot_refresh = revision_ == 0 ||
-#if ABC_UI_SNAPSHOT_EAGER_PENDING_OPERATIONS
-            !model_.PendingOperations().empty() ||
-#endif
-            (diagnostics_.features.defer_hidden_snapshots && management_shell_was_collapsed_ && !collapsed_now) ||
-            (!collapsed_now && last_snapshot_collapsed_) ||
+            // Only a submitted batch needs a second observation to settle.
+            // Jobs waiting for the lifecycle worker have no new state yet.
+            !awaiting_batches_.empty() ||
+            (!collapsed_now && (management_shell_was_collapsed_ || last_snapshot_collapsed_)) ||
             (need_full_diagnostics && !last_snapshot_full_diagnostics_) ||
-            current_plugins_gen != last_snapshot_plugins_gen_ ||
-            current_window_vis_gen != last_snapshot_window_vis_gen_ ||
-            (now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms);
-        const bool defer_snapshot = diagnostics_.features.defer_hidden_snapshots &&
-            (notice_pending || (collapsed_now && !has_pending_work));
-        if (defer_snapshot) {
-            if ((notice_pending && now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms) ||
-                settings_save_pending_ || repo_editor_save_pending_) {
-                RefreshSettingsState();
+            (!collapsed_now && catalog_refresh_pending_.load(std::memory_order_acquire)) ||
+            plugins_changed || (now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms);
+        // A notice or a collapsed shell has no visible plugin rows. Keep
+        // settings live and let a pending batch observe its new generations,
+        // but leave repository and service queries for the first visible frame.
+        if (notice_pending || (collapsed_now && !has_pending_work)) {
+            const bool poll_settings = notice_pending || !diagnostics_.features.defer_hidden_snapshots;
+            const bool refresh_on_change = collapsed_now && !notice_pending &&
+                !diagnostics_.features.defer_hidden_snapshots && plugins_changed;
+            // The first usable settings frame supplies reading progress even
+            // when the store was unavailable during UI initialization.
+            if (refresh_on_change || (notice_pending && !settings_snapshot_.ready) ||
+                (poll_settings && now_ms - last_snapshot_refresh_ms_ >= refresh_interval_ms) ||
+                submitted_settings_ || repo_editor_save_pending_) {
+                RefreshSettingsState(settings());
                 last_snapshot_refresh_ms_ = now_ms;
+                if (refresh_on_change) {
+                    // Consume this event once for input and theme settings. The
+                    // rows still need a full refresh on the first visible frame.
+                    last_snapshot_collapsed_ = true;
+                    last_snapshot_plugins_gen_ = current_plugins_gen;
+                    last_snapshot_window_vis_gen_ = current_window_vis_gen;
+                }
             }
         } else if (need_snapshot_refresh) {
-            RefreshSnapshot(measure, need_full_diagnostics || revision_ == 0);
+            RefreshSnapshot(measure, need_full_diagnostics || revision_ == 0, settings());
             last_snapshot_refresh_ms_ = now_ms;
             last_snapshot_collapsed_ = collapsed_now;
             last_snapshot_full_diagnostics_ = need_full_diagnostics || revision_ == 1;
             last_snapshot_plugins_gen_ = current_plugins_gen;
             last_snapshot_window_vis_gen_ = current_window_vis_gen;
         } else if (!collapsed_now) {
-            RefreshSettingsState();
+            RefreshSettingsState(settings());
         }
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
@@ -1890,9 +1898,12 @@ public:
         }
         const ImGuiIO& io = ImGui::GetIO();
         if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) return;
-        if (theme_style_dirty_) {
-            theme_style_dirty_ = false;
+        // Renderer startup and recovery may happen after theme publication.
+        // Keep popup fills and borders in sync with the available material.
+        const bool glass_active = abc::glass::Active();
+        if (theme_style_glass_ != glass_active) {
             ApplyPlatformUiStyle();
+            theme_style_glass_ = glass_active;
         }
         const float ui_scale = PlatformUiScale();
         const bool ui_scale_changed = std::abs(ui_scale - management_shell_ui_scale_) > 0.0001f;
@@ -1948,9 +1959,19 @@ public:
             : expanded_size.x;
         const float shell_height = shell_collapsed
             ? std::min(Scaled(kPlatformHeaderHeight), maximum_shell_height) : expanded_size.y;
-        ImGui::SetNextWindowPos(
-            ImVec2(shell_margin, shell_margin),
-            fill_viewport ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+        const bool refit = viewport_changed || ui_scale_changed || restoring_from_collapse;
+        ImVec2 origin{shell_margin, shell_margin};
+        auto placement = fill_viewport ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+        if (!fill_viewport && !notice_pending && refit) {
+            // ImGui only keeps a sliver visible. Keep the header controls and
+            // content reachable after a resize without moving ordinary drags.
+            if (const auto* window = ImGui::FindWindowByName(management_window_title_.c_str())) {
+                origin.x = std::clamp(window->Pos.x, shell_margin, shell_margin + (available_width - shell_width));
+                origin.y = std::clamp(window->Pos.y, shell_margin, shell_margin + (available_height - shell_height));
+                placement = ImGuiCond_Always;
+            }
+        }
+        ImGui::SetNextWindowPos(origin, placement);
         if (notice_pending) {
             // Sized above; the card is centred on the viewport, not on this.
         } else if (globally_collapsed) {
@@ -1969,15 +1990,13 @@ public:
                 ui->user, fill_viewport ? expanded_size.x : minimum_shell_width,
                 fill_viewport ? expanded_size.y : minimum_shell_height,
                 maximum_shell_width, maximum_shell_height);
-            if (fill_viewport || (diagnostics_.features.fill_standalone_client && viewport_changed) ||
-                management_shell_apply_initial_size_ || restoring_from_collapse ||
-                ui_scale_changed) {
+            if (fill_viewport || management_shell_apply_initial_size_ || refit) {
                 ui->set_next_window_size(
                     ui->user, expanded_size.x, expanded_size.y,
                     static_cast<std::uint32_t>(ImGuiCond_Always));
             }
         }
-        const std::string title = window->title + "###" + window->stable_id;
+        const auto& title = management_window_title_;
         // Keep the native host title bar only. The shell owns its outer border,
         // its 4px layout grid, and every internal fixed-height band.
         const float interface_alpha = !notice_pending && settings_draft_
@@ -2038,7 +2057,13 @@ public:
                 RecordPerformance(PlatformUiPerformanceStage::ManagementShell, phase_started);
                 phase_started = measure ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
-                if (!shell_was_collapsed && !ManagementShellCollapsed()) {
+                // A queued request opens its modal on this frame. On subsequent
+                // frames ImGui tracks it at the shell's current popup level.
+                if (!shell_was_collapsed && !ManagementShellCollapsed() &&
+                    (confirmation_popup_requested_ || repository_uninstall_popup_requested_ ||
+                     operation_details_popup_requested_ || memory_confirmation_popup_requested_ ||
+                     settings_leave_popup_requested_ ||
+                     ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))) {
                     DrawConfirmationPopup();
                     DrawRepositoryUninstallPopup();
                     DrawOperationDetailsPopup();
@@ -2149,8 +2174,10 @@ private:
                 std::scoped_lock lock(theme_layout_mutex_);
                 published = theme_layout_published_;
             }
-            if (!published || published->version == theme_layout_applied_version_) return;
-            if (theme_layout_applied_ && theme_layout_applied_->version == published->version) {
+            if (!published) return;
+            auto& snapshot = published->snapshot;
+            if (snapshot.revision == theme_layout_applied_version_) return;
+            if (theme_layout_applied_ && theme_layout_applied_->version == snapshot.revision) {
                 // A failed attempt already consumed this cache's pixels. Wait
                 // for a freshly decoded version instead of accepting its now
                 // empty sticker vector as a successful second attempt.
@@ -2160,43 +2187,38 @@ private:
                 }
                 return;
             }
-            theme_layout_applied_version_ = published->version;
+            theme_layout_applied_version_ = snapshot.revision;
             ReleaseThemeTextures();
             // The worker already resolved the palette to a concrete file, so a
             // layout that does not exist for this palette simply arrives empty
             // and the palette below is restored exactly.
-            // The decoded pixels are handed over here and then dropped. The
-            // registry keeps its own copy of the payload for device recovery,
-            // and the standalone host keeps its D3D11 views, so the render side
-            // must not hold a second copy of the pixels.
-            abc::UiRgba8Image background = std::move(published->background);
-            std::vector<abc::UiRgba8Image> stickers = std::move(published->stickers);
+            // Embedded payloads move into the registry for device recovery.
+            // The standalone host uploads directly and keeps only D3D11 views.
+            auto textures = std::move(published->textures);
+            abc::UiRgba8Image background = std::move(snapshot.background);
+            std::vector<abc::UiRgba8Image> stickers = std::move(snapshot.stickers);
             auto state = std::make_shared<ThemeLayoutState>();
-            state->version = published->version;
-            state->available = published->available;
-            const auto resolve = [this](const abc::UiRgba8Image& image) {
+            state->version = snapshot.revision;
+            state->controls_revision = published->controls_revision;
+            state->available = snapshot.available;
+            const auto resolve = [this, &textures](const abc::UiRgba8Image& image, std::size_t slot) {
                 ThemeImage target;
-                if (image.width == 0 || image.height == 0 || image.pixels.empty()) return target;
+                if (image.width == 0 || image.height == 0) return target;
                 target.width = static_cast<float>(image.width);
                 target.height = static_cast<float>(image.height);
-                if (HostOwnsD3D11Device()) {
+                if (textures.empty()) {
                     target.standalone_view = CreateStandaloneTexture(image);
                     return target;
                 }
-                abc::UiTextureRequest texture_request;
-                texture_request.format = abc::UiTextureFormat::Rgba8;
-                texture_request.width = image.width;
-                texture_request.height = image.height;
-                texture_request.encoded_bytes = image.pixels;
-                target.handle = plugins_.UiResources().RequestTexture(
-                    management_window_scope_, std::move(texture_request));
+                target.handle = plugins_.UiResources().RequestPreparedTexture(
+                    management_window_scope_, std::move(textures[slot]));
                 if (target.handle) {
                     static_cast<void>(plugins_.QueueUiTextureLoad(
                         management_window_scope_, target.handle));
                 }
                 return target;
             };
-            state->background = resolve(background);
+            state->background = resolve(background, 0);
             // Textures are requested through the render side, which may not have a device or descriptor heap yet
             // on the frame the layout arrives. Recording the version as applied in that state left the artwork
             // missing for the rest of the session, so an incomplete resolve leaves it un-applied and asks again a
@@ -2204,9 +2226,16 @@ private:
             const auto missing = [](const ThemeImage& image) {
                 return image.width > 0.0f && image.height > 0.0f && !image.Valid();
             };
+            state->sticker_sources = std::move(published->sticker_sources);
             state->stickers.reserve(stickers.size());
-            for (const abc::UiRgba8Image& image : stickers) {
-                state->stickers.push_back(resolve(image));
+            for (std::size_t i = 0; i < stickers.size(); ++i) {
+                auto& source = state->sticker_sources[i];
+                if (source == i) {
+                    source = state->stickers.size();
+                    state->stickers.push_back(resolve(stickers[i], i + 1));
+                } else {
+                    source = state->sticker_sources[source];
+                }
             }
             bool textures_incomplete = missing(state->background);
             for (const ThemeImage& sticker : state->stickers) {
@@ -2215,16 +2244,16 @@ private:
             // Surface opacity reveals artwork behind the cards. Presentation
             // policy selects whether stickers alone also attenuate the surface.
             const bool wallpaper = state->background.Valid() &&
-                published->layout.background.mode !=
+                snapshot.layout.background.mode !=
                     abc::PlatformUiBackgroundMode::Disabled &&
-                published->layout.background.opacity > 0.0f;
+                snapshot.layout.background.opacity > 0.0f;
             const bool themed = wallpaper ||
                 (ABC_UI_LAYOUT_ALPHA_USES_STICKERS && std::any_of(state->stickers.begin(),
                     state->stickers.end(), [](const ThemeImage& sticker) { return sticker.Valid(); }));
             abc::SetPlatformUiSurfaceAlpha(
-                themed ? published->layout.surface_opacity : 1.0f);
-            state->layout = std::move(published->layout);
-            state->message = published->message;
+                themed ? snapshot.layout.surface_opacity : 1.0f);
+            state->layout = std::move(snapshot.layout);
+            state->message = std::move(snapshot.message);
             theme_layout_applied_ = std::move(state);
             if (textures_incomplete) {
                 // The pixels this pass resolved were consumed by the move above, so retrying means asking the
@@ -2239,34 +2268,16 @@ private:
                 return;
             }
             theme_texture_retry_ = 0;
-            theme_style_dirty_ = true;
-            // Keep the page's fill-mode control on what was just applied, unless
-            // the user is mid-change on it. A pending change stops being pending
-            // once the applied layout reports the mode it asked for, so the
-            // control never snaps back to the value it is replacing.
-            if (theme_background_mode_dirty_) {
-                if (static_cast<int>(theme_layout_applied_->layout.background.mode) ==
-                    theme_background_mode_) {
-                    theme_background_mode_dirty_ = false;
-                }
-            } else {
+            theme_style_glass_.reset();
+            // Do not show an older snapshot over a pending edit. Once the worker
+            // processed the edit, use what actually persisted, including on failure.
+            if (published->controls_revision == theme_controls_revision_) {
                 theme_background_mode_ = static_cast<int>(
                     theme_layout_applied_->layout.background.mode);
-            }
-            // The same handshake for the background visibility slider: the value
-            // that was just applied takes the control over, unless the user is
-            // still moving it.
-            if (theme_surface_opacity_dirty_) {
-                if (std::abs(
-                        theme_layout_applied_->layout.surface_opacity -
-                        theme_surface_opacity_) < 0.005f) {
-                    theme_surface_opacity_dirty_ = false;
-                }
-            } else {
                 theme_surface_opacity_ = theme_layout_applied_->layout.surface_opacity;
             }
         } catch (...) {
-            theme_style_dirty_ = true;
+            theme_style_glass_.reset();
         }
     }
 
@@ -2490,12 +2501,12 @@ private:
             }
             for (std::size_t index = 0;
                     stickers && index < layout.stickers.size() &&
-                    index < applied->stickers.size(); ++index) {
+                    index < applied->sticker_sources.size(); ++index) {
                 const auto& sticker = layout.stickers[index];
                 if ((sticker.layer == abc::PlatformUiStickerLayer::Front) != front) {
                     continue;
                 }
-                const ThemeImage& image = applied->stickers[index];
+                const ThemeImage& image = applied->stickers[applied->sticker_sources[index]];
                 if (!image.Valid()) continue;
                 const auto placement = abc::ComputePlatformUiStickerPlacement(
                     sticker, image.width, image.height, size.x, size.y);
@@ -2521,6 +2532,10 @@ private:
     }
 
     using Route = abc::PlatformUiRoute;
+    struct NavigationTarget {
+        Route route;
+        std::string extension_page;
+    };
     using Tab = abc::PlatformUiPluginTab;
     using Filter = abc::PlatformUiPluginFilter;
     using Sort = abc::PlatformUiPluginSort;
@@ -2564,22 +2579,21 @@ private:
         About,
     };
 
-    // One editable row in the third-party plugin source editor. The URL lives
-    // in a fixed buffer because the host does not vendor imgui_stdlib.
-    struct RepositoryChannelRow {
-        std::array<char, 1024> url{};
-        bool enabled{true};
-    };
-
     struct SettingsApplyMailbox final {
         std::mutex mutex;
         std::optional<abc::PlatformSettingsApplyResult> result;
     };
 
 
+    struct RepositoryConfigureRequest final {
+        abc::PluginRepositoryConfig baseline;
+        abc::PluginRepositoryConfig config;
+    };
+
     struct RepositoryConfigureResult final {
         abc::PluginRepositoryConfig config;
         abc::RepositoryOperationSubmission submission;
+        bool conflict{};
     };
 
     struct RepositoryConfigureMailbox final {
@@ -2587,11 +2601,12 @@ private:
         std::optional<RepositoryConfigureResult> result;
     };
 
+    using PluginGenerations = std::map<std::string, std::uint64_t, std::less<>>;
     struct QueuedIntent final {
         Intent intent;
         std::uint64_t operation_id{};
         std::vector<abc::AffectedPlugin> affected;
-        std::map<std::string, std::uint64_t, std::less<>> generations;
+        PluginGenerations generations;
         std::shared_ptr<std::atomic<IntentExecutionState>> execution_state;
     };
 
@@ -2601,9 +2616,9 @@ private:
     struct InvocationGuard final {
         std::shared_ptr<PlatformUi> owner;
         std::function<void()> on_abandon;
-        std::atomic_bool callback_started{};
+        std::atomic_bool claimed{};
         ~InvocationGuard() {
-            if (!callback_started.load(std::memory_order_acquire) && on_abandon) {
+            if (!claimed.load(std::memory_order_acquire) && on_abandon) {
                 try {
                     on_abandon();
                 } catch (...) {
@@ -2613,7 +2628,11 @@ private:
         }
 
         void MarkCallbackStarted() noexcept {
-            callback_started.store(true, std::memory_order_release);
+            claimed.store(true, std::memory_order_release);
+        }
+
+        [[nodiscard]] bool TryClaim() noexcept {
+            return !claimed.exchange(true, std::memory_order_acq_rel);
         }
     };
 
@@ -2630,6 +2649,9 @@ private:
     struct AwaitingBatch final {
         QueuedIntent queued;
         std::map<std::string, std::uint64_t, std::less<>> generations;
+        // A live ID can disappear from the catalog while a new ID in the same
+        // package is waiting for the confirmed batch to activate it.
+        std::map<std::string, std::filesystem::path, std::less<>> retired_packages;
         struct Observation final {
             bool present{};
             std::uint64_t generation{};
@@ -2673,7 +2695,7 @@ private:
     [[nodiscard]] PlatformHostPageContext PageContext() const {
         const ImVec4 success = SuccessColor();
         const ImVec4 warning = WarningColor();
-        return {model_.Snapshot().compatibility, IsCompact(), PlatformUiScale(),
+        return {model_.Snapshot().Compatibility(), IsCompact(), PlatformUiScale(),
             {success.x, success.y, success.z, success.w},
             {warning.x, warning.y, warning.z, warning.w},
             [this](MessageId id) { return Text(id); },
@@ -2682,8 +2704,25 @@ private:
     }
 
     void DrawProviderCompatibility(const bool developer_page) {
-        if (diagnostics_.page_provider) diagnostics_.page_provider->DrawCompatibilityPage(PageContext(), developer_page);
-        else ImGui::TextDisabled("%s", Text(MessageId::DeveloperNoCompatibilityProvider));
+        if (!diagnostics_.page_provider) {
+            ImGui::TextDisabled("%s", Text(MessageId::DeveloperNoCompatibilityProvider));
+            return;
+        }
+        auto context = PageContext();
+        if (developer_page && context.profile_json) {
+            // Serialize diagnostics only while this panel is visible, at the
+            // same cadence as the rest of the compatibility snapshot.
+            if (profile_json_revision_ != revision_) {
+                try {
+                    profile_json_ = context.profile_json();
+                } catch (...) {
+                    profile_json_.clear();
+                }
+                profile_json_revision_ = revision_;
+            }
+            context.profile_json = [this] { return profile_json_; };
+        }
+        diagnostics_.page_provider->DrawCompatibilityPage(context, developer_page);
     }
 
     const char* RouteLabel(Route route) const noexcept {
@@ -2939,8 +2978,10 @@ private:
 
     void SyncInputBuffers() {
         std::snprintf(search_.data(), search_.size(), "%s", model_.State().search.c_str());
-        std::snprintf(log_filter_.data(), log_filter_.size(), "%s",
-            model_.State().diagnostics_log_filter.c_str());
+        const auto& state = model_.State();
+        const auto& filter = state.diagnostics_plugin_id.empty()
+            ? state.diagnostics_log_filter : state.diagnostics_plugin_id;
+        std::snprintf(log_filter_.data(), log_filter_.size(), "%s", filter.c_str());
     }
 
     void RecordPerformance(
@@ -2970,12 +3011,15 @@ private:
         return catalog_cache_;
     }
 
-    void RefreshSnapshot(const bool measure, const bool full_diagnostics = true) {
+    void RefreshSnapshot(const bool measure, const bool full_diagnostics,
+        const abc::PlatformSettingsSnapshot* settings) {
         const auto refresh_started = measure ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
         auto phase_started = refresh_started;
         // The worker publishes immutable catalogs. Retain this generation for
         // the frame instead of copying every manifest, dependency and label.
+        // Clear before reading so a publication during refresh schedules another frame.
+        catalog_refresh_pending_.store(false, std::memory_order_relaxed);
         const auto catalog = CatalogSnapshot();
 #if ABC_UI_CONTACT_ON_CATALOG_WORKER
         contact_ = catalog ? catalog->contact : std::nullopt;
@@ -2983,24 +3027,37 @@ private:
         RecordPerformance(PlatformUiPerformanceStage::RefreshCatalog, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        auto runtime_plugins =
-            full_diagnostics ? plugins_.Plugins() : plugins_.PluginsSummary();
-        RecordPerformance(PlatformUiPerformanceStage::RuntimePlugins, phase_started);
-        std::map<std::string, abc::PluginEnablementDecision, std::less<>> enablement;
-        for (const auto& plugin : runtime_plugins) {
-            enablement.emplace(plugin.id, abc::PluginEnablementDecision{
-                plugin.enabled, true, plugin.enabled ? "enabled by runtime" : "disabled by configuration"});
+        abc::PluginRuntimeDiagnosticsSnapshot runtime;
+        auto& runtime_plugins = runtime.plugins;
+        // Retain the comparison input only after its matching rows have been published.
+        auto summary = std::exchange(plugin_summary_, std::nullopt);
+        auto change = abc::PluginSummaryChange::Rows;
+        bool reuse_rows = false;
+        if (full_diagnostics) {
+            runtime = plugins_.DiagnosticsSnapshot();
+        } else {
+            const bool same_catalog = summary && catalog == last_snapshot_catalog_;
+            if (!summary) summary.emplace();
+            change = plugins_.RefreshPluginsSummary(*summary);
+            reuse_rows = same_catalog && change != abc::PluginSummaryChange::Rows &&
+                awaiting_batches_.empty() && model_.PendingOperations().empty();
+            if (!reuse_rows) runtime_plugins = *summary;
         }
-
+        RecordPerformance(PlatformUiPerformanceStage::RuntimePlugins, phase_started);
+        // Runtime views already report their effective state and reason.
+        // A faulted generation can be inactive without a user disabling it.
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
         abc::PlatformUiSnapshot snapshot;
-        if (catalog && catalog->catalog && catalog->dependencies) {
-            snapshot = abc::BuildPlatformUiSnapshot(
-                ++revision_, std::move(runtime_plugins), *catalog->catalog, *catalog->dependencies,
-                enablement, catalog->display_names, catalog->descriptions);
-        } else {
-            snapshot = abc::BuildPlatformUiSnapshot(++revision_, std::move(runtime_plugins));
+        ++revision_;
+        if (!reuse_rows) {
+            if (catalog && catalog->catalog && catalog->dependencies) {
+                snapshot = abc::BuildPlatformUiSnapshot(
+                    revision_, std::move(runtime_plugins), *catalog->catalog, *catalog->dependencies,
+                    {}, catalog->display_names, catalog->descriptions);
+            } else {
+                snapshot = abc::BuildPlatformUiSnapshot(revision_, std::move(runtime_plugins));
+            }
         }
         RecordPerformance(PlatformUiPerformanceStage::BuildSnapshot, phase_started);
         snapshot.diagnostics.runtime_version = diagnostics_.runtime_version;
@@ -3009,14 +3066,28 @@ private:
         if (diagnostics_.repository_snapshot) {
             phase_started = measure ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-            snapshot.repository = diagnostics_.repository_snapshot();
+            try {
+                snapshot.repository = diagnostics_.repository_snapshot();
+            } catch (...) {
+                snapshot.repository.reason = Text(abc::MessageId::SettingsRepositoriesProviderUnavailable);
+            }
             RecordPerformance(PlatformUiPerformanceStage::RepositorySnapshot, phase_started);
         }
         if (diagnostics_.service_graph) {
             phase_started = measure ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-            const auto graph = diagnostics_.service_graph();
-            snapshot.diagnostics.healthy = graph.error == ERROR_SUCCESS && graph.failures.empty();
+            try {
+                service_graph_snapshot_ = diagnostics_.service_graph();
+                service_rows_multiline_ = std::ranges::any_of(service_graph_snapshot_.services,
+                    [](const auto& row) { return row.id.find('\n') != std::string::npos; });
+                service_graph_available_ = true;
+            } catch (...) {
+                service_graph_snapshot_ = {};
+                service_graph_available_ = false;
+            }
+            const auto& graph = service_graph_snapshot_;
+            snapshot.diagnostics.healthy = service_graph_available_ &&
+                graph.error == ERROR_SUCCESS && graph.failures.empty();
             for (const auto& failure : graph.failures) {
                 snapshot.diagnostics.recent_faults.push_back(
                     failure.service_id + ": error " + std::to_string(failure.error));
@@ -3027,37 +3098,56 @@ private:
             phase_started = measure ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
             std::vector<abc::AvailableServiceVersion> services;
-            for (const auto& service : plugins_.ExtensionServices()) {
-                services.push_back({service.id, service.version});
+            // Reuse the service versions that populated this frame's plugin diagnostics.
+            services.reserve(runtime.extension_services.size());
+            for (auto& service : runtime.extension_services) {
+                if (!service.plugin_only && service.published && service.version != 0)
+                    services.push_back({std::move(service.id), service.version});
+            }
+            if (!runtime.extension_services_complete) {
+                snapshot.diagnostics.healthy = false;
+                snapshot.diagnostics.recent_faults.emplace_back(Text(abc::MessageId::DeveloperServiceProviderUnavailable));
             }
             RecordPerformance(PlatformUiPerformanceStage::AdapterServicesSnapshot, phase_started);
             phase_started = measure ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
             if (diagnostics_.page_provider) {
-                snapshot.compatibility = diagnostics_.page_provider->CaptureCompatibility(std::move(services));
+                try {
+                    snapshot.Compatibility() = diagnostics_.page_provider->CaptureFrameCompatibility(std::move(services));
+                } catch (...) {
+                    snapshot.Compatibility().reason = Text(abc::MessageId::CommonUnavailable);
+                    snapshot.diagnostics.healthy = false;
+                }
             } else {
-                snapshot.compatibility.services = std::move(services);
-                snapshot.compatibility.reason = "engine compatibility provider is not published by this host";
+                snapshot.Compatibility().services = std::move(services);
+                snapshot.Compatibility().reason = "engine compatibility provider is not published by this host";
             }
             RecordPerformance(PlatformUiPerformanceStage::EngineCompatibilitySnapshot, phase_started);
-        } else {
-            snapshot.compatibility = model_.Snapshot().compatibility;
+        } else if (!reuse_rows) {
+            snapshot.Compatibility() = model_.Snapshot().Compatibility();
         }
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        snapshot.operation_results = model_.Snapshot().operation_results;
-        snapshot.operation_plans = model_.Snapshot().operation_plans;
-#if ABC_UI_MODEL_OWNS_CONTROL_REVISION
-        model_.Publish(std::move(snapshot));
-        ResolveAwaitingBatch(model_.Snapshot());
-#else
-        ResolveAwaitingBatch(snapshot);
-        model_.Publish(std::move(snapshot));
-#endif
+        if (reuse_rows) {
+            // Keep the row storage and its borrowed display order. Repository and
+            // service status still advance at the ordinary refresh cadence.
+            const auto visibility = change == abc::PluginSummaryChange::Visibility
+                ? std::span<const abc::PluginView>(*summary) : std::span<const abc::PluginView>{};
+            model_.PublishStatus(std::move(snapshot.diagnostics), std::move(snapshot.repository), visibility);
+        } else {
+            snapshot.operation_results = model_.Snapshot().operation_results;
+            snapshot.operation_plans = model_.Snapshot().operation_plans;
+            model_.Publish(std::move(snapshot));
+            last_snapshot_catalog_ = catalog;
+            plugin_rows_revision_ = revision_;
+            visible_plugins_cache_valid_ = false;
+            ResolveAwaitingBatch(model_.Snapshot());
+        }
+        if (!full_diagnostics) plugin_summary_ = std::move(summary);
         RecordPerformance(PlatformUiPerformanceStage::ModelPublish, phase_started);
         phase_started = measure ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-        RefreshSettingsState();
+        RefreshSettingsState(settings);
         RecordPerformance(PlatformUiPerformanceStage::SettingsRefresh, phase_started);
         RecordPerformance(PlatformUiPerformanceStage::RefreshTotal, refresh_started);
     }
@@ -3067,9 +3157,13 @@ private:
             *settings_draft_ != settings_snapshot_.values;
     }
 
+    [[nodiscard]] bool SettingsDraftStale() const noexcept {
+        return settings_base_revision_ != settings_snapshot_.revision;
+    }
+
     [[nodiscard]] float SettingsScrollClearance() const noexcept {
         if (!diagnostics_.features.reserve_floating_controls_space) return FloatingBarClearance();
-        const bool draft_bar_visible = SettingsDirty() || settings_save_pending_ || !settings_apply_error_.empty();
+        const bool draft_bar_visible = SettingsDirty() || submitted_settings_ || !settings_apply_error_.empty();
         return FloatingBarClearance() + (draft_bar_visible
             ? Scaled(36.0f + (kTabBarInset + 2.0f) * 2.0f + 10.0f) : 0.0f);
     }
@@ -3082,7 +3176,7 @@ private:
         return Route::Plugins;
     }
 
-    void RefreshSettingsState() {
+    void RefreshSettingsState(const abc::PlatformSettingsSnapshot* current) {
         if (settings_apply_mailbox_ != nullptr) {
             std::optional<abc::PlatformSettingsApplyResult> result;
             {
@@ -3090,23 +3184,35 @@ private:
                 result.swap(settings_apply_mailbox_->result);
             }
             if (result) {
-                settings_save_pending_ = false;
+                auto target = std::exchange(settings_route_after_save_, std::nullopt);
+                const bool edited = settings_draft_ && submitted_settings_ &&
+                    *settings_draft_ != *submitted_settings_;
+                submitted_settings_.reset();
                 if (result->Applied()) {
-                    settings_snapshot_ = result->snapshot;
-                    settings_draft_ = result->snapshot.values;
-                    settings_scale_edit_percent_.reset();
-                    settings_base_revision_ = result->snapshot.revision;
+                    settings_snapshot_ = std::move(result->snapshot);
+                    // The worker can finish after this frame sampled the store.
+                    // A sample of the submitted base is stale even if the saved
+                    // revision just wrapped to the first readable value.
+                    if (current && current->ready && (current->revision == settings_base_revision_ ||
+                            current->revision < settings_snapshot_.revision)) {
+                        current = nullptr;
+                    }
+                    settings_base_revision_ = settings_snapshot_.revision;
+                    // The acknowledgement only covers the values that were submitted.
+                    // Keep subsequent edits on screen against the new revision.
+                    if (!edited) settings_draft_ = settings_snapshot_.values;
                     settings_apply_error_.clear();
                     status_ = Text(abc::MessageId::SettingsSaved);
                     status_failure_ = false;
-                    if (settings_route_after_save_) {
-                        const Route route = *settings_route_after_save_;
-                        settings_route_after_save_.reset();
-                        Navigate(route);
+                    if (target && !SettingsDirty() && !settings_scale_edit_percent_) {
+                        Navigate(target->route, std::move(target->extension_page));
                     }
                 } else {
-                    settings_apply_error_ = result->message;
-                    settings_validation_errors_ = std::move(result->validation_errors);
+                    if (!edited) {
+                        settings_apply_error_ = result->message.empty()
+                            ? Text(abc::MessageId::SettingsSaveFailed) : result->message;
+                        settings_validation_errors_ = std::move(result->validation_errors);
+                    }
                     status_ = Text(abc::MessageId::SettingsSaveFailed);
                     status_failure_ = true;
                 }
@@ -3121,7 +3227,12 @@ private:
             }
             if (result) {
                 repo_editor_save_pending_ = false;
-                if (result->submission.accepted) {
+                if (result->conflict) {
+                    repo_editor_baseline_ = std::move(result->config);
+                    repo_editor_conflict_ = true;
+                    repo_editor_status_ = Text(abc::MessageId::SettingsRepositoriesConflict);
+                    repo_editor_status_failure_ = true;
+                } else if (result->submission.accepted) {
                     LoadRepositoryEditor(result->config);
                     repo_editor_status_ = Text(abc::MessageId::SettingsRepositoriesApplied);
                     repo_editor_status_failure_ = false;
@@ -3130,33 +3241,40 @@ private:
                 } else {
                     const std::array<std::string_view, 1> arguments{
                         result->submission.message};
-                    repo_editor_status_ = Format(
-                        abc::MessageId::SettingsRepositoriesApplyFailed, arguments);
+                    repo_editor_status_ = result->submission.message.empty()
+                        ? Text(abc::MessageId::SettingsRepositoriesProviderUnavailable)
+                        : Format(abc::MessageId::SettingsRepositoriesApplyFailed, arguments);
                     repo_editor_status_failure_ = true;
                 }
             }
         }
 
-        if (!diagnostics_.settings_snapshot) return;
-        const abc::PlatformSettingsSnapshot published = diagnostics_.settings_snapshot();
+        if (!current) return;
+        const auto& published = *current;
+        // An offline store has no new baseline. Retain the last values and
+        // revision so recovery can distinguish a draft from a clean editor.
+        if (!published.ready) {
+            settings_snapshot_.ready = false;
+            settings_snapshot_.reason = published.reason;
+            return;
+        }
         const bool was_ready = settings_snapshot_.ready;
-        const bool dirty = SettingsDirty();
+        const bool dirty = settings_draft_ && *settings_draft_ != settings_snapshot_.values;
         settings_snapshot_ = published;
-        if (published.ready && (!settings_draft_ ||
-                (!dirty && !settings_save_pending_ && !settings_scale_edit_percent_))) {
+        if (!settings_draft_ || (!dirty && !submitted_settings_ && !settings_scale_edit_percent_)) {
             settings_draft_ = published.values;
             settings_scale_edit_percent_.reset();
             settings_base_revision_ = published.revision;
             settings_apply_error_.clear();
         }
-        if (!settings_route_restored_ && published.ready) {
+        if (!settings_route_restored_) {
             settings_route_restored_ = true;
             if (!was_ready && published.values.interface_remember_last_route &&
                 model_.State().route == Route::Plugins) {
                 model_.State().route = RouteFromKey(published.last_route);
             }
         }
-        if (!notice_scrolled_to_bottom_ && published.ready &&
+        if (!notice_scrolled_to_bottom_ &&
             published.values.interface_notice_scrolled_version >=
                 abc::kPlatformNoticeVersion) {
             notice_scrolled_to_bottom_ = true;
@@ -3185,7 +3303,7 @@ private:
         abc::glass::SetReduceMotion(values.interface_reduced_motion);
         if (abc::glass::ReduceTransparency() != values.interface_reduced_transparency) {
             abc::glass::SetReduceTransparency(values.interface_reduced_transparency);
-            theme_style_dirty_ = true;
+            theme_style_glass_.reset();
         }
         SetDeveloperMode(values.advanced_developer_mode);
         abc::SetHostUiInputCapturePolicy(values.input_capture_policy);
@@ -3413,7 +3531,7 @@ private:
     void UpdateLayout() noexcept {
         const LayoutMode next = ComputeLayoutMode();
         if (next != LayoutMode::Compact) {
-            compact_plugin_detail_ = false;
+            compact_plugin_detail_id_.clear();
             compact_plugin_detail_pending_id_.clear();
         }
         layout_mode_ = next;
@@ -3429,14 +3547,9 @@ private:
         return management_shell_collapsed_ || ManagementShellGloballyCollapsed();
     }
 
-    [[nodiscard]] bool NoticeGateClosed() const {
-        if (notice_accepted_) return false;
-        if (diagnostics_.features.notice_behavior == PlatformHostNoticeBehavior::PersistentAcceptance) {
-            const PlatformSettingsSnapshot published = diagnostics_.settings_snapshot
-                ? diagnostics_.settings_snapshot() : settings_snapshot_;
-            return published.ready && published.values.interface_notice_accepted_version < kPlatformNoticeVersion;
-        }
-        return true;
+    [[nodiscard]] bool NoticeGateClosed(const PlatformSettingsSnapshot* current) const noexcept {
+        const auto& published = current ? *current : settings_snapshot_;
+        return published.ready && published.values.interface_notice_accepted_version < kPlatformNoticeVersion;
     }
 
     void CloseManagementShell() {
@@ -3447,6 +3560,7 @@ private:
 
     void AcceptNotice() {
         notice_accepted_ = true;
+        if (session_notice_) *session_notice_ = true;
         if (diagnostics_.features.notice_behavior == PlatformHostNoticeBehavior::PersistentAcceptance) {
             notice_accept_pending_ = kPlatformNoticeVersion;
 #if !ABC_UI_NOTICE_PERSIST_SCROLL
@@ -3635,7 +3749,7 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ThemeColor(theme.accent_active));
         ImGui::PushStyleColor(ImGuiCol_Text, ThemeColor(theme.inverse_text));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(size));
-        const bool pressed = ImGui::Button(label, size);
+        const bool pressed = ui::CentredButton(label, size);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
         return pressed;
@@ -3648,14 +3762,14 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ThemeColorWithAlpha(theme.danger, 0.70f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(size));
-        const bool pressed = ImGui::Button(label, size);
+        const bool pressed = ui::CentredButton(label, size);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
         return pressed;
     }
 
     [[nodiscard]] bool IconButton(const char* label, const char* tooltip) const {
-        const bool pressed = ImGui::Button(label, Scaled(30.0f, 30.0f));
+        const bool pressed = ui::CentredButton(label, Scaled(30.0f, 30.0f));
         DrawTooltip(tooltip);
         return pressed;
     }
@@ -3741,7 +3855,7 @@ private:
         const ImVec2 button_size = size.x > 0.0f ? size : ImVec2(0.0f, Scaled(30.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, CapsuleRounding(button_size));
         ImGui::BeginDisabled(!enabled);
-        const bool pressed = ImGui::Button(text.c_str(), button_size);
+        const bool pressed = ui::CentredButton(text.c_str(), button_size);
         ImGui::EndDisabled();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(4);
@@ -4045,7 +4159,7 @@ private:
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape) && IsCompact() &&
             !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
-            if (compact_plugin_detail_) compact_plugin_detail_ = false;
+            if (!compact_plugin_detail_id_.empty()) compact_plugin_detail_id_.clear();
             else compact_plugin_detail_pending_id_.clear();
         }
     }
@@ -4065,6 +4179,15 @@ private:
     }
 
     void DrawShellWorkspace() {
+        // Body and navigation must agree on which pages exist in this frame.
+        std::vector<PlatformHostPageDescriptor> pages;
+        if (diagnostics_.page_provider) {
+            try {
+                pages = diagnostics_.page_provider->Pages();
+            } catch (...) {
+                // The built-in routes are independent of product extensions.
+            }
+        }
         const float workspace_height = ImGui::GetContentRegionAvail().y;
         ImGui::BeginChild("PlatformShellWorkspace", ImVec2(0.0f, workspace_height), false,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
@@ -4074,9 +4197,9 @@ private:
             ImVec2(-Scaled(14.0f), -Scaled(12.0f)), false,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                 ImGuiWindowFlags_NoBackground);
-        DrawShellRoute();
+        DrawShellRoute(pages);
         ImGui::EndChild();
-        DrawShellTabBar();
+        DrawShellTabBar(pages);
         DrawSettingsDraftBar();
         ImGui::EndChild();
     }
@@ -4084,7 +4207,7 @@ private:
     // The route switcher: a floating Liquid Glass tab bar centred at the
     // bottom of the shell, with each route's icon above its label and a glass
     // lens sliding under the selected one.
-    void DrawShellTabBar() {
+    void DrawShellTabBar(std::span<PlatformHostPageDescriptor> pages) {
         const auto& theme = abc::PlatformUiTheme();
         const auto& snapshot = model_.Snapshot();
         struct NavigationItem { Route route; std::string id; std::string title; };
@@ -4092,17 +4215,13 @@ private:
             {Route::Diagnostics, {}, {}}, {Route::Settings, {}, {}}}};
         std::span<const NavigationItem> routes = built_in_routes;
         std::vector<NavigationItem> extended_routes;
-        if (diagnostics_.page_provider) {
-            auto pages = diagnostics_.page_provider->Pages();
-            for (auto& page : pages) {
-                if (page.id.empty() || (page.developer_only && !developer_mode_)) continue;
-                if (extended_routes.empty()) {
-                    extended_routes.reserve(built_in_routes.size() + pages.size());
-                    extended_routes.insert(extended_routes.end(),
-                        built_in_routes.begin(), built_in_routes.end());
-                }
-                extended_routes.push_back({Route::Plugins, std::move(page.id), std::move(page.title)});
+        for (auto& page : pages) {
+            if (page.id.empty() || (page.developer_only && !developer_mode_)) continue;
+            if (extended_routes.empty()) {
+                extended_routes.reserve(built_in_routes.size() + pages.size());
+                extended_routes.insert(extended_routes.end(), built_in_routes.begin(), built_in_routes.end());
             }
+            extended_routes.push_back({Route::Plugins, std::move(page.id), std::move(page.title)});
         }
         if (!extended_routes.empty()) routes = extended_routes;
         const auto label_for = [this](const NavigationItem& item) {
@@ -4126,14 +4245,10 @@ private:
             content_width = std::max(content_width, icon_size);
         }
         const float desired_item_width = content_width + Scaled(kTabBarItemPadding) * 2.0f;
-#if ABC_UI_FLAT_CONTENT_STYLE
         const float maximum_item_width = (std::max)(1.0f,
             (ImGui::GetWindowSize().x - Scaled(28.0f + kTabBarInset * 2.0f)) /
                 static_cast<float>(routes.size()));
         const float item_width = (std::min)(desired_item_width, maximum_item_width);
-#else
-        const float item_width = desired_item_width;
-#endif
         const float item_height = Scaled(kTabBarItemHeight);
         const float inset = Scaled(kTabBarInset);
         const float item_rounding = item_height * kTabBarRounding;
@@ -4147,6 +4262,7 @@ private:
                 bar_height));
         const ImVec2 bar_max = Offset(bar_min, bar_width, bar_height);
         tab_bar_rect_ = ImRect(bar_min, bar_max);
+        SetHostUiNavigationBounds(tab_bar_rect_);
         // The bar is a child window of its own, submitted after the route, so it
         // floats over the page and takes the pointer before the page does.
         ImGui::SetCursorScreenPos(bar_min);
@@ -4215,13 +4331,12 @@ private:
                 ImVec2(std::round(icon_center.x - glyph_center.x),
                     std::round(icon_center.y - glyph_center.y)),
                 ink, glyph);
-#if ABC_UI_FLAT_CONTENT_STYLE
-            const std::string display_label = Ellipsize(label_for(item),
-                (std::max)(1.0f, item_width - Scaled(12.0f)));
-            const char* const label = display_label.c_str();
-#else
-            const char* const label = label_for(item);
-#endif
+            const char* label = label_for(item);
+            std::string display_label;
+            if (item_width < desired_item_width) {
+                display_label = Ellipsize(label, (std::max)(1.0f, item_width - Scaled(12.0f)));
+                label = display_label.c_str();
+            }
             const ImVec2 label_extent =
                 label_font->CalcTextSizeA(label_size, FLT_MAX, 0.0f, label);
             list->AddText(label_font, label_size,
@@ -4251,10 +4366,7 @@ private:
                         IM_COL32(255, 255, 255, 255), badge.c_str());
                 }
             }
-            if (clicked) {
-                if (item.id.empty()) Navigate(route);
-                else NavigateExtensionPage(item.id);
-            }
+            if (clicked) Navigate(route, item.id);
         }
         tab_bar_held_ = held;
         ImGui::EndChild();
@@ -4419,7 +4531,7 @@ private:
         ImGui::PopTextWrapPos();
         const std::string open_diagnostics = StableLabel(
             abc::MessageId::PluginsOpenDiagnostics, "provider-open-diagnostics");
-        if (ImGui::Button(open_diagnostics.c_str())) {
+        if (ui::CentredButton(open_diagnostics.c_str())) {
             Navigate(Route::Diagnostics);
             model_.State().diagnostics_tab = DiagnosticTab::Overview;
         }
@@ -4443,22 +4555,38 @@ private:
         return found == operations.rend() ? nullptr : &*found;
     }
 
-    void SubmitRepositoryInstall(const abc::RepositoryPluginView& plugin) {
-        if (!diagnostics_.repository_install) {
-            status_ = Text(abc::MessageId::RepositoryInstallProviderUnavailable);
-            status_failure_ = true;
-            return;
+    template <typename Submit, typename... Args>
+    void SubmitRepositoryAction(const Submit& submit, abc::MessageId queued, abc::MessageId failed,
+        abc::MessageId unavailable, const Args&... args) {
+        abc::RepositoryOperationSubmission submission;
+        if (submit) {
+            try {
+                submission = submit(args...);
+            } catch (...) {
+                // A disconnected provider must not unwind through an ImGui table or modal.
+                submission.message = Text(unavailable);
+            }
+        } else {
+            submission.message = Text(unavailable);
         }
-        const auto submission = diagnostics_.repository_install(
-            plugin.entry.internal_name, plugin.entry.version);
+        status_failure_ = !submission.accepted;
         if (submission.accepted) {
-            status_ = Text(abc::MessageId::RepositoryDownloadQueued);
-            status_failure_ = false;
+            status_ = Text(queued);
         } else {
             const std::array<std::string_view, 1> arguments{submission.message};
-            status_ = Format(abc::MessageId::RepositoryInstallFailed, arguments);
-            status_failure_ = true;
+            status_ = Format(failed, arguments);
         }
+    }
+
+    void SubmitRepositoryRefresh() {
+        SubmitRepositoryAction(diagnostics_.repository_refresh, abc::MessageId::RepositoryRefreshQueued,
+            abc::MessageId::RepositoryRefreshFailed, abc::MessageId::SettingsRepositoriesProviderUnavailable);
+    }
+
+    void SubmitRepositoryInstall(const abc::RepositoryPluginView& plugin) {
+        SubmitRepositoryAction(diagnostics_.repository_install, abc::MessageId::RepositoryDownloadQueued,
+            abc::MessageId::RepositoryInstallFailed, abc::MessageId::RepositoryInstallProviderUnavailable,
+            plugin.entry.internal_name, plugin.entry.version);
     }
 
     void RequestRepositoryUninstall(std::string_view plugin_id, std::string_view display_name) {
@@ -4479,20 +4607,9 @@ private:
     void SubmitRepositoryUninstall() {
         const std::string plugin_id = std::exchange(repository_uninstall_plugin_id_, {});
         repository_uninstall_plugin_name_.clear();
-        if (!diagnostics_.repository_uninstall) {
-            status_ = Text(abc::MessageId::RepositoryUninstallProviderUnavailable);
-            status_failure_ = true;
-            return;
-        }
-        const auto submission = diagnostics_.repository_uninstall(plugin_id);
-        if (submission.accepted) {
-            status_ = Text(abc::MessageId::RepositoryUninstallQueued);
-            status_failure_ = false;
-        } else {
-            const std::array<std::string_view, 1> arguments{submission.message};
-            status_ = Format(abc::MessageId::RepositoryUninstallFailed, arguments);
-            status_failure_ = true;
-        }
+        SubmitRepositoryAction(diagnostics_.repository_uninstall, abc::MessageId::RepositoryUninstallQueued,
+            abc::MessageId::RepositoryUninstallFailed, abc::MessageId::RepositoryUninstallProviderUnavailable,
+            plugin_id);
     }
 
     void DrawRepositoryWorkspace(bool updates_only) {
@@ -4511,11 +4628,7 @@ private:
 
         std::size_t visible{};
         for (const auto& plugin : model_.Snapshot().repository.plugins) {
-            if (!state.search.empty() &&
-                plugin.entry.internal_name.find(state.search) == std::string::npos &&
-                plugin.entry.name.find(state.search) == std::string::npos) {
-                continue;
-            }
+            if (!abc::MatchesPluginSearch(plugin, state.search)) continue;
             const auto* installed = model_.Snapshot().FindPlugin(plugin.entry.internal_name);
             const auto* operation = RepositoryOperation(plugin.entry.internal_name);
             const auto install_state = abc::ResolveRepositoryPluginInstallState(
@@ -4567,7 +4680,7 @@ private:
                 ImGui::TableSetColumnIndex(1);
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8.0f);
                 ImGui::BeginDisabled(!enabled);
-                if (ImGui::Button(label, ImVec2(button_width, 30.0f))) {
+                if (ui::CentredButton(label, ImVec2(button_width, 30.0f))) {
                     if (current) {
                         RequestRepositoryUninstall(plugin.entry.internal_name,
                             plugin.entry.name);
@@ -4604,24 +4717,15 @@ private:
             FieldGlyphPosition(),
             ImGui::GetColorU32(ThemeColor(abc::PlatformUiTheme().text_muted)),
             ShellGlyphText(ShellGlyph::Search));
-        {
-            const float field_height = ImGui::GetItemRectSize().y;
-            ImGui::SameLine(0.0f, Scaled(12.0f));
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-                (field_height - ImGui::GetTextLineHeight()) * 0.5f);
-            const auto& repository = model_.Snapshot().repository;
-            ImGui::TextDisabled("%s", repository.BrowseAvailable()
-                ? DisplayRepositoryState(repository.state) : repository.reason.c_str());
-        }
+        const auto& repository = model_.Snapshot().repository;
+        ui::SameLineCentredText(repository.BrowseAvailable()
+                ? DisplayRepositoryState(repository.state) : repository.reason.c_str(),
+            ImGui::GetColorU32(ImGuiCol_TextDisabled), Scaled(12.0f));
         ImGui::Dummy(Scaled(0.0f, 4.0f));
 
         std::size_t visible{};
         for (const auto& plugin : model_.Snapshot().repository.plugins) {
-            if (!state.search.empty() &&
-                plugin.entry.internal_name.find(state.search) == std::string::npos &&
-                plugin.entry.name.find(state.search) == std::string::npos) {
-                continue;
-            }
+            if (!abc::MatchesPluginSearch(plugin, state.search)) continue;
             const auto* installed = model_.Snapshot().FindPlugin(plugin.entry.internal_name);
             const auto* operation = RepositoryOperation(plugin.entry.internal_name);
             const auto install_state = abc::ResolveRepositoryPluginInstallState(
@@ -4713,16 +4817,13 @@ private:
 #endif
     }
 
-    void DrawShellRoute() {
+    void DrawShellRoute(std::span<const PlatformHostPageDescriptor> pages) {
         if (!model_.State().extension_page_id.empty()) {
-            const auto id = model_.State().extension_page_id;
-            if (diagnostics_.page_provider) {
-                const auto pages = diagnostics_.page_provider->Pages();
-                const auto page = std::ranges::find_if(pages, [&](const auto& candidate) {
-                    return candidate.id == id && (!candidate.developer_only || developer_mode_);
-                });
-                if (page != pages.end() && diagnostics_.page_provider->DrawPage(id, PageContext())) return;
-            }
+            const auto& id = model_.State().extension_page_id;
+            const auto page = std::ranges::find_if(pages, [&](const auto& candidate) {
+                return candidate.id == id && (!candidate.developer_only || developer_mode_);
+            });
+            if (page != pages.end() && diagnostics_.page_provider->DrawPage(id, PageContext())) return;
             model_.State().extension_page_id.clear();
         }
 
@@ -4737,18 +4838,22 @@ private:
         }
     }
 
-    void ResolveCompactPluginDetail() {
-        if (!IsCompact() || compact_plugin_detail_pending_id_.empty()) return;
-        if (ImGui::GetTime() - compact_plugin_detail_requested_at_ <
-            ImGui::GetIO().MouseDoubleClickTime) {
-            return;
+    const abc::InstalledPluginView* ResolveCompactPluginDetail() {
+        const auto& state = model_.State();
+        if (!IsCompact() || state.plugin_tab != Tab::Installed) return nullptr;
+        if (!compact_plugin_detail_pending_id_.empty() &&
+            ImGui::GetTime() - compact_plugin_detail_requested_at_ >= ImGui::GetIO().MouseDoubleClickTime) {
+            compact_plugin_detail_id_.swap(compact_plugin_detail_pending_id_);
+            compact_plugin_detail_pending_id_.clear();
         }
-        if (model_.State().route == Route::Plugins &&
-            model_.State().plugin_tab == Tab::Installed &&
-            model_.State().selected_plugin_id == compact_plugin_detail_pending_id_) {
-            compact_plugin_detail_ = true;
-        }
-        compact_plugin_detail_pending_id_.clear();
+        if (compact_plugin_detail_id_.empty()) return nullptr;
+        // Filtering and catalog refresh may select a different row. A detail
+        // action must still refer to the plugin the user actually opened.
+        const auto* selected = model_.Snapshot().FindPlugin(compact_plugin_detail_id_);
+        if (selected && selected->id == state.selected_plugin_id &&
+            (developer_mode_ || selected->audience != abc::PluginAudience::Developer)) return selected;
+        compact_plugin_detail_id_.clear();
+        return nullptr;
     }
 
     void ResetPluginReelTransientState() noexcept {
@@ -4756,42 +4861,39 @@ private:
         plugin_press_id_.clear();
         plugin_press_started_at_ = 0.0;
         plugin_press_panned_ = false;
-        plugin_press_on_switch_ = false;
         plugin_reel_armed_ = false;
         plugin_grid_drag_ = false;
-        plugin_switch_drag_active_ = false;
         plugin_switch_drag_id_.clear();
-        plugin_switch_drag_px_ = 0.0f;
-        plugin_switch_drag_velocity_ = 0.0f;
     }
 
     void DrawPluginsShell() {
-#if ABC_UI_FLAT_CONTENT_STYLE
-
         auto& state = model_.State();
-        ResolveCompactPluginDetail();
-        const bool compact_detail = IsCompact() && compact_plugin_detail_ &&
-            state.plugin_tab == Tab::Installed;
-        const auto* selected = model_.Snapshot().FindPlugin(state.selected_plugin_id);
-        if (compact_detail && selected != nullptr) {
+#if !ABC_UI_FLAT_CONTENT_STYLE
+        const bool horizontal_layout = settings_snapshot_.values.interface_horizontal_layout;
+        if (horizontal_layout) {
+            compact_plugin_detail_id_.clear();
+            compact_plugin_detail_pending_id_.clear();
+        }
+#endif
+        if (const auto* selected = ResolveCompactPluginDetail()) {
             DrawShellPageHeader(Text(abc::MessageId::ShellRoutePlugins), {},
                 [](const ImVec2&, const ImVec2&) {});
             if (DrawShellIconButton("back-to-plugin-list", ShellGlyph::ChevronLeft,
                     Text(abc::MessageId::CommonBack))) {
-                compact_plugin_detail_ = false;
+                compact_plugin_detail_id_.clear();
             }
-            ImGui::SameLine();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-                (Scaled(30.0f) - ImGui::GetTextLineHeight()) * 0.5f);
-            ImGui::TextUnformatted(
-                selected->name.empty() ? selected->id.c_str() : selected->name.c_str());
-            ImGui::BeginChild("PlatformCompactPluginDetail", ImVec2(0.0f, 0.0f), false,
-                ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ui::SameLineCentredText(
+                selected->name.empty() ? selected->id.c_str() : selected->name.c_str(),
+                ImGui::GetColorU32(ImGuiCol_Text), ImGui::GetStyle().ItemSpacing.x);
+            constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                (ABC_UI_FLAT_CONTENT_STYLE ? ImGuiWindowFlags_NoBackground : 0);
+            ImGui::BeginChild("PlatformCompactPluginDetail", ImVec2(0.0f, 0.0f), false, flags);
             DrawPluginPublicDetail(*selected);
             ImGui::EndChild();
             return;
         }
 
+#if ABC_UI_FLAT_CONTENT_STYLE
         const bool installed = state.plugin_tab == Tab::Installed;
         const bool third_party = state.plugin_tab == Tab::ThirdParty;
         const bool repository_catalog =
@@ -4799,7 +4901,7 @@ private:
         const auto& repository = model_.Snapshot().repository;
         const std::string_view repository_subtitle = repository.BrowseAvailable()
             ? DisplayRepositoryState(repository.state)
-            : repository.reason;
+            : std::string_view{repository.reason};
         DrawShellPageHeader(Text(abc::MessageId::ShellRoutePlugins),
             installed ? std::string_view{} : repository_subtitle,
             [this, installed, repository_catalog](const ImVec2& origin, const ImVec2& size) {
@@ -4811,18 +4913,8 @@ private:
                 ImGui::SetCursorScreenPos(disc);
                 if (repository_catalog) {
                     if (DrawShellIconButton("repository-refresh", ShellGlyph::Refresh,
-                            Text(abc::MessageId::PluginsRefreshRepositories)) &&
-                        diagnostics_.repository_refresh) {
-                        const auto submission = diagnostics_.repository_refresh();
-                        if (submission.accepted) {
-                            status_ = Text(abc::MessageId::RepositoryRefreshQueued);
-                            status_failure_ = false;
-                        } else {
-                            const std::array<std::string_view, 1> arguments{submission.message};
-                            status_ = Format(
-                                abc::MessageId::RepositoryRefreshFailed, arguments);
-                            status_failure_ = true;
-                        }
+                            Text(abc::MessageId::PluginsRefreshRepositories))) {
+                        SubmitRepositoryRefresh();
                     }
                     return;
                 }
@@ -4869,37 +4961,6 @@ private:
         ImGui::EndChild();
 
 #else
-
-        auto& state = model_.State();
-        const bool horizontal_layout = settings_snapshot_.values.interface_horizontal_layout;
-        if (horizontal_layout) {
-            compact_plugin_detail_ = false;
-            compact_plugin_detail_pending_id_.clear();
-        } else {
-            ResolveCompactPluginDetail();
-        }
-        const bool compact_detail = !horizontal_layout && IsCompact() && compact_plugin_detail_ &&
-            state.plugin_tab == Tab::Installed;
-        const auto* selected = model_.Snapshot().FindPlugin(state.selected_plugin_id);
-        if (compact_detail && selected != nullptr) {
-            DrawShellPageHeader(Text(abc::MessageId::ShellRoutePlugins), {},
-                [](const ImVec2&, const ImVec2&) {});
-            if (DrawShellIconButton("back-to-plugin-list", ShellGlyph::ChevronLeft,
-                    Text(abc::MessageId::CommonBack))) {
-                compact_plugin_detail_ = false;
-            }
-            ImGui::SameLine();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
-                (Scaled(30.0f) - ImGui::GetTextLineHeight()) * 0.5f);
-            ImGui::TextUnformatted(
-                selected->name.empty() ? selected->id.c_str() : selected->name.c_str());
-            ImGui::BeginChild("PlatformCompactPluginDetail", ImVec2(0.0f, 0.0f), false,
-                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            DrawPluginPublicDetail(*selected);
-            ImGui::EndChild();
-            return;
-        }
-
         const bool installed = state.plugin_tab == Tab::Installed;
         const bool third_party = state.plugin_tab == Tab::ThirdParty;
         const bool repository_catalog =
@@ -4907,7 +4968,7 @@ private:
         const auto& repository = model_.Snapshot().repository;
         const std::string_view repository_subtitle = repository.BrowseAvailable()
             ? DisplayRepositoryState(repository.state)
-            : repository.reason;
+            : std::string_view{repository.reason};
         DrawShellPageHeader(Text(abc::MessageId::ShellRoutePlugins),
             installed ? std::string_view{} : repository_subtitle,
             [this, installed, repository_catalog](const ImVec2& origin, const ImVec2& size) {
@@ -4919,18 +4980,8 @@ private:
                 ImGui::SetCursorScreenPos(disc);
                 if (repository_catalog) {
                     if (DrawShellIconButton("repository-refresh", ShellGlyph::Refresh,
-                            Text(abc::MessageId::PluginsRefreshRepositories)) &&
-                        diagnostics_.repository_refresh) {
-                        const auto submission = diagnostics_.repository_refresh();
-                        if (submission.accepted) {
-                            status_ = Text(abc::MessageId::RepositoryRefreshQueued);
-                            status_failure_ = false;
-                        } else {
-                            const std::array<std::string_view, 1> arguments{submission.message};
-                            status_ = Format(
-                                abc::MessageId::RepositoryRefreshFailed, arguments);
-                            status_failure_ = true;
-                        }
+                            Text(abc::MessageId::PluginsRefreshRepositories))) {
+                        SubmitRepositoryRefresh();
                     }
                     return;
                 }
@@ -5019,7 +5070,7 @@ private:
         int selected = static_cast<int>(state.plugin_tab);
         if (abc::glass::SegmentedControl("plugin-tabs", tab_labels, selected, tab_options)) {
             state.plugin_tab = static_cast<Tab>(selected);
-            compact_plugin_detail_ = false;
+            compact_plugin_detail_id_.clear();
             compact_plugin_detail_pending_id_.clear();
         }
         if (installed) {
@@ -5076,7 +5127,7 @@ private:
         int selected = static_cast<int>(state.plugin_tab);
         if (abc::glass::SegmentedControl("plugin-tabs", tab_labels, selected, tab_options)) {
             state.plugin_tab = static_cast<Tab>(selected);
-            compact_plugin_detail_ = false;
+            compact_plugin_detail_id_.clear();
             compact_plugin_detail_pending_id_.clear();
             ResetPluginReelTransientState();
         }
@@ -5315,18 +5366,15 @@ private:
 #endif
     }
 
-    [[nodiscard]] const std::vector<abc::InstalledPluginView>& CachedVisiblePlugins() {
-        const auto& snapshot = model_.Snapshot();
+    [[nodiscard]] const std::vector<const abc::InstalledPluginView*>& CachedVisiblePlugins() {
         const auto& state = model_.State();
         if (!visible_plugins_cache_valid_ ||
-            visible_plugins_cache_revision_ != snapshot.revision ||
             visible_plugins_cache_search_ != state.search ||
             visible_plugins_cache_filter_ != state.plugin_filter ||
             visible_plugins_cache_sort_ != state.plugin_sort ||
             visible_plugins_cache_developer_mode_ != developer_mode_ ||
             visible_plugins_cache_favorites_revision_ != favorites_revision_) {
-            visible_plugins_cache_ = model_.VisiblePlugins(developer_mode_);
-            visible_plugins_cache_revision_ = snapshot.revision;
+            visible_plugins_cache_ = model_.VisiblePluginRows(developer_mode_);
             visible_plugins_cache_search_ = state.search;
             visible_plugins_cache_filter_ = state.plugin_filter;
             visible_plugins_cache_sort_ = state.plugin_sort;
@@ -5340,11 +5388,11 @@ private:
     void DrawInstalledPluginWorkspace() {
 #if ABC_UI_FLAT_CONTENT_STYLE
 
-        const auto visible = model_.VisiblePlugins(developer_mode_);
+        const auto& visible = CachedVisiblePlugins();
         if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
-                return plugin.id == model_.State().selected_plugin_id;
+                return plugin->id == model_.State().selected_plugin_id;
             })) {
-            model_.State().selected_plugin_id = visible.front().id;
+            model_.State().selected_plugin_id = visible.front()->id;
         }
         keyboard_plugin_navigation_consumed_ = false;
         if (visible.empty()) {
@@ -5359,7 +5407,7 @@ private:
                 ImGui::TextUnformatted(no_match.c_str());
                 const std::string clear_search = StableLabel(
                     abc::MessageId::PluginsClearSearch, "empty-clear-search");
-                if (ImGui::Button(clear_search.c_str())) {
+                if (ui::CentredButton(clear_search.c_str())) {
                     search_.fill('\0');
                     model_.State().search.clear();
                     focus_plugin_search_ = true;
@@ -5368,7 +5416,7 @@ private:
                 ImGui::TextDisabled("%s", Text(abc::MessageId::PluginsNoFilterMatch));
                 const std::string reset_filters = StableLabel(
                     abc::MessageId::PluginsResetFilters, "empty-reset-filters");
-                if (ImGui::Button(reset_filters.c_str())) {
+                if (ui::CentredButton(reset_filters.c_str())) {
                     model_.State().plugin_filter = Filter::All;
                     abc::ReconcileUiStateSelection(
                         model_.Snapshot(), model_.State(), developer_mode_);
@@ -5418,9 +5466,9 @@ private:
 
         const auto& visible = CachedVisiblePlugins();
         if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
-                return plugin.id == model_.State().selected_plugin_id;
+                return plugin->id == model_.State().selected_plugin_id;
             })) {
-            model_.State().selected_plugin_id = visible.front().id;
+            model_.State().selected_plugin_id = visible.front()->id;
         }
         keyboard_plugin_navigation_consumed_ = false;
         if (visible.empty()) {
@@ -5435,7 +5483,7 @@ private:
                 ImGui::TextUnformatted(no_match.c_str());
                 const std::string clear_search = StableLabel(
                     abc::MessageId::PluginsClearSearch, "empty-clear-search");
-                if (ImGui::Button(clear_search.c_str())) {
+                if (ui::CentredButton(clear_search.c_str())) {
                     search_.fill('\0');
                     model_.State().search.clear();
                     focus_plugin_search_ = true;
@@ -5444,7 +5492,7 @@ private:
                 ImGui::TextDisabled("%s", Text(abc::MessageId::PluginsNoFilterMatch));
                 const std::string reset_filters = StableLabel(
                     abc::MessageId::PluginsResetFilters, "empty-reset-filters");
-                if (ImGui::Button(reset_filters.c_str())) {
+                if (ui::CentredButton(reset_filters.c_str())) {
                     model_.State().plugin_filter = Filter::All;
                     abc::ReconcileUiStateSelection(
                         model_.Snapshot(), model_.State(), developer_mode_);
@@ -5467,7 +5515,7 @@ private:
             const std::string_view selected_id = model_.State().selected_plugin_id;
             const std::string_view focus_id = keyboard_plugin_focus_id_;
             for (int index = 0; index < static_cast<int>(visible.size()); ++index) {
-                const std::string_view id = visible[static_cast<std::size_t>(index)].id;
+                const std::string_view id = visible[static_cast<std::size_t>(index)]->id;
                 if ((!selected_id.empty() && id == selected_id) ||
                     (!focus_id.empty() && id == focus_id)) {
                     clipper.IncludeItemByIndex(index);
@@ -5477,10 +5525,10 @@ private:
                 for (int display_index = clipper.DisplayStart; display_index < clipper.DisplayEnd;
                      ++display_index) {
                     const std::size_t index = static_cast<std::size_t>(display_index);
-                    DrawShellPluginRow(visible[index],
-                        index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
+                    DrawShellPluginRow(*visible[index],
+                        index == 0 ? std::string_view{} : std::string_view{visible[index - 1]->id},
                         index + 1 == visible.size() ? std::string_view{}
-                                                   : std::string_view{visible[index + 1].id});
+                                                   : std::string_view{visible[index + 1]->id});
                 }
             }
             EndCardChild();
@@ -5620,8 +5668,6 @@ private:
 
     void DrawShellPluginRow(const abc::InstalledPluginView& plugin,
         const std::string_view previous_plugin_id, const std::string_view next_plugin_id) {
-#if ABC_UI_FLAT_CONTENT_STYLE
-
         const float height = Scaled(IsCompact() ? 60.0f : 64.0f);
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
@@ -5639,176 +5685,40 @@ private:
             ImGui::SetKeyboardFocusHere();
             keyboard_plugin_focus_id_.clear();
         }
+        // A double-click owns the second press. Suppress its release so it
+        // cannot queue a second, delayed navigation to the compact detail.
         const bool row_clicked = ImGui::InvisibleButton("row", ImVec2(
-            std::max(0.0f, toggle_x - Scaled(4.0f)), height));
+            std::max(0.0f, toggle_x - Scaled(4.0f)), height),
+            ImGuiButtonFlags_PressedOnClickRelease | ImGuiButtonFlags_PressedOnDoubleClick |
+                ImGuiButtonFlags_EnableNav);
         const bool row_focused = ImGui::IsItemFocused();
         const bool row_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-        const bool enter_pressed = row_focused && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+        const bool enter_pressed = row_focused && !keyboard_plugin_navigation_consumed_ &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+#if ABC_UI_FLAT_CONTENT_STYLE
         const bool row_hovered = ImGui::IsWindowHovered() &&
             ImGui::IsMouseHoveringRect(origin, Offset(origin, width, height));
-        if (row_clicked) {
-            model_.State().selected_plugin_id = plugin.id;
-            if (IsCompact() && !enter_pressed) {
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    compact_plugin_detail_pending_id_.clear();
-                    if (!plugin.IsRunning() || !plugin.visibility_control) {
-                        compact_plugin_detail_ = true;
-                    }
-                } else {
-                    compact_plugin_detail_pending_id_ = plugin.id;
-                    compact_plugin_detail_requested_at_ = ImGui::GetTime();
-                }
-            }
-        }
-        if (row_focused && !keyboard_plugin_navigation_consumed_) {
-            std::string_view next_focus;
-            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) next_focus = previous_plugin_id;
-            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) next_focus = next_plugin_id;
-            if (!next_focus.empty()) {
-                model_.State().selected_plugin_id = std::string(next_focus);
-                keyboard_plugin_focus_id_ = next_focus;
-                compact_plugin_detail_pending_id_.clear();
-                keyboard_plugin_navigation_consumed_ = true;
-            }
-            if (enter_pressed && plugin.IsRunning() &&
-                plugin.visibility_control) {
-                Intent intent = model_.NewIntent(
-                    abc::PlatformUiIntentKind::SetPluginVisible, plugin.id,
-                    Mutation::SetVisible);
-                intent.bool_value = !plugin.visible;
-                SubmitIntent(std::move(intent));
-            }
-        }
-        if (row_hovered && !toggle_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
-            plugin.IsRunning() && plugin.visibility_control) {
-            compact_plugin_detail_pending_id_.clear();
-            Intent intent = model_.NewIntent(
-                abc::PlatformUiIntentKind::SetPluginVisible, plugin.id, Mutation::SetVisible);
-            intent.bool_value = !plugin.visible;
-            SubmitIntent(std::move(intent));
-        }
-        if (row_right_clicked) {
-            model_.State().selected_plugin_id = plugin.id;
-            compact_plugin_detail_pending_id_.clear();
-            ImGui::OpenPopup("Platform plugin context");
-        }
-
-        const auto& theme = abc::PlatformUiTheme();
-        ImDrawList* const draw_list = ImGui::GetWindowDrawList();
-        if (selected) {
-            abc::glass::DrawThumb(draw_list, Offset(origin, 0.0f, Scaled(2.0f)),
-                Offset(origin, width, height - Scaled(2.0f)), Scaled(12.0f),
-                PlatformUiScale(), false);
-        }
-        const float icon_size = Scaled(IsCompact() ? 36.0f : 40.0f);
-        const ImVec2 icon_position = Offset(
-            origin, Scaled(11.0f), (height - icon_size) * 0.5f);
-        DrawGenericPluginIcon(icon_position, icon_size);
-        const float text_x = icon_position.x + icon_size + Scaled(8.0f);
-        const float status_x = toggle_x - Scaled(27.0f);
-        const float text_width = std::max(
-            Scaled(20.0f), origin.x + status_x - text_x - Scaled(8.0f));
-        const bool favorite = IsPluginFavorite(plugin);
-        const float star_size = ImGui::GetFontSize() * 0.85f;
-        const ImVec2 star_extent = ImGui::GetFont()->CalcTextSizeA(
-            star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
-        const std::string name = Ellipsize(plugin.name.empty() ? plugin.id : plugin.name,
-            std::max(Scaled(20.0f), text_width - (favorite ? star_extent.x + Scaled(4.0f) : 0.0f)));
-        const ImVec2 name_position(text_x, origin.y + Scaled(12.0f));
-        draw_list->AddText(name_position,
-            ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text)), name.c_str());
-        if (favorite) {
-            const ImVec2 star_min(name_position.x + ImGui::CalcTextSize(name.c_str()).x + Scaled(4.0f), name_position.y);
-            DrawGlyphCentred(ShellGlyph::StarFilled, star_min,
-                Offset(star_min, star_extent.x, ImGui::GetTextLineHeight()),
-                ImGui::GetColorU32(ThemeColor(theme.accent)), star_size);
-        }
-        if (!plugin.author.empty() || !plugin.version.empty()) {
-            std::string metadata;
-            if (!plugin.author.empty()) metadata = plugin.author;
-            if (!plugin.version.empty()) {
-                if (!metadata.empty()) metadata += "  ";
-                metadata += "v" + plugin.version;
-            }
-            metadata = Ellipsize(metadata, text_width);
-            draw_list->AddText(ImVec2(text_x, origin.y + Scaled(33.0f)),
-                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.text_muted)), metadata.c_str());
-        }
-        draw_list->AddText(Offset(origin, status_x,
-                (height - ImGui::GetTextLineHeight()) * 0.5f),
-            ImGui::ColorConvertFloat4ToU32(PluginStateColor(plugin.UiState())),
-            ShellGlyphText(StateGlyph(plugin.UiState())));
-
-        const bool toggle_allowed = PluginToggleAllowed(plugin);
-        ImGui::SetCursorScreenPos(toggle_position);
-        ImGui::BeginDisabled(!toggle_allowed);
-        const bool toggle_clicked =
-            ImGui::InvisibleButton("enable-toggle", toggle_size);
-        const bool toggle_held = ImGui::IsItemActive();
-        ImGui::EndDisabled();
-        const bool current_toggle_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
-        if (toggle_clicked && toggle_allowed) {
-            model_.State().selected_plugin_id = plugin.id;
-            SubmitPluginToggle(plugin);
-        }
-        const bool pending = HasPendingMutation(plugin.id, Mutation::None);
-        const ImGuiID switch_id = ImGui::GetID("enable-switch");
-        const float on = abc::glass::Animate(switch_id, plugin.enabled ? 1.0f : 0.0f, 15.0f);
-        const float press = abc::glass::Animate(switch_id ^ 0x9e3779b9U,
-            toggle_held ? 1.0f : 0.0f, 22.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha,
-            ImGui::GetStyle().Alpha * (toggle_allowed || pending ? 1.0f : 0.45f));
-        abc::glass::DrawSwitch(draw_list, toggle_position,
-            Offset(toggle_position, toggle_size.x, toggle_size.y), on,
-            press, current_toggle_hovered && toggle_allowed, PlatformUiScale());
-        ImGui::PopStyleVar();
-        if (current_toggle_hovered && !toggle_allowed) {
-            const std::string reason = PluginToggleDisabledReason(plugin);
-            ImGui::SetTooltip("%s", reason.c_str());
-        } else if (row_hovered && !toggle_hovered) {
-            ImGui::SetTooltip("%s", DisplayPluginState(plugin.UiState()));
-        }
-        ImGui::SetCursorScreenPos(Offset(origin, 0.0f, height));
-        DrawPluginContextMenu(plugin);
-        ImGui::PopID();
-
 #else
-
-        const float height = Scaled(IsCompact() ? 60.0f : 64.0f);
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const float width = ImGui::GetContentRegionAvail().x;
-        const ImVec2 toggle_size = Scaled(40.0f, 24.0f);
-        const float toggle_x = width - toggle_size.x - Scaled(12.0f);
-        const ImVec2 toggle_position = Offset(
-            origin, toggle_x, (height - toggle_size.y) * 0.5f);
-        const bool toggle_hovered = ImGui::IsMouseHoveringRect(
-            toggle_position, Offset(toggle_position, toggle_size.x, toggle_size.y));
-        const bool selected = model_.State().selected_plugin_id == plugin.id;
-        ImGui::PushID(plugin.id.c_str());
-        // Keep the row hit target clear of the toggle. Overlapping invisible
-        // buttons otherwise leave the later toggle unable to own the click.
-        if (keyboard_plugin_focus_id_ == plugin.id) {
-            ImGui::SetKeyboardFocusHere();
-            keyboard_plugin_focus_id_.clear();
-        }
-        const bool row_clicked = ImGui::InvisibleButton("row", ImVec2(
-            std::max(0.0f, toggle_x - Scaled(4.0f)), height));
-        const bool row_focused = ImGui::IsItemFocused();
-        const bool row_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
-        const bool enter_pressed = row_focused && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
         const bool row_hovered = ImGui::IsMouseHoveringRect(origin, Offset(origin, width, height));
-        if (row_clicked) {
+#endif
+        // Keyboard activation and a double-click both replace a pending tap.
+        // A row with no window can still be inspected in the compact layout.
+        if (enter_pressed || (row_clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))) {
             model_.State().selected_plugin_id = plugin.id;
-            if (IsCompact() && !enter_pressed) {
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    compact_plugin_detail_pending_id_.clear();
-                    if (!plugin.IsRunning() || !plugin.visibility_control) {
-                        compact_plugin_detail_ = true;
-                    }
-                } else {
-                    compact_plugin_detail_pending_id_ = plugin.id;
-                    compact_plugin_detail_requested_at_ = ImGui::GetTime();
-                }
+            compact_plugin_detail_pending_id_.clear();
+            if (plugin.IsRunning() && plugin.visibility_control) {
+                Intent intent = model_.NewIntent(
+                    abc::PlatformUiIntentKind::SetPluginVisible, plugin.id, Mutation::SetVisible);
+                intent.bool_value = !plugin.visible;
+                SubmitIntent(std::move(intent));
+            } else if (IsCompact()) {
+                compact_plugin_detail_id_ = plugin.id;
+            }
+        } else if (row_clicked) {
+            model_.State().selected_plugin_id = plugin.id;
+            if (IsCompact()) {
+                compact_plugin_detail_pending_id_ = plugin.id;
+                compact_plugin_detail_requested_at_ = ImGui::GetTime();
             }
         }
         if (row_focused && !keyboard_plugin_navigation_consumed_) {
@@ -5821,22 +5731,6 @@ private:
                 compact_plugin_detail_pending_id_.clear();
                 keyboard_plugin_navigation_consumed_ = true;
             }
-            if (enter_pressed && plugin.IsRunning() &&
-                plugin.visibility_control) {
-                Intent intent = model_.NewIntent(
-                    abc::PlatformUiIntentKind::SetPluginVisible, plugin.id,
-                    Mutation::SetVisible);
-                intent.bool_value = !plugin.visible;
-                SubmitIntent(std::move(intent));
-            }
-        }
-        if (row_hovered && !toggle_hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
-            plugin.IsRunning() && plugin.visibility_control) {
-            compact_plugin_detail_pending_id_.clear();
-            Intent intent = model_.NewIntent(
-                abc::PlatformUiIntentKind::SetPluginVisible, plugin.id, Mutation::SetVisible);
-            intent.bool_value = !plugin.visible;
-            SubmitIntent(std::move(intent));
         }
         if (row_right_clicked) {
             model_.State().selected_plugin_id = plugin.id;
@@ -5872,11 +5766,11 @@ private:
                 star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
             star_room = star_extent.x + Scaled(4.0f);
         }
-        const std::uint64_t snapshot_rev = model_.Snapshot().revision;
-        if (row_text_cache_revision_ != snapshot_rev ||
+        // A new translation changes the label without changing control state.
+        if (row_text_cache_revision_ != plugin_rows_revision_ ||
             std::abs(row_text_cache_font_size_ - font_size) > 0.01f) {
             row_text_cache_.clear();
-            row_text_cache_revision_ = snapshot_rev;
+            row_text_cache_revision_ = plugin_rows_revision_;
             row_text_cache_font_size_ = font_size;
         }
         auto& cached_row = row_text_cache_[plugin.id];
@@ -5914,7 +5808,9 @@ private:
                 name_position.y);
             DrawGlyphCentred(ShellGlyph::StarFilled, star_min,
                 Offset(star_min, star_extent.x, ImGui::GetTextLineHeight()),
-                ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.accent)), star_size);
+                ABC_UI_FLAT_CONTENT_STYLE ? ImGui::GetColorU32(ThemeColor(theme.accent))
+                                          : ImGui::ColorConvertFloat4ToU32(ThemeColor(theme.accent)),
+                star_size);
         }
         if (!cached_row.metadata.empty()) {
             draw_list->AddText(ImVec2(text_x, origin.y + Scaled(33.0f)),
@@ -5938,8 +5834,6 @@ private:
             model_.State().selected_plugin_id = plugin.id;
             SubmitPluginToggle(plugin);
         }
-        // The switch follows the requested state while the toggle is in
-        // flight, so it does not snap back until the host reports a result.
         const bool pending = HasPendingMutation(plugin.id, Mutation::None);
         const ImGuiID switch_id = ImGui::GetID("enable-switch");
         const float switch_on = abc::glass::Animate(
@@ -5961,8 +5855,6 @@ private:
         ImGui::SetCursorScreenPos(Offset(origin, 0.0f, height));
         DrawPluginContextMenu(plugin);
         ImGui::PopID();
-
-#endif
     }
 
     // The plugin page's only card shape. Every plugin shares one box, so the grid
@@ -6058,6 +5950,8 @@ private:
         ImU32 glass_frost_color{};
     };
 
+    static constexpr double kPluginPreviewDelay = 0.35;
+
     void DrawPluginTile(const abc::InstalledPluginView& plugin, const ImVec2 size,
         const PluginTileFrameMetrics& metrics) {
         const auto& theme = abc::PlatformUiTheme();
@@ -6083,8 +5977,13 @@ private:
         const bool pointer_on_switch =
             mouse.x >= switch_position.x && mouse.x <= switch_position.x + switch_size.x &&
             mouse.y >= switch_position.y && mouse.y <= switch_position.y + switch_size.y;
+        // The star is resolved from the pointer like the switch: item activation
+        // bookkeeping inside the tile cannot be allowed to swallow it.
+        const bool pointer_on_star =
+            mouse.x >= star_min.x && mouse.x <= star_min.x + star_size &&
+            mouse.y >= star_min.y && mouse.y <= star_min.y + star_size;
         {
-            const bool over = !pointer_on_switch &&
+            const bool over = !pointer_on_switch && !pointer_on_star &&
                 mouse.x >= origin.x && mouse.x <= maximum.x &&
                 mouse.y >= origin.y && mouse.y <= maximum.y && shell_owns_pointer;
             if (over && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -6098,15 +5997,10 @@ private:
                 ImGui::IsMouseDown(ImGuiMouseButton_Left) && over &&
                 std::abs(plugin_scroll_px_ - plugin_press_scroll_) < Scaled(24.0f) &&
                 plugin_press_started_at_ > 0.0 &&
-                ImGui::GetTime() - plugin_press_started_at_ >= 0.35) {
+                ImGui::GetTime() - plugin_press_started_at_ >= kPluginPreviewDelay) {
                 plugin_zoom_id_ = plugin.id;
             }
         }
-        // The star is resolved from the pointer like the switch: item activation
-        // bookkeeping inside the tile cannot be allowed to swallow it.
-        const bool pointer_on_star =
-            mouse.x >= star_min.x && mouse.x <= star_min.x + star_size &&
-            mouse.y >= star_min.y && mouse.y <= star_min.y + star_size;
         if (pointer_on_star && shell_owns_pointer &&
             ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             TogglePluginFavorite(plugin);
@@ -6246,7 +6140,6 @@ private:
         ImGui::SetCursorScreenPos(switch_position);
         ImGui::BeginDisabled(!toggle_allowed);
         ImGui::InvisibleButton("enable-toggle", switch_size);
-        const bool toggle_held = ImGui::IsItemActive();
         ImGui::EndDisabled();
         // The press is resolved from the pointer against the switch rectangle: the
         // tile's own button owns the rest of the card, and item hover/disabled
@@ -6259,48 +6152,57 @@ private:
         if (pointer_on_switch && shell_owns_pointer && toggle_allowed &&
             ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             model_.State().selected_plugin_id = plugin.id;
-            plugin_switch_drag_active_ = true;
             plugin_switch_drag_id_ = plugin.id;
+            plugin_switch_generation_ = plugin.generation;
+            plugin_switch_frame_ = ImGui::GetFrameCount();
             plugin_switch_drag_px_ = 0.0f;
             plugin_switch_drag_velocity_ = 0.0f;
-            plugin_press_on_switch_ = true;
             plugin_reel_armed_ = false;
         }
-        if (plugin_switch_drag_active_ && plugin_switch_drag_id_ == plugin.id) {
+        if (plugin_switch_drag_id_ == plugin.id) {
             const ImGuiIO& drag_io = ImGui::GetIO();
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                const float dx = drag_io.MouseDelta.x;
+            // A hidden tile, focus reset or replacement package ends the gesture.
+            // A cleared button state alone is not a release from the user.
+            if (!toggle_allowed || plugin_switch_generation_ != plugin.generation ||
+                plugin_switch_frame_ < ImGui::GetFrameCount() - 1 || drag_io.AppFocusLost ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                plugin_switch_drag_id_.clear();
+            } else {
+                // Exclude travel before the click. Include the last displacement
+                // even if the move and release arrived between the same two frames.
+                const bool down = ImGui::IsMouseDown(ImGuiMouseButton_Left);
+                const float dx = ImGui::IsMouseClicked(ImGuiMouseButton_Left) ? 0.0f : drag_io.MouseDelta.x;
                 plugin_switch_drag_px_ = (std::clamp)(plugin_switch_drag_px_ + dx,
                     -switch_size.x, switch_size.x);
-                const float dt = (std::max)(drag_io.DeltaTime, 1.0f / 240.0f);
-                plugin_switch_drag_velocity_ +=
-                    (dx / dt - plugin_switch_drag_velocity_) * 0.45f;
-            } else {
-                const bool dragged = std::abs(plugin_switch_drag_px_) > Scaled(4.0f);
-                const float flick = Scaled(900.0f);
-                bool target_on = plugin.enabled;
-                if (plugin_switch_drag_velocity_ > flick) {
-                    target_on = true;
-                } else if (plugin_switch_drag_velocity_ < -flick) {
-                    target_on = false;
-                } else if (dragged) {
-                    target_on = plugin_switch_drag_px_ > 0.0f;
-                } else {
-                    target_on = !plugin.enabled;
+                if (down || dx != 0.0f) {
+                    const float dt = (std::max)(drag_io.DeltaTime, 1.0f / 240.0f);
+                    plugin_switch_drag_velocity_ += (dx / dt - plugin_switch_drag_velocity_) * 0.45f;
                 }
-                if (target_on != plugin.enabled && toggle_allowed) SubmitPluginToggle(plugin);
-                plugin_switch_drag_active_ = false;
-                plugin_switch_drag_id_.clear();
-                plugin_switch_drag_px_ = 0.0f;
-                plugin_switch_drag_velocity_ = 0.0f;
+                if (down) {
+                    plugin_switch_frame_ = ImGui::GetFrameCount();
+                } else {
+                    plugin_switch_drag_id_.clear();
+                    const bool dragged = std::abs(plugin_switch_drag_px_) > Scaled(4.0f);
+                    const ImVec2 press = drag_io.MouseClickedPos[ImGuiMouseButton_Left];
+                    const bool horizontal = dragged && ImGui::IsMousePosValid(&mouse) &&
+                        std::abs(mouse.x - press.x) > std::abs(mouse.y - press.y);
+                    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && (horizontal || toggle_hovered)) {
+                        const float flick = Scaled(900.0f);
+                        const float direction = std::abs(plugin_switch_drag_velocity_) > flick
+                            ? plugin_switch_drag_velocity_ : plugin_switch_drag_px_;
+                        const bool target_on = dragged ? direction > 0.0f : !plugin.enabled;
+                        if (target_on != plugin.enabled) SubmitPluginToggle(plugin);
+                    }
+                }
             }
         }
         const bool pending = HasPendingMutation(plugin.id, Mutation::None);
         const ImGuiID switch_id = ImGui::GetID("enable-switch");
         const float switch_travel = (std::max)(1.0f, switch_size.x - switch_size.y * 0.5f);
-        const float switch_drag_offset =
-            (plugin_switch_drag_active_ && plugin_switch_drag_id_ == plugin.id)
-            ? plugin_switch_drag_px_ / switch_travel : 0.0f;
+        // The reel's invisible button can own ImGui's active ID. Drive the
+        // pressed lens and the knob position from the same switch gesture.
+        const bool toggle_held = plugin_switch_drag_id_ == plugin.id;
+        const float switch_drag_offset = toggle_held ? plugin_switch_drag_px_ / switch_travel : 0.0f;
         const float switch_target = (std::clamp)(
             (plugin.enabled ? 1.0f : 0.0f) + switch_drag_offset, 0.0f, 1.0f);
         const float switch_on = abc::glass::Animate(
@@ -6479,7 +6381,7 @@ private:
     // Three even columns, three rows at most. The list is paged rather than
     // scrolled: a held press that slides sideways turns the page, and the dots
     // under the grid show where the page sits.
-    void DrawPluginTileGrid(const std::vector<abc::InstalledPluginView>& visible) {
+    void DrawPluginTileGrid(const std::vector<const abc::InstalledPluginView*>& visible) {
         const float gap = Scaled(16.0f);
         const float minimum_width = Scaled(240.0f);
         const float pager_height = Scaled(26.0f);
@@ -6503,10 +6405,9 @@ private:
         }
         plugin_scroll_px_ = (std::clamp)(plugin_scroll_px_,
             -static_cast<float>(page_count - 1) * pitch, 0.0f);
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             plugin_press_started_at_ = 0.0;
             plugin_press_id_.clear();
-            plugin_press_on_switch_ = false;
         }
         if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
             plugin_press_panned_ = false;
@@ -6628,12 +6529,11 @@ private:
         metrics.glass_frost_color = ImGui::ColorConvertFloat4ToU32(ThemeColorWithAlpha(
             theme.child_background, metrics.dark_appearance ? 0.16f : 0.30f));
 
-        const std::uint64_t snapshot_rev = model_.Snapshot().revision;
-        if (tile_text_cache_revision_ != snapshot_rev ||
+        if (tile_text_cache_revision_ != plugin_rows_revision_ ||
             std::abs(tile_text_cache_name_size_ - metrics.name_size) > 0.01f ||
             std::abs(tile_text_cache_small_size_ - metrics.small_size) > 0.01f) {
             tile_text_cache_.clear();
-            tile_text_cache_revision_ = snapshot_rev;
+            tile_text_cache_revision_ = plugin_rows_revision_;
             tile_text_cache_name_size_ = metrics.name_size;
             tile_text_cache_small_size_ = metrics.small_size;
         }
@@ -6684,7 +6584,7 @@ private:
                 ImGui::SetCursorScreenPos(Offset(start,
                     page_x + static_cast<float>(column) * (tile.x + gap),
                     static_cast<float>(row) * pitch_y));
-                DrawPluginTile(visible[index], tile, metrics);
+                DrawPluginTile(*visible[index], tile, metrics);
             }
         }
         const float grid_bottom = static_cast<float>(rows) * pitch_y - gap;
@@ -6697,8 +6597,10 @@ private:
         if (!plugin_zoom_id_.empty()) {
             // Releasing the press keeps the overlay drawn while the card shrinks
             // back into its slot; the id is only dropped once the shrink ends.
-            const bool closing = !ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
-                ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+            // Only the original press may keep this preview open. A new press
+            // on a switch during the closing animation must not enlarge it again.
+            const bool closing = plugin_press_id_ != plugin_zoom_id_ ||
+                ImGui::GetTime() - plugin_press_started_at_ < kPluginPreviewDelay;
             plugin_zoom_grow_ = abc::glass::Animate(
                 ImGui::GetID("##plugin-zoom-grow"), closing ? 0.0f : 1.0f,
                 closing ? 11.0f : 9.0f);
@@ -6708,7 +6610,6 @@ private:
             }
             if (zoomed == nullptr || (closing && plugin_zoom_grow_ <= 0.01f)) {
                 plugin_zoom_id_.clear();
-                plugin_press_started_at_ = 0.0;
                 plugin_zoom_grow_ = 0.0f;
             }
         } else {
@@ -6883,6 +6784,18 @@ private:
 #endif
     }
 
+    // Leave the installed version visible when the author spans the action buttons.
+    [[nodiscard]] static std::string PluginDetailMetadata(
+        const abc::InstalledPluginView& plugin, const float width) {
+        if (plugin.version.empty()) return Ellipsize(plugin.author, width);
+        std::string version = "v" + plugin.version;
+        if (plugin.author.empty()) return Ellipsize(version, width);
+        const float reserved = ImGui::CalcTextSize(version.c_str()).x + ImGui::CalcTextSize("  ").x;
+        auto author = Ellipsize(plugin.author, width - reserved);
+        if (author.empty()) return Ellipsize(version, width);
+        return author + "  " + version;
+    }
+
     void DrawPluginPublicDetail(const abc::InstalledPluginView& plugin) {
 #if ABC_UI_FLAT_CONTENT_STYLE
 
@@ -6916,11 +6829,11 @@ private:
                 (stack_actions ? inset : actions_width + inset + Scaled(12.0f)));
         const float name_width = std::max(Scaled(20.0f),
             identity_width - PluginStateBadgeWidth(plugin.UiState()) - Scaled(8.0f));
-        const std::string name = Ellipsize(
-            plugin.name.empty() ? plugin.id : plugin.name, name_width / 1.15f);
         ImGui::SetCursorScreenPos(Offset(
             origin, title_x, Scaled(IsCompact() ? 17.0f : 20.0f)));
         ImGui::SetWindowFontScale(1.15f);
+        const std::string name = Ellipsize(
+            plugin.name.empty() ? plugin.id : plugin.name, name_width);
         ImGui::TextUnformatted(name.c_str());
         ImGui::SetWindowFontScale(1.0f);
         // Centring the pill on the name line box keeps its text on the same
@@ -6932,11 +6845,7 @@ private:
                 PluginStateBadgeHeight() * 0.5f),
             plugin.UiState());
         if (!plugin.author.empty() || !plugin.version.empty()) {
-            std::string metadata = plugin.author;
-            if (!plugin.version.empty()) {
-                if (!metadata.empty()) metadata += "  ";
-                metadata += "v" + plugin.version;
-            }
+            const auto metadata = PluginDetailMetadata(plugin, identity_width);
             ImGui::SetCursorScreenPos(Offset(
                 origin, title_x, Scaled(IsCompact() ? 43.0f : 49.0f)));
             ImGui::TextDisabled("%s", metadata.c_str());
@@ -7004,11 +6913,11 @@ private:
                 (stack_actions ? inset : actions_width + inset + Scaled(12.0f)));
         const float name_width = std::max(Scaled(20.0f),
             identity_width - PluginStateBadgeWidth(plugin.UiState()) - Scaled(8.0f));
-        const std::string name = Ellipsize(
-            plugin.name.empty() ? plugin.id : plugin.name, name_width);
         ImGui::SetCursorScreenPos(Offset(
             origin, title_x, Scaled(IsCompact() ? 17.0f : 20.0f)));
         ImGui::SetWindowFontScale(1.15f);
+        const std::string name = Ellipsize(
+            plugin.name.empty() ? plugin.id : plugin.name, name_width);
         ImGui::TextUnformatted(name.c_str());
         ImGui::SetWindowFontScale(1.0f);
         // Centring the pill on the name line box keeps its text on the same
@@ -7020,11 +6929,7 @@ private:
                 PluginStateBadgeHeight() * 0.5f),
             plugin.UiState());
         if (!plugin.author.empty() || !plugin.version.empty()) {
-            std::string metadata = plugin.author;
-            if (!plugin.version.empty()) {
-                if (!metadata.empty()) metadata += "  ";
-                metadata += "v" + plugin.version;
-            }
+            const auto metadata = PluginDetailMetadata(plugin, identity_width);
             ImGui::SetCursorScreenPos(Offset(
                 origin, title_x, Scaled(IsCompact() ? 43.0f : 49.0f)));
             ImGui::TextDisabled("%s", metadata.c_str());
@@ -7325,7 +7230,7 @@ private:
         model_.State().diagnostics_tab = DiagnosticTab::Developer;
         developer_panel_ = DeveloperPanel::Plugins;
         developer_plugin_tab_ = DeveloperPluginTab::Overview;
-        compact_plugin_detail_ = false;
+        compact_plugin_detail_id_.clear();
         compact_plugin_detail_pending_id_.clear();
     }
 
@@ -7472,7 +7377,7 @@ private:
             ImGui::SameLine();
             const std::string view_details = StableLabel(
                 abc::MessageId::DiagnosticsViewDetails, "diagnostics-view-operation");
-            if (ImGui::Button(view_details.c_str())) RequestOperationDetailsPopup();
+            if (ui::CentredButton(view_details.c_str())) RequestOperationDetailsPopup();
         } else {
             ImGui::TextDisabled("%s", Text(abc::MessageId::DiagnosticsNoCurrentOperations));
         }
@@ -7523,7 +7428,7 @@ private:
             ImGui::SameLine();
             const std::string view_details = StableLabel(
                 abc::MessageId::DiagnosticsViewDetails, "diagnostics-view-operation");
-            if (ImGui::Button(view_details.c_str())) RequestOperationDetailsPopup();
+            if (ui::CentredButton(view_details.c_str())) RequestOperationDetailsPopup();
         } else {
             ImGui::TextDisabled("%s", Text(abc::MessageId::DiagnosticsNoCurrentOperations));
         }
@@ -7871,34 +7776,47 @@ private:
             Text(Id::PerformanceLogs), static_cast<unsigned long long>(platform.logs_last_minute));
     }
 
+    void DrawLogFilter() {
+        auto& state = model_.State();
+        SetAvailableItemWidth(IsCompact() ? 40.0f : 0.0f, 280.0f);
+        if (ImGui::InputTextWithHint("##diagnostic-log-filter",
+                Text(abc::MessageId::DiagnosticsSearchLogs), log_filter_.data(), log_filter_.size())) {
+            state.diagnostics_plugin_id.clear();
+            state.diagnostics_log_filter = log_filter_.data();
+        }
+        ImGui::SameLine();
+        const bool filtered = !state.diagnostics_plugin_id.empty() || !state.diagnostics_log_filter.empty();
+#if ABC_UI_FLAT_CONTENT_STYLE
+        ImGui::BeginDisabled(!filtered);
+        const bool clear = IconButton("x##clear-log-filter", Text(abc::MessageId::PluginsClearSearch));
+        ImGui::EndDisabled();
+#else
+        const bool clear = DrawShellIconButton("clear-log-filter", ShellGlyph::Close,
+            Text(abc::MessageId::PluginsClearSearch), filtered);
+#endif
+        if (clear) {
+            log_filter_.fill('\0');
+            state.diagnostics_log_filter.clear();
+            state.diagnostics_plugin_id.clear();
+        }
+    }
+
     void DrawLogsShell() {
 #if ABC_UI_FLAT_CONTENT_STYLE
 
         ImGui::BeginChild("PlatformLogsToolbar",
             ImVec2(0.0f, Scaled(50.0f)), true,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        SetAvailableItemWidth(IsCompact() ? 40.0f : 0.0f, 280.0f);
-        if (ImGui::InputTextWithHint("##diagnostic-log-filter",
-                Text(abc::MessageId::DiagnosticsSearchLogs), log_filter_.data(),
-                log_filter_.size())) {
-            model_.State().diagnostics_log_filter = log_filter_.data();
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(model_.State().diagnostics_log_filter.empty());
-        if (IconButton("x##clear-log-filter", Text(abc::MessageId::PluginsClearSearch))) {
-            log_filter_.fill('\0');
-            model_.State().diagnostics_log_filter.clear();
-        }
-        ImGui::EndDisabled();
+        DrawLogFilter();
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, logs_follow_live_ ? AccentColor() : SurfaceColor());
         const std::string live_label = StableLabel(
             abc::MessageId::DiagnosticsLive, "diagnostics-live");
-        if (ImGui::Button(live_label.c_str())) logs_follow_live_ = !logs_follow_live_;
+        if (ui::CentredButton(live_label.c_str())) logs_follow_live_ = !logs_follow_live_;
         ImGui::PopStyleColor();
 
         const auto events = plugins_.Events();
-        const std::string_view text_filter(log_filter_.data());
+        const std::string_view text_filter(model_.State().diagnostics_log_filter);
         const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
         std::vector<std::size_t> filtered;
         filtered.reserve(events.size());
@@ -7911,7 +7829,7 @@ private:
         ImGui::BeginDisabled(filtered.empty());
         const std::string copy_filtered = StableLabel(
             abc::MessageId::DiagnosticsCopyFiltered, "diagnostics-copy-filtered");
-        if (ImGui::Button(copy_filtered.c_str())) {
+        if (ui::CentredButton(copy_filtered.c_str())) {
             std::string copied;
             for (const std::size_t index : filtered) {
                 copied += events[index];
@@ -7985,19 +7903,7 @@ private:
         ImGui::BeginChild("PlatformLogsToolbar",
             ImVec2(0.0f, Scaled(IsCompact() ? 82.0f : 50.0f)), false,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        SetAvailableItemWidth(IsCompact() ? 40.0f : 0.0f, 280.0f);
-        if (ImGui::InputTextWithHint("##diagnostic-log-filter",
-                Text(abc::MessageId::DiagnosticsSearchLogs), log_filter_.data(),
-                log_filter_.size())) {
-            model_.State().diagnostics_log_filter = log_filter_.data();
-        }
-        ImGui::SameLine();
-        if (DrawShellIconButton("clear-log-filter", ShellGlyph::Close,
-                Text(abc::MessageId::PluginsClearSearch),
-                !model_.State().diagnostics_log_filter.empty())) {
-            log_filter_.fill('\0');
-            model_.State().diagnostics_log_filter.clear();
-        }
+        DrawLogFilter();
         ImGui::SameLine();
         if (DrawShellCommandButton("diagnostics-live", Text(abc::MessageId::DiagnosticsLive),
                 ShellGlyph::Activity, logs_follow_live_)) {
@@ -8005,7 +7911,7 @@ private:
         }
 
         const std::uint64_t events_revision = plugins_.EventsRevision();
-        const std::string_view text_filter(log_filter_.data());
+        const std::string_view text_filter(model_.State().diagnostics_log_filter);
         const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
         const bool events_changed = !logs_cache_valid_ || logs_cache_revision_ != events_revision;
         if (events_changed) {
@@ -8135,12 +8041,12 @@ private:
             Offset(origin, size.x, size.y), options);
     }
 
-    void DrawPluginRows(const std::vector<abc::InstalledPluginView>& visible) {
+    void DrawPluginRows(const std::vector<const abc::InstalledPluginView*>& visible) {
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(visible.size()), Scaled(IsCompact() ? 60.0f : 64.0f));
         if (!keyboard_plugin_focus_id_.empty()) {
             const auto focus = std::find_if(visible.begin(), visible.end(), [&](const auto& plugin) {
-                return plugin.id == keyboard_plugin_focus_id_;
+                return plugin->id == keyboard_plugin_focus_id_;
             });
             if (focus != visible.end()) {
                 clipper.IncludeItemByIndex(static_cast<int>(focus - visible.begin()));
@@ -8149,10 +8055,10 @@ private:
         while (clipper.Step()) {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                 const auto index = static_cast<std::size_t>(row);
-                DrawShellPluginRow(visible[index],
-                    index == 0 ? std::string_view{} : std::string_view{visible[index - 1].id},
+                DrawShellPluginRow(*visible[index],
+                    index == 0 ? std::string_view{} : std::string_view{visible[index - 1]->id},
                     index + 1 == visible.size() ? std::string_view{}
-                                               : std::string_view{visible[index + 1].id});
+                                               : std::string_view{visible[index + 1]->id});
             }
         }
         if (layout_mode_ != LayoutMode::Wide) {
@@ -8546,13 +8452,13 @@ private:
             row(Text(abc::MessageId::DeveloperRuntimeIdentity), runtime_identity);
             row(Text(abc::MessageId::DeveloperPackage), plugin.package_directory.empty()
                 ? Text(abc::MessageId::CommonUnavailable)
-                : std::string_view{plugin.package_directory.string()});
+                : std::string_view{abc::PathToUtf8(plugin.package_directory)});
             row(Text(abc::MessageId::DeveloperPluginId), plugin.id);
             ImGui::EndTable();
         }
         const std::string copy_id = StableLabel(
             abc::MessageId::PluginsCopyId, "developer-copy-plugin-id");
-        if (ImGui::Button(copy_id.c_str())) {
+        if (ui::CentredButton(copy_id.c_str())) {
             ImGui::SetClipboardText(plugin.id.c_str());
             status_ = Text(abc::MessageId::PluginsIdCopied);
             status_failure_ = false;
@@ -8712,7 +8618,7 @@ private:
         ImGui::TextDisabled("%s", Text(abc::MessageId::DeveloperRawRecordsHint));
         const std::string open_logs = StableLabel(
             abc::MessageId::DeveloperOpenFullLogs, "developer-open-full-logs");
-        if (ImGui::Button(open_logs.c_str())) OpenPluginLogs(plugin.id);
+        if (ui::CentredButton(open_logs.c_str())) OpenPluginLogs(plugin.id);
     }
 
 
@@ -8965,12 +8871,10 @@ private:
 
     void CaptureSettingsHotkey() {
         if (!settings_hotkey_capture_ || !settings_draft_) return;
-#if ABC_UI_PHYSICAL_HOTKEY_EDGES
         if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
             settings_hotkey_capture_ = false;
             return;
         }
-#endif
         const auto is_down = [](std::uint32_t key) {
             return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
         };
@@ -8998,17 +8902,24 @@ private:
 
     // --- Third-party plugin source editor --------------------------------------
 
-    static std::string TrimAscii(std::string_view value) {
+    static std::string_view TrimAscii(std::string_view value) noexcept {
         const auto begin = value.find_first_not_of(" \t\r\n");
         if (begin == std::string_view::npos) return {};
         const auto end = value.find_last_not_of(" \t\r\n");
-        return std::string(value.substr(begin, end - begin + 1));
+        return value.substr(begin, end - begin + 1);
     }
 
-    static void CopyToBuffer(std::array<char, 1024>& buffer, std::string_view value) {
-        const std::size_t count = (std::min)(value.size(), buffer.size() - 1);
-        value.copy(buffer.data(), count);
-        buffer[count] = '\0';
+    // Preserve the whole edit, including an overlong paste. URI validation must
+    // see exactly what would be saved instead of a silently truncated address.
+    void DrawRepositoryUrl(std::string& url) const {
+        ImGui::InputTextWithHint("##channel-url",
+            Text(abc::MessageId::SettingsRepositoriesUrlHint), url.data(), url.capacity() + 1,
+            ImGuiInputTextFlags_CallbackResize, [](ImGuiInputTextCallbackData* data) {
+                auto& text = *static_cast<std::string*>(data->UserData);
+                text.resize(static_cast<std::size_t>(data->BufTextLen));
+                data->Buf = text.data();
+                return 0;
+            }, &url);
     }
 
     [[nodiscard]] abc::PluginRepositoryConfig BuildRepositoryConfigFromEditor() const {
@@ -9016,9 +8927,9 @@ private:
         config.enabled = repo_editor_master_enabled_;
         config.allow_insecure_sources = repo_editor_allow_insecure_;
         for (const auto& row : repo_editor_rows_) {
-            std::string url = TrimAscii(row.url.data());
+            const auto url = TrimAscii(row.url);
             if (url.empty()) continue;
-            config.repositories.push_back({std::move(url), row.enabled});
+            config.repositories.push_back({std::string(url), row.enabled});
         }
         return config;
     }
@@ -9026,25 +8937,40 @@ private:
     void LoadRepositoryEditor(const abc::PluginRepositoryConfig& config) {
         repo_editor_master_enabled_ = config.enabled;
         repo_editor_allow_insecure_ = config.allow_insecure_sources;
-        repo_editor_rows_.clear();
-        for (const auto& entry : config.repositories) {
-            RepositoryChannelRow row;
-            row.enabled = entry.enabled;
-            CopyToBuffer(row.url, entry.url);
-            repo_editor_rows_.push_back(row);
-        }
+        repo_editor_rows_ = config.repositories;
         repo_editor_baseline_ = config;
         repo_editor_loaded_ = true;
+        repo_editor_conflict_ = false;
     }
 
-    void EnsureRepositoryEditorLoaded() {
-        if (repo_editor_loaded_ || !diagnostics_.repository_config) return;
-        LoadRepositoryEditor(diagnostics_.repository_config());
+    [[nodiscard]] bool EnsureRepositoryEditorLoaded() {
+        if (!diagnostics_.repository_config || !diagnostics_.repository_configure) return false;
+        if (repo_editor_loaded_) return true;
+        // Retry an unavailable source with the next catalog snapshot, once per revision.
+        if (repo_editor_read_revision_ == revision_) return false;
+        repo_editor_read_revision_ = revision_;
+        try {
+            LoadRepositoryEditor(diagnostics_.repository_config());
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
-    [[nodiscard]] bool RepositoryEditorDirty() const {
-        return repo_editor_loaded_ &&
-            BuildRepositoryConfigFromEditor() != repo_editor_baseline_;
+    [[nodiscard]] bool RepositoryEditorDirty() const noexcept {
+        if (!repo_editor_loaded_) return false;
+        if (repo_editor_master_enabled_ != repo_editor_baseline_.enabled ||
+            repo_editor_allow_insecure_ != repo_editor_baseline_.allow_insecure_sources) return true;
+        // This runs on each frame. Compare non-empty rows without rebuilding the configuration.
+        const auto& saved = repo_editor_baseline_.repositories;
+        auto next = saved.begin();
+        for (const auto& row : repo_editor_rows_) {
+            const auto url = TrimAscii(row.url);
+            if (url.empty()) continue;
+            if (next == saved.end() || next->enabled != row.enabled || next->url != url) return true;
+            ++next;
+        }
+        return next != saved.end();
     }
 
     void ApplyRepositoryEditor() {
@@ -9053,7 +8979,7 @@ private:
             repo_editor_status_failure_ = true;
             return;
         }
-        const auto config = BuildRepositoryConfigFromEditor();
+        auto config = BuildRepositoryConfigFromEditor();
         for (const auto& entry : config.repositories) {
             if (entry.enabled && !abc::IsPluginRepositoryUriAllowed(
                     entry.url, config.allow_insecure_sources)) {
@@ -9064,21 +8990,19 @@ private:
         }
         {
             std::scoped_lock operation_lock(operation_mutex_);
-            pending_repository_configure_ = config;
+            pending_repository_configure_ = RepositoryConfigureRequest{repo_editor_baseline_, std::move(config)};
         }
         repo_editor_save_pending_ = true;
         repo_editor_status_.clear();
     }
 
     void DrawRepositoryChannelsEditor() {
-#if ABC_UI_FLAT_CONTENT_STYLE
-
-        if (!diagnostics_.repository_config || !diagnostics_.repository_configure) {
+        if (!EnsureRepositoryEditorLoaded()) {
             ImGui::TextDisabled("%s",
                 Text(abc::MessageId::SettingsRepositoriesProviderUnavailable));
             return;
         }
-        EnsureRepositoryEditorLoaded();
+#if ABC_UI_FLAT_CONTENT_STYLE
 
         ImGui::BeginDisabled(repo_editor_save_pending_);
         abc::glass::Switch(StableLabel(abc::MessageId::SettingsRepositoriesEnable,
@@ -9116,9 +9040,7 @@ private:
             const float remove_width = 34.0f;
             ImGui::SetNextItemWidth(
                 AvailableItemWidth(remove_width + ImGui::GetStyle().ItemSpacing.x));
-            ImGui::InputTextWithHint("##channel-url",
-                Text(abc::MessageId::SettingsRepositoriesUrlHint),
-                row.url.data(), row.url.size());
+            DrawRepositoryUrl(row.url);
             ImGui::SameLine();
             if (DrawShellIconButton("remove-channel", ShellGlyph::Close,
                     Text(abc::MessageId::SettingsRepositoriesRemove))) {
@@ -9137,7 +9059,7 @@ private:
         const std::string add_label = abc::StableDisplayLabel(
             "+  " + std::string(Text(abc::MessageId::SettingsRepositoriesAdd)),
             "repo-add-channel");
-        if (ImGui::Button(add_label.c_str())) {
+        if (ui::CentredButton(add_label.c_str())) {
             repo_editor_rows_.emplace_back();
         }
         ImGui::EndDisabled();
@@ -9148,45 +9070,28 @@ private:
         const char* const reset_text = Text(abc::MessageId::SettingsRepositoriesReset);
         const float action_height = std::max(Scaled(32.0f), ImGui::GetFrameHeight());
         const float action_padding_x = Scaled(14.0f);
-        ImFont* const font = ImGui::GetFont();
-        float ink_min_y = FLT_MAX;
-        float ink_max_y = -FLT_MAX;
-        // CJK merged into Segoe UI has different ink bounds from its line box.
-        // Use the shared bounds to keep both labels centred on the same baseline.
-        for (const char* label : {apply_text, reset_text}) {
-            while (*label != '\0') {
-                unsigned int codepoint{};
-                label += ImTextCharFromUtf8(&codepoint, label, nullptr);
-                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-                if (glyph->Visible) {
-                    ink_min_y = std::min(ink_min_y, glyph->Y0);
-                    ink_max_y = std::max(ink_max_y, glyph->Y1);
-                }
-            }
-        }
-        const float ink_center_y = (ink_min_y + ink_max_y) * 0.5f *
-            ImGui::GetFontSize() / font->FontSize;
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-            ImVec2(action_padding_x, std::round(action_height * 0.5f - ink_center_y)));
-        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,
             CapsuleRounding(ImVec2(0.0f, action_height)));
         const bool dirty = RepositoryEditorDirty();
-        ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
+        const bool can_reset = dirty || repo_editor_conflict_ ||
+            repo_editor_rows_.size() != repo_editor_baseline_.repositories.size();
+        ImGui::BeginDisabled(!dirty || repo_editor_conflict_ || repo_editor_save_pending_);
         if (PrimaryButton(StableLabel(abc::MessageId::SettingsRepositoriesApply,
                 "repo-apply").c_str(), ImVec2(std::max(Scaled(112.0f),
                     ImGui::CalcTextSize(apply_text).x + action_padding_x * 2.0f), action_height))) {
             ApplyRepositoryEditor();
         }
+        ImGui::EndDisabled();
         ImGui::SameLine(0.0f, Scaled(12.0f));
-        if (ImGui::Button(StableLabel(abc::MessageId::SettingsRepositoriesReset,
+        ImGui::BeginDisabled(!can_reset || repo_editor_save_pending_);
+        if (ui::CentredButton(StableLabel(abc::MessageId::SettingsRepositoriesReset,
                 "repo-reset").c_str(), ImVec2(std::max(Scaled(72.0f),
                     ImGui::CalcTextSize(reset_text).x + action_padding_x * 2.0f), action_height))) {
             LoadRepositoryEditor(repo_editor_baseline_);
             repo_editor_status_.clear();
         }
         ImGui::EndDisabled();
-        ImGui::PopStyleVar(3);
+        ImGui::PopStyleVar();
         if (!repo_editor_status_.empty()) {
             ImGui::Spacing();
             ImGui::PushTextWrapPos(0.0f);
@@ -9196,13 +9101,6 @@ private:
         }
 
 #else
-
-        if (!diagnostics_.repository_config || !diagnostics_.repository_configure) {
-            ImGui::TextDisabled("%s",
-                Text(abc::MessageId::SettingsRepositoriesProviderUnavailable));
-            return;
-        }
-        EnsureRepositoryEditorLoaded();
 
         ImGui::BeginDisabled(repo_editor_save_pending_);
         abc::glass::Switch(StableLabel(abc::MessageId::SettingsRepositoriesEnable,
@@ -9240,9 +9138,7 @@ private:
             const float remove_width = 34.0f;
             ImGui::SetNextItemWidth(
                 AvailableItemWidth(remove_width + ImGui::GetStyle().ItemSpacing.x));
-            ImGui::InputTextWithHint("##channel-url",
-                Text(abc::MessageId::SettingsRepositoriesUrlHint),
-                row.url.data(), row.url.size());
+            DrawRepositoryUrl(row.url);
             ImGui::SameLine();
             if (DrawShellIconButton("remove-channel", ShellGlyph::Close,
                     Text(abc::MessageId::SettingsRepositoriesRemove))) {
@@ -9261,23 +9157,25 @@ private:
         const std::string add_label = abc::StableDisplayLabel(
             "+  " + std::string(Text(abc::MessageId::SettingsRepositoriesAdd)),
             "repo-add-channel");
-        if (ImGui::Button(add_label.c_str())) {
+        if (ui::CentredButton(add_label.c_str())) {
             repo_editor_rows_.emplace_back();
         }
         ImGui::EndDisabled();
 
         ImGui::Separator();
         const bool dirty = RepositoryEditorDirty();
-        ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
+        const bool can_reset = dirty || repo_editor_conflict_ ||
+            repo_editor_rows_.size() != repo_editor_baseline_.repositories.size();
+        ImGui::BeginDisabled(!dirty || repo_editor_conflict_ || repo_editor_save_pending_);
         if (PrimaryButton(StableLabel(abc::MessageId::SettingsRepositoriesApply,
-                "repo-apply").c_str(), ImVec2(0.0f, 32.0f))) {
+                "repo-apply").c_str(), Scaled(0.0f, 32.0f))) {
             ApplyRepositoryEditor();
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::BeginDisabled(!dirty || repo_editor_save_pending_);
-        if (ImGui::Button(StableLabel(abc::MessageId::SettingsRepositoriesReset,
-                "repo-reset").c_str(), ImVec2(0.0f, 32.0f))) {
+        ImGui::BeginDisabled(!can_reset || repo_editor_save_pending_);
+        if (ui::CentredButton(StableLabel(abc::MessageId::SettingsRepositoriesReset,
+                "repo-reset").c_str(), Scaled(0.0f, 32.0f))) {
             LoadRepositoryEditor(repo_editor_baseline_);
             repo_editor_status_.clear();
         }
@@ -9448,7 +9346,7 @@ private:
 #endif
                         // Hold the control on the new value until the worker has
                         // written it: the applied layout still reports the old one.
-                        theme_background_mode_dirty_ = true;
+                        ++theme_controls_revision_;
                         theme_wait_condition_.notify_all();
                     }
                     ImGui::SameLine();
@@ -9459,14 +9357,15 @@ private:
                     bool dialog_pending = false;
                     {
                         std::scoped_lock lock(theme_layout_write_mutex_);
-                        dialog_pending = theme_picker_dialog_request_ != nullptr;
+                        dialog_pending = theme_picker_dialog_pending_;
                     }
                     ImGui::BeginDisabled(dialog_pending);
-                    if (ImGui::Button(open.c_str())) {
+                    if (ui::CentredButton(open.c_str())) {
                         // Hand the dialog to the picker thread and return, so the
                         // frame finishes and the game keeps rendering.
                         std::scoped_lock lock(theme_layout_write_mutex_);
-                        theme_picker_dialog_request_ = std::make_shared<ThemeBackgroundPick>();
+                        theme_layout_write_result_.reset();
+                        theme_picker_dialog_pending_ = true;
                         theme_wait_condition_.notify_all();
                     }
                     ImGui::EndDisabled();
@@ -9495,24 +9394,20 @@ private:
                             theme_layout_applied_->layout.background.mode =
                                 static_cast<abc::PlatformUiBackgroundMode>(mode + 1);
 #endif
-                        theme_background_mode_dirty_ = true;
+                        ++theme_controls_revision_;
                         theme_wait_condition_.notify_all();
                     }
                     // 成功/失败都回显，失败时给出具体原因。
-                    std::shared_ptr<ThemeBackgroundPick> pick;
-                    std::shared_ptr<std::string> write;
+                    std::shared_ptr<const std::string> outcome;
                     {
                         std::scoped_lock lock(theme_layout_write_mutex_);
-                        pick = std::exchange(theme_background_pick_result_, nullptr);
-                        write = std::exchange(theme_layout_write_result_, nullptr);
+                        // Show a save failure together with the restored controls, so
+                        // clicking again retries the edit instead of reversing it.
+                        if (theme_layout_applied_->controls_revision == theme_controls_revision_)
+                            outcome = theme_layout_write_result_;
                     }
-                    const std::string* failure = nullptr;
-                    if (write && !write->empty()) failure = write.get();
-                    if (pick && !pick->cancelled && !pick->message.empty()) {
-                        failure = &pick->message;
-                    }
-                    if (failure) {
-                        const std::array<std::string_view, 1> arguments{*failure};
+                    if (outcome && !outcome->empty()) {
+                        const std::array<std::string_view, 1> arguments{*outcome};
 #if ABC_UI_FLAT_CONTENT_STYLE
                         ImGui::TextWrapped("%s", Format(
                             abc::MessageId::SettingsBackgroundFailed, arguments).c_str());
@@ -9520,7 +9415,7 @@ private:
                         ImGui::TextColored(ErrorColor(), "%s", Format(
                             abc::MessageId::SettingsBackgroundFailed, arguments).c_str());
 #endif
-                    } else if (pick && !pick->cancelled) {
+                    } else if (outcome) {
 #if !ABC_UI_FLAT_CONTENT_STYLE
                         ImGui::TextColored(AccentColor(), "%s",
                             Text(abc::MessageId::SettingsBackgroundApplied));
@@ -9562,7 +9457,7 @@ private:
                         if (theme_layout_applied_)
                             theme_layout_applied_->layout.surface_opacity = chosen;
 #endif
-                        theme_surface_opacity_dirty_ = true;
+                        ++theme_controls_revision_;
                         theme_wait_condition_.notify_all();
                     }
                 });
@@ -9630,10 +9525,8 @@ private:
                     std::string label = settings_hotkey_capture_ && !settings_hotkey_hide_all_
                         ? Text(abc::MessageId::SettingsPressKey)
                         : VirtualKeyName(values.input_menu_toggle);
-#if ABC_UI_PHYSICAL_HOTKEY_EDGES
                     label += "###settings-hotkey";
-#endif
-                    if (ImGui::Button(label.c_str(), FillAvailableSize(0.0f))) {
+                    if (ui::CentredButton(label.c_str(), FillAvailableSize(0.0f))) {
                         BeginSettingsHotkeyCapture(false);
                     }
                 });
@@ -9644,10 +9537,8 @@ private:
                     std::string label = settings_hotkey_capture_ && settings_hotkey_hide_all_
                         ? Text(abc::MessageId::SettingsPressKey)
                         : VirtualKeyName(values.input_hide_all_toggle);
-#if ABC_UI_PHYSICAL_HOTKEY_EDGES
                     label += "###settings-hotkey";
-#endif
-                    if (ImGui::Button(label.c_str(), FillAvailableSize(0.0f))) {
+                    if (ui::CentredButton(label.c_str(), FillAvailableSize(0.0f))) {
                         BeginSettingsHotkeyCapture(true);
                     }
                 });
@@ -9797,16 +9688,26 @@ private:
         return visible;
     }
 
-    void QueueSettingsSave(const std::optional<Route> route_after_save = std::nullopt) {
-        if (!settings_draft_ || settings_save_pending_) return;
-            settings_validation_errors_ = abc::ValidatePlatformSettings(*settings_draft_);
+    void RefreshDraftValidation() {
+        // Provider errors belong to the submitted values. Keep them until the
+        // user edits the draft instead of overwriting them on the next frame.
+        if (!settings_draft_ || validated_settings_ == settings_draft_) return;
+        settings_validation_errors_ = abc::ValidatePlatformSettings(*settings_draft_);
+        validated_settings_ = settings_draft_;
+        settings_apply_error_.clear();
+    }
+
+    void QueueSettingsSave(std::optional<NavigationTarget> route_after_save = std::nullopt) {
+        if (!settings_draft_ || submitted_settings_ || SettingsDraftStale()) return;
+        RefreshDraftValidation();
         if (!settings_validation_errors_.empty()) return;
         abc::PlatformSettingsApplyRequest request;
         request.expected_revision = settings_base_revision_;
         request.values = *settings_draft_;
         pending_settings_apply_ = request;
-        settings_save_pending_ = true;
-        settings_route_after_save_ = route_after_save;
+        settings_apply_error_.clear();
+        submitted_settings_ = request.values;
+        settings_route_after_save_ = std::move(route_after_save);
     }
 
     void DiscardSettingsDraft() {
@@ -9816,6 +9717,7 @@ private:
         settings_base_revision_ = settings_snapshot_.revision;
         settings_apply_error_.clear();
         settings_validation_errors_.clear();
+        validated_settings_.reset();
         settings_hotkey_capture_ = false;
         ApplySettingsPreview();
     }
@@ -9831,37 +9733,34 @@ private:
                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
             return;
         }
-        ImGui::TextUnformatted(Text(abc::MessageId::SettingsLeaveMessage));
+        ImGui::TextUnformatted(Text(SettingsDraftStale()
+            ? abc::MessageId::SettingsDraftConflict : abc::MessageId::SettingsLeaveMessage));
         ImGui::Spacing();
         const std::string keep_editing = StableLabel(
             abc::MessageId::CommonKeepEditing, "settings-keep-editing");
-        if (ImGui::Button(keep_editing.c_str())) {
+        if (ui::CentredButton(keep_editing.c_str())) {
             settings_pending_route_.reset();
-            pending_extension_page_.reset();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         const std::string discard = StableLabel(
             abc::MessageId::CommonDiscard, "settings-discard-leave");
-        if (ImGui::Button(discard.c_str())) {
-            const auto route = settings_pending_route_;
-            settings_pending_route_.reset();
+        if (ui::CentredButton(discard.c_str())) {
+            auto target = std::exchange(settings_pending_route_, std::nullopt);
             DiscardSettingsDraft();
             ImGui::CloseCurrentPopup();
-            if (route) Navigate(*route);
+            if (target) Navigate(target->route, std::move(target->extension_page));
         }
         ImGui::SameLine();
-        const auto errors = settings_draft_
-            ? abc::ValidatePlatformSettings(*settings_draft_)
-            : std::vector<abc::PlatformSettingsValidationError>{};
-        ImGui::BeginDisabled(!settings_pending_route_ || !errors.empty() || settings_save_pending_);
-        const std::string save = StableLabel(settings_save_pending_
+        RefreshDraftValidation();
+        ImGui::BeginDisabled(!settings_pending_route_ || !settings_validation_errors_.empty() ||
+            submitted_settings_ || SettingsDraftStale());
+        const std::string save = StableLabel(submitted_settings_
                 ? abc::MessageId::CommonSavingEllipsis
                 : abc::MessageId::CommonSave,
             "settings-save-leave");
         if (PrimaryButton(save.c_str())) {
-            QueueSettingsSave(settings_pending_route_);
-            settings_pending_route_.reset();
+            QueueSettingsSave(std::exchange(settings_pending_route_, std::nullopt));
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
@@ -10334,10 +10233,9 @@ private:
         } else {
             // Missing document: show the expected path, keep the gate closed.
             ImGui::TextColored(colors.danger, "!  %s",
-                abc::NoticeDocumentPath(diagnostics_.runtime_root,
+                abc::PathToUtf8(abc::NoticeDocumentPath(diagnostics_.runtime_root,
                     abc::kFirstRunNoticeDocument,
-                    abc::LocaleName(diagnostics_.translator->locale()))
-                    .string().c_str());
+                    abc::LocaleName(diagnostics_.translator->locale()))).c_str());
         }
         ImGui::EndChild();
         ImGui::PushStyleColor(ImGuiCol_Separator, with_alpha(colors.text, 0.18f));
@@ -10355,37 +10253,10 @@ private:
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, bg_hover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, bg_active);
             ImGui::PushStyleColor(ImGuiCol_Border, border);
-            ImGui::PushStyleColor(ImGuiCol_Text, kClear);
-            const bool pressed = ImGui::Button(label.c_str(), size);
+            ImGui::PushStyleColor(ImGuiCol_Text, text_color);
+            const bool pressed = ui::CentredButton(label.c_str(), size);
             ImGui::PopStyleColor(5);
             ImGui::PopStyleVar(2);
-            // Centre the visible glyphs rather than the font's ascent/descent box.
-            ImFont* const font = ImGui::GetFont();
-            const float font_size = ImGui::GetFontSize();
-            const float font_scale = font_size / font->FontSize;
-            const char* const text_end = ImGui::FindRenderedTextEnd(label.c_str());
-            ImVec2 ink_min(FLT_MAX, FLT_MAX), ink_max(-FLT_MAX, -FLT_MAX);
-            float advance = 0.0f;
-            for (const char* text = label.c_str(); text < text_end;) {
-                unsigned int codepoint{};
-                text += ImTextCharFromUtf8(&codepoint, text, text_end);
-                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-                if (glyph->Visible) {
-                    ink_min.x = std::min(ink_min.x, advance + glyph->X0 * font_scale);
-                    ink_min.y = std::min(ink_min.y, glyph->Y0 * font_scale);
-                    ink_max.x = std::max(ink_max.x, advance + glyph->X1 * font_scale);
-                    ink_max.y = std::max(ink_max.y, glyph->Y1 * font_scale);
-                }
-                advance += glyph->AdvanceX * font_scale;
-            }
-            if (ink_min.x <= ink_max.x) {
-                const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddText(font, font_size,
-                    ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
-                        (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
-                    ImGui::GetColorU32(text_color),
-                    label.c_str(), text_end);
-            }
             return pressed;
         };
         ImGui::PushTextWrapPos(0.0f);
@@ -10464,30 +10335,17 @@ private:
 
 #if !ABC_UI_NOTICE_PERSIST_SCROLL
     void DrawPersistentNoticePopup(const bool pending) {
-        if (!pending) {
-            notice_popup_opened_ = false;
-            return;
-        }
-        // Id is not localized; the document heading is the title.
+        if (!pending) return;
         constexpr const char* kNoticePopupId = "first-run-notice";
-        if (!notice_popup_opened_) {
-            ImGui::OpenPopup(kNoticePopupId);
-            notice_popup_opened_ = true;
-        }
-        // Sized against the viewport, not the shell: while the notice stands the
-        // shell window is a 1x1 stub.
-        const ImVec2 viewport_size = ImGui::GetMainViewport()->Size;
+        // A skipped UI frame can retire the modal while acceptance is still pending.
+        if (!ImGui::IsPopupOpen(kNoticePopupId)) ImGui::OpenPopup(kNoticePopupId);
+        const auto* viewport = ImGui::GetMainViewport();
         const float modal_width = std::min(
-            Scaled(700.0f), std::max(Scaled(360.0f), viewport_size.x - Scaled(48.0f)));
+            Scaled(700.0f), std::max(1.0f, viewport->Size.x - Scaled(48.0f)));
         const float modal_height = std::min(
-            Scaled(620.0f), std::max(Scaled(320.0f), viewport_size.y - Scaled(56.0f)));
-        ImGui::SetNextWindowSize(ImVec2(modal_width, modal_height), ImGuiCond_Appearing);
-        // Centred on the viewport: there is no shell to anchor to.
-        const ImGuiViewport* const viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(
-            ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
-                viewport->Pos.y + viewport->Size.y * 0.5f),
-            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+            Scaled(620.0f), std::max(1.0f, viewport->Size.y - Scaled(56.0f)));
+        ImGui::SetNextWindowSize(ImVec2(modal_width, modal_height), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         // No Escape handling and no close button.
         if (!ImGui::BeginPopupModal(kNoticePopupId, nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -10529,17 +10387,16 @@ private:
         const float footer_height = agree_height + button_height +
             ImGui::GetStyle().ItemSpacing.y * 3.0f + Scaled(10.0f) - ImGui::GetStyle().WindowPadding.y;
         const float body_height = std::max(
-            Scaled(110.0f), ImGui::GetContentRegionAvail().y - footer_height);
+            1.0f, ImGui::GetContentRegionAvail().y - footer_height);
         ImGui::BeginChild("FirstRunNoticeBody", ImVec2(0.0f, body_height), false);
         if (notice_document_ != nullptr) {
             DrawNoticeDocument(*notice_document_);
         } else {
             // Missing document: show the expected path, keep the gate closed.
             ImGui::TextColored(kNoticeDangerInk, "!  %s",
-                abc::NoticeDocumentPath(diagnostics_.runtime_root,
+                abc::PathToUtf8(abc::NoticeDocumentPath(diagnostics_.runtime_root,
                     abc::kFirstRunNoticeDocument,
-                    abc::LocaleName(diagnostics_.translator->locale()))
-                    .string().c_str());
+                    abc::LocaleName(diagnostics_.translator->locale()))).c_str());
         }
         ImGui::EndChild();
         ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.0f, 0.0f, 0.0f, 0.14f));
@@ -10548,17 +10405,21 @@ private:
         if (footer_pushed) ImGui::PushFont(footer_font);
         const std::string agree = StableLabel(
             abc::MessageId::NoticeAgree, "first-run-notice-agree");
+        ImGui::BeginDisabled(!notice_document_);
         abc::glass::Switch(agree.c_str(), &notice_agreed_);
+        ImGui::EndDisabled();
         const std::string exit_label =
             StableLabel(abc::MessageId::NoticeExit, "first-run-notice-exit");
         const std::string confirm_label =
             StableLabel(abc::MessageId::NoticeConfirm, "first-run-notice-confirm");
         const float frame_padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float button_width = std::max({Scaled(160.0f),
+        const float spacing = Scaled(20.0f);
+        const float preferred_width = std::max({Scaled(160.0f),
             ImGui::CalcTextSize(exit_label.c_str(), nullptr, true).x + frame_padding,
             ImGui::CalcTextSize(confirm_label.c_str(), nullptr, true).x + frame_padding});
+        const float button_width = std::min(preferred_width,
+            std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f));
         const ImVec2 button_size(button_width, button_height);
-        const float spacing = Scaled(20.0f);
         const float footer_width = button_width * 2.0f + spacing;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
             std::max(0.0f, (ImGui::GetContentRegionAvail().x - footer_width) * 0.5f));
@@ -10571,47 +10432,21 @@ private:
                 primary ? AccentColor() : ImVec4(0.0f, 0.0f, 0.0f, 0.12f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                 primary ? ThemeColor(theme.accent_active) : ImVec4(0.0f, 0.0f, 0.0f, 0.18f));
-            ImGui::PushStyleColor(ImGuiCol_Text, kClear);
-            const bool pressed = ImGui::Button(label.c_str(), button_size);
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                primary ? ThemeColor(theme.inverse_text) : kNoticeInk);
+            const bool pressed = ui::CentredButton(label.c_str(), button_size);
             ImGui::PopStyleColor(4);
-            // Centre the visible glyphs rather than the font's ascent/descent box.
-            ImFont* const font = ImGui::GetFont();
-            const float font_size = ImGui::GetFontSize();
-            const float font_scale = font_size / font->FontSize;
-            const char* const text_end = ImGui::FindRenderedTextEnd(label.c_str());
-            ImVec2 ink_min(FLT_MAX, FLT_MAX), ink_max(-FLT_MAX, -FLT_MAX);
-            float advance = 0.0f;
-            for (const char* text = label.c_str(); text < text_end;) {
-                unsigned int codepoint{};
-                text += ImTextCharFromUtf8(&codepoint, text, text_end);
-                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-                if (glyph->Visible) {
-                    ink_min.x = std::min(ink_min.x, advance + glyph->X0 * font_scale);
-                    ink_min.y = std::min(ink_min.y, glyph->Y0 * font_scale);
-                    ink_max.x = std::max(ink_max.x, advance + glyph->X1 * font_scale);
-                    ink_max.y = std::max(ink_max.y, glyph->Y1 * font_scale);
-                }
-                advance += glyph->AdvanceX * font_scale;
-            }
-            const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddText(font, font_size,
-                ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
-                    (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
-                ImGui::GetColorU32(primary ? ThemeColor(theme.inverse_text) : kNoticeInk),
-                label.c_str(), text_end);
             return pressed;
         };
         if (notice_button(exit_label, false)) {
             notice_agreed_ = false;
-            notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
             CloseManagementShell();
         }
         ImGui::SameLine(0.0f, spacing);
-        ImGui::BeginDisabled(!notice_agreed_);
+        ImGui::BeginDisabled(!notice_document_ || !notice_agreed_);
         if (notice_button(confirm_label, true)) {
             AcceptNotice();
-            notice_popup_opened_ = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
@@ -10736,10 +10571,9 @@ private:
         } else {
             // Missing document: show the expected path, keep the gate closed.
             ImGui::TextColored(kNoticeDangerInk, "!  %s",
-                abc::NoticeDocumentPath(diagnostics_.runtime_root,
+                abc::PathToUtf8(abc::NoticeDocumentPath(diagnostics_.runtime_root,
                     abc::kFirstRunNoticeDocument,
-                    abc::LocaleName(diagnostics_.translator->locale()))
-                    .string().c_str());
+                    abc::LocaleName(diagnostics_.translator->locale()))).c_str());
         }
         ImGui::EndChild();
         ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.0f, 0.0f, 0.0f, 0.14f));
@@ -10757,37 +10591,10 @@ private:
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, bg_hover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, bg_active);
             ImGui::PushStyleColor(ImGuiCol_Border, border);
-            ImGui::PushStyleColor(ImGuiCol_Text, kClear);
-            const bool pressed = ImGui::Button(label.c_str(), size);
+            ImGui::PushStyleColor(ImGuiCol_Text, text_color);
+            const bool pressed = ui::CentredButton(label.c_str(), size);
             ImGui::PopStyleColor(5);
             ImGui::PopStyleVar(2);
-            // Centre the visible glyphs rather than the font's ascent/descent box.
-            ImFont* const font = ImGui::GetFont();
-            const float font_size = ImGui::GetFontSize();
-            const float font_scale = font_size / font->FontSize;
-            const char* const text_end = ImGui::FindRenderedTextEnd(label.c_str());
-            ImVec2 ink_min(FLT_MAX, FLT_MAX), ink_max(-FLT_MAX, -FLT_MAX);
-            float advance = 0.0f;
-            for (const char* text = label.c_str(); text < text_end;) {
-                unsigned int codepoint{};
-                text += ImTextCharFromUtf8(&codepoint, text, text_end);
-                const ImFontGlyph* const glyph = font->FindGlyph(static_cast<ImWchar>(codepoint));
-                if (glyph->Visible) {
-                    ink_min.x = std::min(ink_min.x, advance + glyph->X0 * font_scale);
-                    ink_min.y = std::min(ink_min.y, glyph->Y0 * font_scale);
-                    ink_max.x = std::max(ink_max.x, advance + glyph->X1 * font_scale);
-                    ink_max.y = std::max(ink_max.y, glyph->Y1 * font_scale);
-                }
-                advance += glyph->AdvanceX * font_scale;
-            }
-            if (ink_min.x <= ink_max.x) {
-                const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddText(font, font_size,
-                    ImVec2((min.x + max.x - ink_min.x - ink_max.x) * 0.5f,
-                        (min.y + max.y - ink_min.y - ink_max.y) * 0.5f),
-                    ImGui::GetColorU32(text_color),
-                    label.c_str(), text_end);
-            }
             return pressed;
         };
         const auto& theme = abc::PlatformUiTheme();
@@ -10885,7 +10692,7 @@ private:
             ImGui::PopTextWrapPos();
             const std::string open_diagnostics = StableLabel(
                 abc::MessageId::PluginsOpenDiagnostics, "settings-open-diagnostics");
-            if (ImGui::Button(open_diagnostics.c_str())) {
+            if (ui::CentredButton(open_diagnostics.c_str())) {
                 Navigate(Route::Diagnostics);
                 model_.State().diagnostics_tab = DiagnosticTab::Overview;
             }
@@ -10901,7 +10708,7 @@ private:
             return;
         }
 
-        settings_validation_errors_ = abc::ValidatePlatformSettings(*settings_draft_);
+        RefreshDraftValidation();
         ImGui::BeginChild("PlatformSettingsRoute", ImVec2(0.0f, 0.0f), false,
             (ABC_UI_FLAT_CONTENT_STYLE ? ImGuiWindowFlags_NoBackground : 0) |
                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -10963,7 +10770,7 @@ private:
             ImGui::TextDisabled("%s", no_match.c_str());
             const std::string clear_search = StableLabel(
                 abc::MessageId::CommonClearSearch, "settings-clear-search");
-            if (ImGui::Button(clear_search.c_str())) settings_search_.fill('\0');
+            if (ui::CentredButton(clear_search.c_str())) settings_search_.fill('\0');
         }
         ImGui::Dummy(ImVec2(0.0f, SettingsScrollClearance()));
         ImGui::PopStyleVar();
@@ -10981,11 +10788,14 @@ private:
             !settings_draft_) {
             return;
         }
-        if (!SettingsDirty() && !settings_save_pending_ && settings_apply_error_.empty()) return;
+        if (!SettingsDirty() && !submitted_settings_ && settings_apply_error_.empty()) return;
         const auto& theme = abc::PlatformUiTheme();
         std::string status;
         ImVec4 status_ink = ThemeColor(theme.text_muted);
-        if (!settings_apply_error_.empty()) {
+        if (SettingsDraftStale() && !submitted_settings_) {
+            status = Text(abc::MessageId::SettingsDraftConflict);
+            status_ink = WarningColor();
+        } else if (!settings_apply_error_.empty()) {
             status = settings_apply_error_;
             status_ink = ErrorColor();
         } else if (!settings_validation_errors_.empty()) {
@@ -10994,7 +10804,7 @@ private:
             status = Format(abc::MessageId::SettingsValidationErrors, error_arguments);
             status_ink = ErrorColor();
         } else {
-            status = Text(settings_save_pending_
+            status = Text(submitted_settings_
                 ? abc::MessageId::SettingsSavingChanges
                 : abc::MessageId::SettingsUnsavedChanges);
         }
@@ -11039,7 +10849,7 @@ private:
 
         ImGui::SetCursorScreenPos(Offset(bar_min,
             bar_width - inset - save_width - gap - discard_width, inset));
-        ImGui::BeginDisabled(settings_save_pending_);
+        ImGui::BeginDisabled(submitted_settings_.has_value());
         const std::string discard = StableLabel(
             abc::MessageId::CommonDiscard, "settings-discard");
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_height * kTabBarRounding);
@@ -11047,16 +10857,15 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, InkColor(0.085f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, InkColor(0.14f));
         const bool discard_pressed =
-            ImGui::Button(discard.c_str(), ImVec2(discard_width, button_height));
+            ui::CentredButton(discard.c_str(), ImVec2(discard_width, button_height));
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
         if (discard_pressed) DiscardSettingsDraft();
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, gap);
-        const bool stale = settings_base_revision_ != settings_snapshot_.revision;
         ImGui::BeginDisabled(
-            settings_save_pending_ || !settings_validation_errors_.empty() || stale);
-        const std::string save = StableLabel(settings_save_pending_
+            submitted_settings_ || !settings_validation_errors_.empty() || SettingsDraftStale());
+        const std::string save = StableLabel(submitted_settings_
                 ? abc::MessageId::CommonSaving
                 : abc::MessageId::CommonSave,
             "settings-save");
@@ -11068,9 +10877,14 @@ private:
     }
 
     void UpdateStatusToast() {
-        if (status_.empty() || status_ == last_toast_status_) return;
-        last_toast_status_ = status_;
-        toast_status_ = status_;
+        if (status_.empty()) return;
+        // Coalesce duplicate notifications only while that toast is visible.
+        if (status_ == toast_status_ && status_failure_ == toast_failure_ &&
+            ImGui::GetTime() < toast_expires_at_) {
+            status_.clear();
+            return;
+        }
+        toast_status_ = std::exchange(status_, {});
         toast_failure_ = status_failure_;
         toast_expires_at_ = ImGui::GetTime() + 3.2;
     }
@@ -11196,21 +11010,39 @@ private:
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             ImGui::GetWindowContentRegionMax().x - close_size.x - ImGui::GetStyle().FramePadding.x * 2.0f));
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        if (ImGui::Button(close.c_str())) {
+        if (ui::CentredButton(close.c_str())) {
             operation_details_open_ = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
 
+    // ImGuiListClipper extrapolates the first row's height to the entire table.
+    // Multiline names require actual layout for each row.
+    static void DrawDiagnosticRows(const auto& rows, bool multiline, const auto& draw) {
+        if (multiline) {
+            for (const auto& row : rows) draw(row);
+            return;
+        }
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(rows.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                draw(rows[static_cast<std::size_t>(i)]);
+            }
+        }
+    }
+
     void DrawServices() {
         ImGui::TextUnformatted(Text(abc::MessageId::DeveloperServiceGraph));
-        if (!diagnostics_.service_graph) {
+        if (!service_graph_available_) {
             ImGui::TextDisabled("%s",
                 Text(abc::MessageId::DeveloperServiceProviderUnavailable));
             return;
         }
-        const auto graph = diagnostics_.service_graph();
+        // Use the same refresh as the diagnostics summary, even when a service
+        // is starting or stopping during this frame.
+        const auto& graph = service_graph_snapshot_;
         const std::array<std::string, 4> summary_values{
             graph.built ? "1" : "0",
             graph.blocking_startup_complete ? "1" : "0",
@@ -11230,7 +11062,7 @@ private:
             ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperServiceStartThread));
             ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperServiceStopThread));
             ImGui::TableHeadersRow();
-            for (const auto& service : graph.services) {
+            DrawDiagnosticRows(graph.services, service_rows_multiline_, [&](const auto& service) {
                 ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(service.id.c_str());
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(ServiceStateName(service.state));
                 ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<unsigned>(service.affinity));
@@ -11238,93 +11070,86 @@ private:
                 ImGui::TableNextColumn(); ImGui::Text("%.3f", service.startup_duration.count() / 1000.0);
                 ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(service.start_thread_id));
                 ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(service.stop_thread_id));
-            }
+            });
             ImGui::EndTable();
         }
     }
 
     void DrawHooks() {
         ImGui::TextUnformatted(Text(abc::MessageId::DeveloperHooksTitle));
-        const auto hooks = diagnostics_.hooks ? diagnostics_.hooks() : std::vector<abc::HookRecordView>{};
-        if (hooks.empty()) {
+        // The provider copies the entire table under its own lock. Refresh at
+        // the diagnostics snapshot cadence, only while this panel is visible.
+        if (diagnostics_.hooks && hook_snapshot_revision_ != revision_) {
+            try {
+                hook_snapshot_ = diagnostics_.hooks();
+                hook_rows_multiline_ = std::ranges::any_of(hook_snapshot_, [](const auto& row) {
+                    return row.owner.find('\n') != std::string::npos || row.label.find('\n') != std::string::npos ||
+                        row.backend_name.find('\n') != std::string::npos;
+                });
+                hook_snapshot_available_ = true;
+            } catch (...) {
+                hook_snapshot_.clear();
+                hook_snapshot_available_ = false;
+            }
+            hook_snapshot_revision_ = revision_;
+        }
+        if (!hook_snapshot_available_) {
+            ImGui::TextDisabled("%s", Text(abc::MessageId::CommonUnavailable));
+            return;
+        }
+        if (hook_snapshot_.empty()) {
             ImGui::TextDisabled("%s", Text(abc::MessageId::DeveloperHooksNone));
             return;
         }
+        constexpr abc::MessageId columns[]{
+            abc::MessageId::CommonOwner, abc::MessageId::CommonLabel,
+            abc::MessageId::CommonGeneration, abc::MessageId::CommonTarget,
 #if ABC_UI_FLAT_CONTENT_STYLE
-        if (ImGui::BeginTable("DeveloperHooks", 9,
-                ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY)) {
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonOwner));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonLabel));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonGeneration));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonTarget));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksChain));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksPriority));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksBackend));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksInFlight));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonState));
-            ImGui::TableHeadersRow();
-            for (const auto& hook : hooks) {
-                ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.owner.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.label.c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.generation));
-                ImGui::TableNextColumn(); ImGui::Text("0x%llX", reinterpret_cast<unsigned long long>(hook.target));
-                ImGui::TableNextColumn();
-                if (hook.chain_index == UINT32_MAX) ImGui::Text("-/%u", hook.chain_length);
-                else ImGui::Text("%u/%u", hook.chain_index + 1, hook.chain_length);
-                ImGui::TableNextColumn(); ImGui::Text("%d", hook.priority);
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.backend_name.c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.in_flight));
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(Text(hook.enabled
-                    ? abc::MessageId::CommonEnabled
-                    : abc::MessageId::CommonDisabled));
-            }
-            ImGui::EndTable();
-        }
-
+            abc::MessageId::DeveloperHooksChain, abc::MessageId::DeveloperHooksPriority,
+            abc::MessageId::DeveloperHooksBackend, abc::MessageId::DeveloperHooksInFlight,
+            abc::MessageId::CommonState
 #else
-
+            abc::MessageId::CommonState,
 #if ABC_UI_HOOK_HAS_KIND_COLUMN
-        constexpr int columns = 10;
-#else
-        constexpr int columns = 9;
+            abc::MessageId::DeveloperHooksKind,
 #endif
-        if (ImGui::BeginTable("DeveloperHooks", columns,
-                ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonOwner));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonLabel));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonGeneration));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonTarget));
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonState));
+            abc::MessageId::DeveloperHooksBackend, abc::MessageId::DeveloperHooksPriority,
+            abc::MessageId::DeveloperHooksChain, abc::MessageId::DeveloperHooksInFlight
+#endif
+        };
+        constexpr auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+            (ABC_UI_FLAT_CONTENT_STYLE ? ImGuiTableFlags_Borders : ImGuiTableFlags_BordersInnerH);
+        if (!ImGui::BeginTable("DeveloperHooks", static_cast<int>(std::size(columns)), flags)) return;
+        for (const auto column : columns) ImGui::TableSetupColumn(Text(column));
+        ImGui::TableHeadersRow();
+        DrawDiagnosticRows(hook_snapshot_, hook_rows_multiline_, [&](const auto& hook) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.owner.c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.label.c_str());
+            ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.generation));
+            ImGui::TableNextColumn(); ImGui::Text("0x%llX", reinterpret_cast<unsigned long long>(hook.target));
+            const auto* state = Text(hook.enabled ? abc::MessageId::CommonEnabled : abc::MessageId::CommonDisabled);
+#if !ABC_UI_FLAT_CONTENT_STYLE
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(state);
 #if ABC_UI_HOOK_HAS_KIND_COLUMN
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksKind));
+            ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<unsigned>(hook.kind));
 #endif
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksBackend));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksPriority));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksChain));
-            ImGui::TableSetupColumn(Text(abc::MessageId::DeveloperHooksInFlight));
-            ImGui::TableHeadersRow();
-            for (const auto& hook : hooks) {
-                ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.owner.c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.label.c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.generation));
-                ImGui::TableNextColumn(); ImGui::Text("0x%llX", reinterpret_cast<unsigned long long>(hook.target));
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(Text(hook.enabled
-                    ? abc::MessageId::CommonEnabled
-                    : abc::MessageId::CommonDisabled));
-#if ABC_UI_HOOK_HAS_KIND_COLUMN
-                ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<unsigned>(hook.kind));
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.backend_name.c_str());
+            ImGui::TableNextColumn(); ImGui::Text("%d", hook.priority);
 #endif
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.backend_name.c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%d", hook.priority);
-                ImGui::TableNextColumn();
-                if (hook.chain_index == UINT32_MAX) ImGui::Text("-/%u", hook.chain_length);
-                else ImGui::Text("%u/%u", hook.chain_index + 1, hook.chain_length);
-                ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.in_flight));
-            }
-            ImGui::EndTable();
-        }
-
+            ImGui::TableNextColumn();
+            if (hook.chain_index == UINT32_MAX) ImGui::Text("-/%u", hook.chain_length);
+            else ImGui::Text("%u/%u", hook.chain_index + 1, hook.chain_length);
+#if ABC_UI_FLAT_CONTENT_STYLE
+            ImGui::TableNextColumn(); ImGui::Text("%d", hook.priority);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(hook.backend_name.c_str());
 #endif
+            ImGui::TableNextColumn(); ImGui::Text("%llu", static_cast<unsigned long long>(hook.in_flight));
+#if ABC_UI_FLAT_CONTENT_STYLE
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(state);
+#endif
+        });
+        ImGui::EndTable();
     }
 
     void DrawMemory() {
@@ -11344,7 +11169,7 @@ private:
         ImGui::SameLine();
         const std::string read = StableLabel(
             abc::MessageId::CommonRead, "memory-read");
-        if (ImGui::Button(read.c_str())) read_requested_ = true;
+        if (ui::CentredButton(read.c_str())) read_requested_ = true;
         ImGui::SameLine();
         ImGui::TextDisabled("%s", memory_status_.c_str());
         ImGui::BeginChild("MemoryHex", ImVec2(0, 220), ImGuiChildFlags_Borders);
@@ -11382,7 +11207,7 @@ private:
         ImGui::SameLine();
         const std::string apply = StableLabel(
             abc::MessageId::CommonApply, "memory-apply");
-        if (ImGui::Button(apply.c_str())) RequestMemoryWrite();
+        if (ui::CentredButton(apply.c_str())) RequestMemoryWrite();
     }
 
     void SetDeveloperMode(const bool enabled) noexcept {
@@ -11407,16 +11232,12 @@ private:
         return false;
     }
 
-    void NavigateExtensionPage(const std::string& id) {
-        pending_extension_page_ = id;
-        Navigate(Route::Plugins);
-    }
-
-    void Navigate(Route route) {
-        if (route != Route::Plugins) pending_extension_page_.reset();
+    void Navigate(Route route, std::string extension_page = {}) {
         if (model_.State().route == Route::Settings && route != Route::Settings &&
             SettingsDirty()) {
-            settings_pending_route_ = route;
+            // The page belongs to this particular request. A failed or
+            // superseded save must not redirect a later click on Plugins.
+            settings_pending_route_ = NavigationTarget{route, std::move(extension_page)};
             settings_leave_popup_requested_ = true;
             return;
         }
@@ -11430,13 +11251,11 @@ private:
             }
         }
         model_.State().route = route;
-#if ABC_UI_PHYSICAL_HOTKEY_EDGES
         if (route != Route::Settings) settings_hotkey_capture_ = false;
-#endif
-        model_.State().extension_page_id = route == Route::Plugins && pending_extension_page_
-            ? std::exchange(pending_extension_page_, std::nullopt).value() : std::string{};
+        model_.State().extension_page_id = std::move(extension_page);
         if (diagnostics_.settings_record_route && model_.State().extension_page_id.empty()) {
             settings_route_to_record_ = std::string(abc::ToString(route));
+            ++settings_route_revision_;
         }
         if (route != Route::Plugins) compact_plugin_detail_pending_id_.clear();
         status_.clear();
@@ -11452,8 +11271,44 @@ private:
         model_.State().route = Route::Diagnostics;
         model_.State().diagnostics_tab = DiagnosticTab::Logs;
         model_.State().diagnostics_plugin_id = std::string(plugin_id);
+        model_.State().diagnostics_log_filter.clear();
+        SyncInputBuffers();
         status_ = Text(abc::MessageId::OperationLogsFiltered);
         status_failure_ = false;
+    }
+
+    static PluginGenerations AffectedGenerations(
+        const abc::PlatformUiSnapshot& snapshot, const std::vector<abc::AffectedPlugin>& affected) {
+        PluginGenerations generations;
+        for (const auto& item : affected) {
+            const auto* plugin = snapshot.FindPlugin(item.id);
+            generations.emplace(item.id, plugin == nullptr ? 0 : plugin->generation);
+        }
+        return generations;
+    }
+
+    bool SameOperationTargets(const Intent& intent, const PluginGenerations& expected) const {
+        const auto matches = [&](const abc::PlatformUiSnapshot& snapshot) {
+            const auto plan = abc::PreflightPluginMutation(snapshot, intent);
+            return plan.Allowed() && (!plan.RequiresConfirmation() || intent.confirmed) &&
+                AffectedGenerations(snapshot, plan.affected) == expected;
+        };
+
+        // Another lifecycle operation or a catalog update can finish before
+        // the next frame. Check the latest published targets without advancing
+        // the UI revision or cancelling independent requests.
+        const auto catalog = CatalogSnapshot();
+        if (plugins_.PluginsGeneration() != last_snapshot_plugins_gen_ ||
+            catalog != last_snapshot_catalog_) {
+            auto plugins = plugins_.PluginsSummary();
+            if (catalog && catalog->catalog && catalog->dependencies) {
+                return matches(abc::BuildPlatformUiSnapshot(
+                    0, std::move(plugins), *catalog->catalog, *catalog->dependencies, {}, {}, {}));
+            }
+            return matches(abc::BuildPlatformUiSnapshot(0, std::move(plugins)));
+        }
+        const auto& snapshot = model_.Snapshot();
+        return snapshot.revision == intent.expected_revision || matches(snapshot);
     }
 
     void SubmitIntent(Intent intent, bool confirmed_submission = false) {
@@ -11463,12 +11318,25 @@ private:
                 submission.preflight && !confirmed_submission) {
                 confirmation_intent_ = std::move(intent);
                 confirmation_plan_ = *submission.preflight;
+                confirmation_generations_ = AffectedGenerations(model_.Snapshot(), confirmation_plan_.affected);
                 confirmation_popup_requested_ = true;
                 return;
             }
             status_ = submission.reason.empty()
                 ? std::string(abc::ToString(submission.code)) : submission.reason;
             status_failure_ = true;
+            // A catalog refresh can reject the reload before it reaches the
+            // lifecycle queue. Keep the same diagnostic as a backend refusal.
+            if (submission.code == abc::PlatformUiResultCode::PreflightBlocked &&
+                intent.kind == abc::PlatformUiIntentKind::ReloadPlugin && submission.preflight) {
+                const auto* plugin = model_.Snapshot().FindPlugin(intent.subject_id);
+                const auto reason = plugin ? OperationReasonForState(plugin->UiState())
+                                           : abc::PluginOperationReason::NotFound;
+                QueuedIntent rejected{std::move(intent), submission.operation_id, submission.preflight->affected};
+                rejected.generations = AffectedGenerations(model_.Snapshot(), rejected.affected);
+                ApplyIntentFailure(rejected, IntentExecutionState::Pending, submission.code,
+                    reason, status_, true);
+            }
             return;
         }
         status_ = Text(abc::MessageId::OperationSubmitted);
@@ -11480,11 +11348,7 @@ private:
         if (queued.affected.empty() && !queued.intent.subject_id.empty()) {
             queued.affected.push_back({queued.intent.subject_id, true, "requested object"});
         }
-        for (const auto& affected : queued.affected) {
-            const auto* plugin = model_.Snapshot().FindPlugin(affected.id);
-            queued.generations.emplace(
-                affected.id, plugin == nullptr ? 0 : plugin->generation);
-        }
+        queued.generations = AffectedGenerations(model_.Snapshot(), queued.affected);
         queued.execution_state = std::make_shared<std::atomic<IntentExecutionState>>(
             IntentExecutionState::Pending);
         queued_intents_.push_back(std::move(queued));
@@ -11493,6 +11357,7 @@ private:
     void DismissConfirmation(const char* status) {
         confirmation_intent_.reset();
         confirmation_plan_ = {};
+        confirmation_generations_.clear();
         confirmation_popup_requested_ = false;
         if (status != nullptr) {
             status_ = status;
@@ -11609,17 +11474,20 @@ private:
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             ImGui::GetWindowContentRegionMax().x - footer_width));
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        const bool cancel = ImGui::Button(cancel_label.c_str(), ImVec2(cancel_width, 0.0f));
+        const bool cancel = ui::CentredButton(cancel_label.c_str(), ImVec2(cancel_width, 0.0f));
         ImGui::SameLine();
         const bool confirm = PrimaryButton(
             action_button_label.c_str(), ImVec2(action_width, 0.0f));
         if (confirm) {
             Intent intent = std::move(*confirmation_intent_);
-            intent.expected_revision = model_.Snapshot().revision;
             intent.confirmed = true;
-            DismissConfirmation(nullptr);
+            const bool valid = SameOperationTargets(intent, confirmation_generations_);
+            DismissConfirmation(valid ? nullptr : Text(abc::MessageId::OperationCancelled));
             ImGui::CloseCurrentPopup();
-            SubmitIntent(std::move(intent), true);
+            if (valid) {
+                intent.expected_revision = model_.Snapshot().revision;
+                SubmitIntent(std::move(intent), true);
+            }
         }
         if (cancel) {
             DismissConfirmation(Text(abc::MessageId::OperationCancelled));
@@ -11666,7 +11534,7 @@ private:
         const std::string uninstall = StableLabel(
             abc::MessageId::CommonUninstall, "repository-uninstall-confirm");
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        if (ImGui::Button(cancel.c_str())) {
+        if (ui::CentredButton(cancel.c_str())) {
             repository_uninstall_plugin_id_.clear();
             repository_uninstall_plugin_name_.clear();
             ImGui::CloseCurrentPopup();
@@ -11728,14 +11596,14 @@ private:
         ImGui::TextDisabled("%s", Text(abc::MessageId::DeveloperMemoryIrrecoverable));
         const std::string confirm_write = StableLabel(
             abc::MessageId::DeveloperMemoryConfirmWrite, "memory-confirm-write");
-        if (ImGui::Button(confirm_write.c_str())) {
+        if (ui::CentredButton(confirm_write.c_str())) {
             memory_write_requested_ = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         const std::string cancel_write = StableLabel(
             abc::MessageId::DeveloperMemoryCancelWrite, "memory-cancel-write");
-        if (ImGui::Button(cancel_write.c_str())) {
+        if (ui::CentredButton(cancel_write.c_str())) {
             pending_memory_write_.reset();
             memory_status_ = Text(abc::MessageId::DeveloperMemoryWriteCancelled);
             ImGui::CloseCurrentPopup();
@@ -11853,8 +11721,9 @@ private:
 
     void FlushSettingsActions() {
         std::optional<abc::PlatformSettingsApplyRequest> apply;
-        std::optional<abc::PluginRepositoryConfig> repository_configure;
+        std::optional<RepositoryConfigureRequest> repository_configure;
         std::optional<std::string> route;
+        std::uint64_t route_revision{};
         std::optional<std::string> external_url;
         std::optional<std::uint32_t> notice_scroll_version;
         std::optional<std::uint32_t> notice_version;
@@ -11863,95 +11732,106 @@ private:
             apply.swap(pending_settings_apply_);
             repository_configure.swap(pending_repository_configure_);
             route.swap(settings_route_to_record_);
+            route_revision = settings_route_revision_;
             external_url.swap(pending_external_url_);
             notice_scroll_version.swap(notice_scroll_version_to_record_);
             notice_version.swap(notice_accept_pending_);
         }
         if (!external_url) external_url = abc::ConsumeHostUiExternalUrlRequest();
+        if (!apply && !repository_configure && !route && !external_url &&
+            !notice_scroll_version && !notice_version) return;
         const auto submit = diagnostics_.lifecycle_post
             ? diagnostics_.lifecycle_post
             : diagnostics_.lifecycle_invoke;
+        // A dispatcher can drop an accepted callback, or time out after the
+        // callback started. Only one of the callback and cancellation may
+        // complete a save. The default result leaves the draft retryable.
+        const auto submit_action = [this, &submit](auto operation, auto cancel) {
+            const auto invocation = BeginInvocation();
+            if (!invocation) return cancel(ERROR_CANCELLED);
+            invocation->on_abandon = [cancel] { cancel(ERROR_NOT_READY); };
+            auto run = [invocation, operation = std::move(operation)]() mutable {
+                if (invocation->TryClaim()) operation();
+            };
+            if (!submit) return run();
+            std::uint32_t status = ERROR_UNHANDLED_EXCEPTION;
+            try {
+                status = submit(std::move(run));
+            } catch (...) {
+                // A throwing queue may already own the callback.
+            }
+            if (status != ERROR_SUCCESS && invocation->TryClaim()) cancel(status);
+        };
+        const auto submit_save = [&submit_action](const auto& mailbox, auto operation) {
+            submit_action(std::move(operation), [mailbox](std::uint32_t) {
+                std::scoped_lock lock(mailbox->mutex);
+                mailbox->result.emplace();
+            });
+        };
         if (apply) {
             const auto mailbox = settings_apply_mailbox_;
             const auto provider = diagnostics_.settings_apply;
-            const auto operation = [mailbox, provider, request = *apply] {
+            submit_save(mailbox, [mailbox, provider, request = std::move(*apply)] {
                 abc::PlatformSettingsApplyResult result;
-                if (provider) {
-                    result = provider(request);
-                } else {
+                try {
+                    if (provider) result = provider(request);
+                } catch (...) {
+                    // A failed provider must complete the request so the draft remains retryable.
                     result.code = abc::PlatformSettingsApplyCode::ProviderUnavailable;
-                    result.message = "settings apply provider is unavailable";
                 }
                 std::scoped_lock lock(mailbox->mutex);
                 mailbox->result = std::move(result);
-            };
-            std::uint32_t error = ERROR_SUCCESS;
-            if (submit) error = submit(operation);
-            else operation();
-            if (error != ERROR_SUCCESS) {
-                abc::PlatformSettingsApplyResult result;
-                result.code = abc::PlatformSettingsApplyCode::ProviderUnavailable;
-                result.message = "lifecycle dispatcher rejected settings save: " +
-                    std::to_string(error);
-                std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = std::move(result);
-            }
+            });
         }
         if (repository_configure) {
             const auto mailbox = repository_configure_mailbox_;
             const auto provider = diagnostics_.repository_configure;
-            const auto operation = [mailbox, provider, config = *repository_configure] {
-                abc::RepositoryOperationSubmission submission;
-                if (provider) {
-                    submission = provider(config);
-                } else {
-                    submission.message = "repository configuration provider is unavailable";
+            const auto current = diagnostics_.repository_config;
+            submit_save(mailbox, [mailbox, provider, current, request = std::move(*repository_configure)]() mutable {
+                RepositoryConfigureResult result;
+                try {
+                    // Compare on the lifecycle queue, after any earlier channel edits have committed.
+                    result.config = current();
+                    result.conflict = result.config != request.baseline;
+                    if (!result.conflict && provider) {
+                        result.submission = provider(request.config);
+                        result.config = std::move(request.config);
+                    }
+                } catch (...) {
+                    result.submission.accepted = false;
                 }
                 std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = RepositoryConfigureResult{config, std::move(submission)};
-            };
-            std::uint32_t error = ERROR_SUCCESS;
-            if (submit) error = submit(operation);
-            else operation();
-            if (error != ERROR_SUCCESS) {
-                abc::RepositoryOperationSubmission submission;
-                submission.message = "lifecycle dispatcher rejected repository configuration: " +
-                    std::to_string(error);
-                std::scoped_lock lock(mailbox->mutex);
-                mailbox->result = RepositoryConfigureResult{
-                    *repository_configure, std::move(submission)};
-            }
+                mailbox->result = std::move(result);
+            });
         }
-        if (notice_version && diagnostics_.settings_record_notice) {
-            const auto provider = diagnostics_.settings_record_notice;
-            const auto operation = [provider, version = *notice_version] {
-                static_cast<void>(provider(version));
-            };
-            if (submit) static_cast<void>(submit(operation));
-            else operation();
-        }
-        if (notice_scroll_version && diagnostics_.settings_record_notice_scroll) {
-            const auto provider = diagnostics_.settings_record_notice_scroll;
-            const auto operation = [provider, version = *notice_scroll_version] {
-                static_cast<void>(provider(version));
-            };
-            if (submit) static_cast<void>(submit(operation));
-            else operation();
-        }
-        if (route && diagnostics_.settings_record_route) {
-            const auto provider = diagnostics_.settings_record_route;
-            const auto operation = [provider, route = *route] {
-                static_cast<void>(provider(route));
-            };
-            if (submit) static_cast<void>(submit(operation));
-            else operation();
-        }
+        // Only the most recent navigation may be persisted or retried. A notice
+        // has a single completion per session. Never hold the UI lock across I/O.
+        const auto record = [this, &submit_action](const auto& provider, const auto& value,
+                                                  auto& pending, std::uint64_t revision = 0) {
+            if (!value || !provider) return;
+            submit_action([this, provider, saved = *value, revision] {
+                if (revision) {
+                    std::scoped_lock lock(operation_mutex_);
+                    if (settings_route_revision_ != revision) return;
+                }
+                try {
+                    static_cast<void>(provider(saved));
+                } catch (...) {
+                    // A storage failure must not unwind the UI or lifecycle worker.
+                }
+            }, [this, &pending, value, revision](std::uint32_t status) {
+                if (status != ERROR_NOT_READY && status != ERROR_BUSY) return;
+                std::scoped_lock lock(operation_mutex_);
+                if (!pending && (!revision || settings_route_revision_ == revision)) pending = value;
+            });
+        };
+        record(diagnostics_.settings_record_notice, notice_version, notice_accept_pending_);
+        record(diagnostics_.settings_record_notice_scroll, notice_scroll_version, notice_scroll_version_to_record_);
+        record(diagnostics_.settings_record_route, route, settings_route_to_record_, route_revision);
         if (external_url) {
-            const auto operation = [url = std::move(*external_url)] {
+            submit_action([url = std::move(*external_url)] {
                 static_cast<void>(OpenExternalUrl(url));
-            };
-            if (submit) static_cast<void>(submit(operation));
-            else operation();
+            }, [](std::uint32_t) {});
         }
     }
 
@@ -12032,12 +11912,9 @@ private:
                     throw;
                 }
                 operation_lock.lock();
-#if ABC_UI_SNAPSHOT_EAGER_PENDING_OPERATIONS
                 last_snapshot_refresh_ms_ = 0;
-#endif
             };
-            const auto observed_revision = model_.Snapshot().revision;
-            if (intent.expected_revision != observed_revision) {
+            if (!SameOperationTargets(intent, queued.generations)) {
                 ApplyIntentFailure(
                     queued, IntentExecutionState::Running,
                     abc::PlatformUiResultCode::RevisionConflict,
@@ -12052,6 +11929,12 @@ private:
                 if (batch.generations.empty()) {
                     for (const auto& plugin : model_.Snapshot().installed_plugins) {
                         batch.generations.emplace(plugin.id, plugin.generation);
+                    }
+                }
+                for (const auto& plugin : model_.Snapshot().installed_plugins) {
+                    if (plugin.has_runtime_view && !plugin.has_catalog_entry &&
+                        !plugin.package_directory.empty() && batch.generations.contains(plugin.id)) {
+                        batch.retired_packages.emplace(plugin.id, plugin.package_directory);
                     }
                 }
                 // ReloadAll is synchronous at the PluginManager boundary, but
@@ -12109,7 +11992,9 @@ private:
             result.message = succeeded
                 ? "backend accepted operation" : "backend rejected operation";
 
-            const auto after = plugins_.Plugins();
+            // Operation outcomes depend only on runtime state. A diagnostics
+            // provider failure cannot undo a completed visibility or reload request.
+            const auto after = plugins_.PluginsSummary();
             auto affected = queued.affected;
             if (affected.empty() && !intent.subject_id.empty()) {
                 affected.push_back({intent.subject_id, true, "requested object"});
@@ -12180,7 +12065,7 @@ private:
                         } else if (state_reason != abc::PluginOperationReason::None) {
                             mark_failure_or_skip(state_reason,
                                 "plugin was not reloadable in the resulting snapshot", false);
-                        } else if (before != 0 && generation != before) {
+                        } else if (generation != 0 && generation != before) {
                             mark_success("new generation published");
                         } else {
                             mark_failure_or_skip(
@@ -12266,13 +12151,7 @@ private:
         }
     }
 
-    void ResolveAwaitingBatch(
-#if ABC_UI_MODEL_OWNS_CONTROL_REVISION
-        const
-#endif
-        abc::PlatformUiSnapshot& next_snapshot) {
-#if ABC_UI_MODEL_OWNS_CONTROL_REVISION
-
+    void ResolveAwaitingBatch(const abc::PlatformUiSnapshot& next_snapshot) {
         if (awaiting_batches_.empty()) return;
         for (auto iterator = awaiting_batches_.begin(); iterator != awaiting_batches_.end();) {
             std::map<std::string, AwaitingBatch::Observation, std::less<>> observations;
@@ -12322,6 +12201,21 @@ private:
             for (const auto& [id, before_generation] : iterator->generations) {
                 const auto* after = next_snapshot.FindPlugin(id);
                 if (after == nullptr) {
+                    const auto old = iterator->retired_packages.find(id);
+                    if (old != iterator->retired_packages.end() &&
+                        std::ranges::any_of(next_snapshot.installed_plugins, [&](const auto& replacement) {
+                            return replacement.has_runtime_view && replacement.has_catalog_entry &&
+                                iterator->generations.contains(replacement.id) &&
+                                replacement.package_directory == old->second &&
+                                !replacement.restored_after_failed_reload &&
+                                (IsHealthyPluginState(replacement.UiState()) ||
+                                 replacement.UiState() == abc::PlatformUiPluginState::Disabled);
+                        })) {
+                        result.plugins.push_back({id, abc::PluginOperationOutcome::Succeeded,
+                            abc::PluginOperationReason::None, "previous package identity retired",
+                            before_generation, 0, false});
+                        continue;
+                    }
                     const auto reason = before_generation == 0
                         ? abc::PluginOperationReason::NotFound
                         : abc::PluginOperationReason::BackendFailure;
@@ -12330,11 +12224,23 @@ private:
                             ? abc::PluginOperationOutcome::Skipped
                             : abc::PluginOperationOutcome::Failed,
                         reason, "plugin was not present after reload", before_generation, 0, true});
+                } else if (after->restored_after_failed_reload && after->generation != before_generation) {
+                    result.plugins.push_back({id, abc::PluginOperationOutcome::Failed,
+                        abc::PluginOperationReason::BackendFailure,
+                        "reload failed, previous package restored", before_generation, after->generation, true});
+                } else if (after->has_runtime_view && after->UiState() == abc::PlatformUiPluginState::Disabled &&
+                           before_generation == 0) {
+                    result.plugins.push_back({id, abc::PluginOperationOutcome::Succeeded,
+                        abc::PluginOperationReason::None, "disabled plugin package refreshed",
+                        before_generation, after->generation, false});
                 } else if (after->UiState() != abc::PlatformUiPluginState::Active &&
                            after->UiState() != abc::PlatformUiPluginState::Loaded) {
                     const auto reason = OperationReasonForState(after->UiState());
-                    result.plugins.push_back({id, abc::PluginOperationOutcome::Skipped,
-                        reason, "plugin was not reloadable in the resulting snapshot",
+                    const bool failed = before_generation != 0 || after->HasIssue();
+                    result.plugins.push_back({id, failed ? abc::PluginOperationOutcome::Failed
+                                                        : abc::PluginOperationOutcome::Skipped,
+                        reason, after->status_reason.empty() ? "plugin was not reloadable in the resulting snapshot"
+                                                             : after->status_reason,
                         before_generation, after->generation, reason ==
                             abc::PluginOperationReason::BackendFailure});
                 } else if (after->generation != before_generation) {
@@ -12358,106 +12264,13 @@ private:
                 continue;
             }
             abc::FinalizeOperation(result);
+            status_failure_ = result.state == abc::PlatformUiOperationState::Failed ||
+                result.state == abc::PlatformUiOperationState::PartiallyFailed;
+            status_ = Text(status_failure_ ? abc::MessageId::OperationFailedDiagnostics
+                                          : abc::MessageId::OperationReloadAllPublished);
             model_.ApplyOperationResult(std::move(result));
-            status_ = Text(abc::MessageId::OperationReloadAllPublished);
-            status_failure_ = false;
             iterator = awaiting_batches_.erase(iterator);
         }
-
-#else
-
-        if (awaiting_batches_.empty()) return;
-        for (auto iterator = awaiting_batches_.begin(); iterator != awaiting_batches_.end();) {
-            std::map<std::string, AwaitingBatch::Observation, std::less<>> observations;
-            bool explicit_outcome = true;
-            for (const auto& [id, before_generation] : iterator->generations) {
-                const auto* after = next_snapshot.FindPlugin(id);
-                AwaitingBatch::Observation observation;
-                observation.present = after != nullptr;
-                observation.generation = after == nullptr ? 0 : after->generation;
-                observation.state = after == nullptr
-                    ? abc::PlatformUiPluginState::Unknown : after->UiState();
-                observation.enabled = after != nullptr && after->enabled;
-                observations.emplace(id, observation);
-                if (after == nullptr ||
-                    ((observation.state == abc::PlatformUiPluginState::Active ||
-                      observation.state == abc::PlatformUiPluginState::Loaded) &&
-                     observation.generation == before_generation) ||
-                    observation.state == abc::PlatformUiPluginState::Stopping ||
-                    observation.state == abc::PlatformUiPluginState::Unknown) {
-                    explicit_outcome = false;
-                }
-            }
-            const bool stable = iterator->observed_once &&
-                observations == iterator->last_observations;
-            const bool timed_out = iterator->deadline != std::chrono::steady_clock::time_point{} &&
-                std::chrono::steady_clock::now() >= iterator->deadline;
-            iterator->last_observations = observations;
-            iterator->observed_once = true;
-            if (!explicit_outcome && !stable && !timed_out) {
-                status_ = Text(abc::MessageId::OperationReloadAllAwaiting);
-                status_failure_ = false;
-                ++iterator;
-                continue;
-            }
-
-            abc::PlatformUiOperationResult result;
-            result.operation_id = iterator->queued.operation_id;
-            result.intent_id = iterator->queued.intent.intent_id;
-            result.expected_revision = iterator->queued.intent.expected_revision;
-            result.observed_revision = next_snapshot.revision;
-            result.state = abc::PlatformUiOperationState::Running;
-            result.code = abc::PlatformUiResultCode::Accepted;
-            result.mutation = Mutation::ReloadAll;
-            result.message = timed_out
-                ? "Reload all snapshot did not stabilize before the deadline"
-                : "Reload all snapshot is complete";
-            for (const auto& [id, before_generation] : iterator->generations) {
-                const auto* after = next_snapshot.FindPlugin(id);
-                if (after == nullptr) {
-                    const auto reason = before_generation == 0
-                        ? abc::PluginOperationReason::NotFound
-                        : abc::PluginOperationReason::BackendFailure;
-                    result.plugins.push_back({id,
-                        before_generation == 0
-                            ? abc::PluginOperationOutcome::Skipped
-                            : abc::PluginOperationOutcome::Failed,
-                        reason, "plugin was not present after reload", before_generation, 0, true});
-                } else if (after->UiState() != abc::PlatformUiPluginState::Active &&
-                           after->UiState() != abc::PlatformUiPluginState::Loaded) {
-                    const auto reason = OperationReasonForState(after->UiState());
-                    result.plugins.push_back({id, abc::PluginOperationOutcome::Skipped,
-                        reason, "plugin was not reloadable in the resulting snapshot",
-                        before_generation, after->generation, reason ==
-                            abc::PluginOperationReason::BackendFailure});
-                } else if (after->generation != before_generation) {
-                    result.plugins.push_back({id, abc::PluginOperationOutcome::Succeeded,
-                        abc::PluginOperationReason::None, "new generation published",
-                        before_generation, after->generation, false});
-                } else {
-                    result.plugins.push_back({id, abc::PluginOperationOutcome::Failed,
-                        abc::PluginOperationReason::BackendFailure,
-                        "ReloadAll did not publish a per-plugin result", before_generation,
-                        after->generation, true});
-                }
-            }
-            if (result.plugins.empty()) {
-                result.plugins.push_back({{}, abc::PluginOperationOutcome::Skipped,
-                    abc::PluginOperationReason::NotFound,
-                    "no installed plugins were available for reload", 0, 0, false});
-            }
-            if (!TrySettleIntent(iterator->queued, IntentExecutionState::Running)) {
-                iterator = awaiting_batches_.erase(iterator);
-                continue;
-            }
-            abc::FinalizeOperation(result);
-            next_snapshot.operation_results.push_back(std::move(result));
-            status_ = Text(abc::MessageId::OperationReloadAllPublished);
-            status_failure_ = false;
-            iterator = awaiting_batches_.erase(iterator);
-        }
-
-#endif
     }
 
     void FlushDeferredMemory() {
@@ -12508,6 +12321,7 @@ private:
     std::shared_ptr<PluginManager> plugin_owner_;
     std::shared_ptr<abc::PluginScope> management_window_scope_;
     abc::UiResourceHandle management_window_;
+    std::string management_window_title_;
     abc::UiResourceHandle logo_texture_;
     std::shared_ptr<ThemeLayoutCache> theme_layout_published_;
     std::shared_ptr<ThemeLayoutState> theme_layout_applied_;
@@ -12518,21 +12332,19 @@ private:
     // because the render thread must never touch a file. The worker writes it and
     // publishes what happened so the page can report the outcome.
     std::mutex theme_layout_write_mutex_;
-    std::shared_ptr<std::string> theme_layout_write_result_;
-    // The picked file travels from the UI thread to the worker through this
-    // slot, and the outcome travels back the same way.
+    // No feedback after a control save or cancellation. An empty string
+    // acknowledges a new picture. Otherwise retain the last error message.
+    std::shared_ptr<const std::string> theme_layout_write_result_;
+    std::uint64_t theme_controls_revision_{};
     // Set by the settings page, materialized by the worker: -1 means no request.
     int theme_background_mode_request_{-1};
-    std::shared_ptr<ThemeBackgroundPick> theme_background_pick_request_;
-    std::shared_ptr<ThemeBackgroundPick> theme_background_pick_result_;
+    std::filesystem::path theme_background_pick_request_;
     // Fill mode shown by the settings page, owned by the render thread.
     int theme_background_mode_{};
-    bool theme_background_mode_dirty_{};
     // Background visibility: the veil drawn over the wallpaper. Set by the same
     // settings page and materialized by the same worker as the fill mode.
     float theme_surface_opacity_request_{-1.0f};
     float theme_surface_opacity_{1.0f};
-    bool theme_surface_opacity_dirty_{};
     // A veil the user is still dragging. Held until the slider is released,
     // because every commit costs a layout write plus a theme reload.
     std::optional<float> theme_surface_opacity_edit_;
@@ -12542,8 +12354,8 @@ private:
     std::uint64_t theme_layout_applied_version_{};
     // Frames to wait before asking for the theme textures again after a device that was not ready refused them.
     std::uint32_t theme_texture_retry_{};
-    bool theme_style_dirty_{};
-    std::atomic<bool> theme_layout_reload_{true};
+    std::optional<bool> theme_style_glass_;
+    std::atomic<bool> theme_layout_reload_{};
     mutable std::mutex theme_layout_mutex_;
     // _any, and waited on with the mutex the intents above are posted under: the
     // predicate has to see those slots, and the wait takes the worker's stop token
@@ -12553,19 +12365,29 @@ private:
     // Watches config/themes so an edit made outside the UI is noticed by a notification instead of a
     // timer: the wait blocks until the directory changes or the UI stops.
     std::jthread theme_watcher_;
-    HANDLE theme_watch_stop_{};
-    std::filesystem::path theme_watch_directory_;
     // The picker thread services dialog requests so the render loop never waits.
     // Declared after the layout worker so it stops first at teardown.
-    std::shared_ptr<ThemeBackgroundPick> theme_picker_dialog_request_;
+    bool theme_picker_dialog_pending_{};
     std::jthread theme_picker_worker_;
     PlatformDiagnostics diagnostics_;
     std::optional<ContactInformation> contact_;
     abc::PlatformUiModel model_;
+    abc::ServiceGraphSnapshot service_graph_snapshot_;
+    bool service_graph_available_{};
+    bool service_rows_multiline_{};
+    bool hook_rows_multiline_{};
+    bool hook_snapshot_available_{true};
+    std::vector<abc::HookRecordView> hook_snapshot_;
+    std::uint64_t hook_snapshot_revision_{};
+    std::uint64_t profile_json_revision_{};
+    std::string profile_json_;
     std::uint64_t revision_{};
     ULONGLONG last_snapshot_refresh_ms_{};
     bool last_snapshot_collapsed_{};
     bool last_snapshot_full_diagnostics_{};
+    std::shared_ptr<const CatalogCache> last_snapshot_catalog_;
+    std::optional<std::vector<abc::PluginView>> plugin_summary_;
+    std::uint64_t plugin_rows_revision_{};
     std::uint64_t last_snapshot_plugins_gen_{};
     std::uint64_t last_snapshot_window_vis_gen_{};
     ImVec2 last_reported_window_size_{};
@@ -12576,14 +12398,17 @@ private:
     std::condition_variable lifetime_condition_;
     std::size_t active_callbacks_{};
     std::size_t outstanding_invocations_{};
+    bool flushing_{};
     bool closing_{};
     std::shared_ptr<const CatalogCache> catalog_cache_;
+    std::atomic<bool> catalog_refresh_pending_{};
     std::jthread catalog_worker_;
     std::vector<QueuedIntent> queued_intents_;
     std::vector<AwaitingBatch> awaiting_batches_;
     std::vector<std::shared_ptr<QueuedIntent>> rejected_callbacks_;
     std::optional<Intent> confirmation_intent_;
     abc::PlatformUiAffectedSetPreflight confirmation_plan_;
+    PluginGenerations confirmation_generations_;
     bool confirmation_popup_requested_{};
     std::string repository_uninstall_plugin_id_;
     std::string repository_uninstall_plugin_name_;
@@ -12604,7 +12429,7 @@ private:
     bool plugin_search_active_{};
     float plugin_search_reveal_{};
     ImRect tab_bar_rect_;
-    bool compact_plugin_detail_{};
+    std::string compact_plugin_detail_id_;
     std::string compact_plugin_detail_pending_id_;
     double compact_plugin_detail_requested_at_{};
     bool focus_plugin_search_{};
@@ -12623,7 +12448,6 @@ private:
     double plugin_press_started_at_{};
     float plugin_press_scroll_{};
     bool plugin_press_in_strip_{};
-    bool plugin_press_on_switch_{};
     // While the grid draws it accumulates the bounding box of every card; the
     // press handler reads the previous frame's box, so a press inside the card
     // block pages the reel and a press in the outer padding drags the shell.
@@ -12633,8 +12457,9 @@ private:
     bool plugin_grid_drag_{};
     ImVec2 plugin_grid_drag_origin_{};
     bool plugin_press_panned_{};
-    bool plugin_switch_drag_active_{};
     std::string plugin_switch_drag_id_;
+    std::uint64_t plugin_switch_generation_{};
+    int plugin_switch_frame_{};
     float plugin_switch_drag_px_{};
     float plugin_switch_drag_velocity_{};
     bool plugin_topbar_drag_{};
@@ -12650,7 +12475,6 @@ private:
     std::size_t selected_log_index_{};
     std::uint64_t favorites_revision_{1};
     bool visible_plugins_cache_valid_{};
-    std::uint64_t visible_plugins_cache_revision_{};
     std::string visible_plugins_cache_search_;
     abc::PlatformUiPluginFilter visible_plugins_cache_filter_{
         abc::PlatformUiPluginFilter::All};
@@ -12658,7 +12482,7 @@ private:
         abc::PlatformUiPluginSort::Name};
     bool visible_plugins_cache_developer_mode_{};
     std::uint64_t visible_plugins_cache_favorites_revision_{};
-    std::vector<abc::InstalledPluginView> visible_plugins_cache_;
+    std::vector<const abc::InstalledPluginView*> visible_plugins_cache_;
     struct CachedPluginRowText {
         bool valid{};
         bool favorite{};
@@ -12702,18 +12526,19 @@ private:
     std::shared_ptr<RepositoryConfigureMailbox> repository_configure_mailbox_{
         std::make_shared<RepositoryConfigureMailbox>()};
     std::optional<abc::PlatformSettingsApplyRequest> pending_settings_apply_;
-    std::optional<abc::PluginRepositoryConfig> pending_repository_configure_;
+    std::optional<RepositoryConfigureRequest> pending_repository_configure_;
     std::optional<std::string> settings_route_to_record_;
-    std::optional<Route> settings_pending_route_;
-    std::optional<std::string> pending_extension_page_;
-    std::optional<Route> settings_route_after_save_;
+    std::uint64_t settings_route_revision_{};
+    std::optional<NavigationTarget> settings_pending_route_;
+    std::optional<NavigationTarget> settings_route_after_save_;
+    std::optional<abc::PlatformSettingsValues> validated_settings_;
     std::vector<abc::PlatformSettingsValidationError> settings_validation_errors_;
     std::string settings_apply_error_;
-    bool settings_save_pending_{};
+    std::optional<abc::PlatformSettingsValues> submitted_settings_;
     bool settings_route_restored_{};
+    std::shared_ptr<bool> session_notice_;
     bool notice_accepted_{};
     bool notice_agreed_{};
-    bool notice_popup_opened_{};
     std::optional<std::uint32_t> notice_accept_pending_;
     bool notice_revealed_{};
     bool notice_body_layout_ready_{};
@@ -12732,13 +12557,15 @@ private:
     std::array<bool, 256> settings_hotkey_down_{};
     bool settings_leave_popup_requested_{};
     bool repo_editor_loaded_{};
+    std::uint64_t repo_editor_read_revision_{};
     bool repo_editor_master_enabled_{true};
     bool repo_editor_allow_insecure_{};
-    std::vector<RepositoryChannelRow> repo_editor_rows_;
+    std::vector<abc::PluginRepositoryEntry> repo_editor_rows_;
     abc::PluginRepositoryConfig repo_editor_baseline_;
     std::string repo_editor_status_;
     bool repo_editor_status_failure_{};
     bool repo_editor_save_pending_{};
+    bool repo_editor_conflict_{};
     std::array<char, 256> search_{};
     std::array<char, 256> performance_search_{};
     std::array<char, 256> settings_search_{};
@@ -12756,7 +12583,6 @@ private:
     std::uintptr_t last_address_{};
     std::vector<std::uint8_t> bytes_;
     std::string status_;
-    std::string last_toast_status_;
     std::string toast_status_;
     bool status_failure_{};
     bool toast_failure_{};
@@ -12766,18 +12592,101 @@ private:
 
 std::shared_ptr<PlatformUi> g_platform_ui;
 std::vector<std::shared_ptr<PlatformUi>> g_platform_ui_quarantine;
+// Device rebuilds share a manager. A new session must not inherit the
+// previous session's transient tab, search or selected plugin.
+std::weak_ptr<PluginManager> g_platform_ui_state_owner;
 std::optional<abc::PlatformUiState> g_platform_ui_state;
 std::mutex g_platform_ui_lifecycle_mutex;
 bool g_platform_ui_shutdown_in_progress{};
 bool g_platform_ui_shutdown_pending{};
 
+// Bindings can be recreated in a running session. Copies of one binding
+// share an id, while a new binding must never reuse another owner's queue.
+constinit std::atomic_uint64_t g_next_ui_generation{1};
+struct PlatformUiDispatchGeneration final {
+    std::atomic_uint64_t current{g_next_ui_generation.fetch_add(1)};
+    std::atomic_uint64_t timed_out{};
+
+    void Advance(std::uint64_t retired) noexcept {
+        current.compare_exchange_strong(retired, g_next_ui_generation.fetch_add(1));
+    }
+};
+
 void ReapPlatformUiQuarantineLocked() {
-    std::erase_if(g_platform_ui_quarantine, [](const auto& owner) {
+    const auto retired = std::erase_if(g_platform_ui_quarantine, [](const auto& owner) {
         return owner == nullptr || owner->CanReap();
     });
+    // Quarantine skips the ordinary shutdown path. Once the last callback
+    // drains, its notice must not suppress drawing for the next host.
+    if (retired && g_platform_ui_quarantine.empty() && !g_platform_ui) {
+        abc::SetHostUiPluginDrawSuppressed(false);
+    }
 }
 
 }  // namespace
+
+void BindPlatformDispatchers(PlatformDiagnostics& diagnostics, std::weak_ptr<RuntimeSession> weak) {
+    diagnostics.render_pump = [weak]() -> std::size_t {
+        const auto session = weak.lock();
+        return session ? session->Dispatchers().PumpRender() : 0;
+    };
+    const auto stopping = [](const RuntimeSession& session) {
+        const auto state = session.Snapshot().state;
+        return state == abi::kRuntimeStateStopRequested || state == abi::kRuntimeStateStoppingPlugins ||
+            state == abi::kRuntimeStateStoppingServices || state == abi::kRuntimeStateFailed ||
+            state == abi::kRuntimeStateStopped;
+    };
+    diagnostics.lifecycle_invoke = [weak, stopping](std::function<void()> operation) -> std::uint32_t {
+        const auto session = weak.lock();
+        if (!session) return ERROR_NOT_READY;
+        if (stopping(*session)) return ERROR_CANCELLED;
+        return session->Dispatchers().Invoke(ExecutionDomain::Lifecycle,
+            std::move(operation), std::chrono::seconds(5));
+    };
+    // The session outlives graphics resets. CancelOwnerGeneration permanently
+    // closes admission for the retired UI, so the next owner needs a new id.
+    const auto generation = std::make_shared<PlatformUiDispatchGeneration>();
+    diagnostics.lifecycle_post = [weak, stopping, generation](std::function<void()> operation) -> std::uint32_t {
+        const auto session = weak.lock();
+        if (!session) return ERROR_NOT_READY;
+        if (stopping(*session)) return ERROR_CANCELLED;
+        auto& queue = session->Dispatchers();
+        auto active = generation->current.load();
+        if (generation->timed_out.load() == active) {
+            // Quarantine can end without another BeginShutdown call. Only
+            // reopen after the last capture from the closed owner is gone.
+            if (!queue.Drain(kPlatformUiDispatcherOwner, active, std::chrono::milliseconds::zero()))
+                return ERROR_NOT_READY;
+            generation->Advance(active);
+            active = generation->current.load();
+        }
+        const auto task = queue.Post(ExecutionDomain::Lifecycle,
+            kPlatformUiDispatcherOwner, active, std::move(operation));
+        return task ? ERROR_SUCCESS : ERROR_NOT_READY;
+    };
+    diagnostics.lifecycle_drain = [weak, generation](std::chrono::milliseconds timeout) {
+        const auto session = weak.lock();
+        if (!session) return true;
+        const auto start = std::chrono::steady_clock::now();
+        const auto remaining = [&] {
+            if (timeout == std::chrono::milliseconds::max()) return timeout;
+            const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return timeout > used ? timeout - used : std::chrono::milliseconds::zero();
+        };
+        // BeginShutdown has closed the frame and worker submission gates.
+        // Always drain the old id, including when a callback has timed out.
+        const auto retiring = generation->current.load();
+        auto& queue = session->Dispatchers();
+        static_cast<void>(queue.CancelOwnerGeneration(kPlatformUiDispatcherOwner, retiring));
+        if (!queue.Drain(kPlatformUiDispatcherOwner, retiring, remaining())) {
+            generation->timed_out.store(retiring);
+            return false;
+        }
+        generation->Advance(retiring);
+        return queue.DrainInvocations(remaining());
+    };
+}
 
 bool StandaloneHostQuarantined(const PluginManager* owner) noexcept {
     return IsStandaloneHostQuarantined(owner);
@@ -12787,10 +12696,10 @@ static bool InitializePlatformUiImpl(
     PluginManager& plugins,
     PlatformDiagnostics diagnostics,
     std::shared_ptr<PluginManager> plugin_owner,
-    const bool apply_style) {
+    const bool apply_style, std::shared_ptr<bool> session_notice = {}) {
     if (plugin_owner == nullptr || plugin_owner.get() != &plugins) return false;
     const bool suppress_until_notice = diagnostics.features.notice_behavior ==
-        PlatformHostNoticeBehavior::SessionAcceptance;
+        PlatformHostNoticeBehavior::SessionAcceptance && !(session_notice && *session_notice);
     // A failed teardown leaves the old owner in place as a quarantine fence.
     // Retry its finalization before creating a new owner; otherwise a device
     // rebuild could run an old lifecycle callback beside a new UI instance.
@@ -12841,16 +12750,14 @@ static bool InitializePlatformUiImpl(
                 g_platform_ui_state = *result.state;
                 g_platform_ui.reset();
                 g_platform_ui_shutdown_pending = false;
+                abc::SetHostUiPluginDrawSuppressed(false);
             }
         }
     }
 
-    if (diagnostics.settings_snapshot) {
-        const abc::PlatformSettingsSnapshot settings = diagnostics.settings_snapshot();
-        if (settings.ready) {
-            abc::SetPlatformUiCustomColors(settings.values.interface_custom_colors);
-            abc::SetPlatformUiPalette(settings.values.interface_palette);
-        }
+    if (const auto settings = ReadPlatformSettings(diagnostics.settings_snapshot); settings && settings->ready) {
+        abc::SetPlatformUiCustomColors(settings->values.interface_custom_colors);
+        abc::SetPlatformUiPalette(settings->values.interface_palette);
     }
     if (apply_style) ApplyPlatformUiStyle();
     abc::PlatformUiState state;
@@ -12858,10 +12765,14 @@ static bool InitializePlatformUiImpl(
         std::scoped_lock lock(g_platform_ui_lifecycle_mutex);
         if (g_platform_ui_shutdown_in_progress) return false;
         if (g_platform_ui != nullptr) return g_platform_ui->BelongsTo(plugins);
-        if (g_platform_ui_state) state = std::move(*g_platform_ui_state);
+        if (g_platform_ui_state && g_platform_ui_state_owner.lock() == plugin_owner) {
+            state = *g_platform_ui_state;
+        }
         auto ui = std::make_shared<PlatformUi>(
-            plugins, std::move(diagnostics), std::move(state), std::move(plugin_owner));
+            plugins, std::move(diagnostics), std::move(state), plugin_owner, std::move(session_notice));
         if (!ui->Ready()) return false;
+        g_platform_ui_state_owner = plugin_owner;
+        g_platform_ui_state.reset();
         g_platform_ui = std::move(ui);
         if (suppress_until_notice) abc::SetHostUiPluginDrawSuppressed(true);
     }
@@ -12880,6 +12791,15 @@ bool PreparePlatformUi(
     PlatformDiagnostics diagnostics,
     std::shared_ptr<PluginManager> plugin_owner) {
     return InitializePlatformUiImpl(plugins, std::move(diagnostics), std::move(plugin_owner), false);
+}
+
+bool EmbeddedUiSession::Prepare(PluginManager& plugins, PlatformDiagnostics diagnostics,
+    const std::shared_ptr<PluginManager>& owner) {
+    // Worker only re-enters after the previous UI has completed shutdown.
+    if (diagnostics.features.notice_behavior != PlatformHostNoticeBehavior::SessionAcceptance)
+        return PreparePlatformUi(plugins, std::move(diagnostics), owner);
+    if (!notice_accepted_) notice_accepted_ = std::make_shared<bool>(false);
+    return InitializePlatformUiImpl(plugins, std::move(diagnostics), owner, false, notice_accepted_);
 }
 
 bool ActivatePreparedPlatformUi(PluginManager& plugins) noexcept {
@@ -12927,7 +12847,16 @@ void PreparePlatformUiResources() noexcept {
     if (ui != nullptr) ui->PrepareResources();
 }
 
-void DrawPlatformUi() {
+EngineCompatibilitySnapshot AdapterPlatformHostPageProvider::CaptureCompatibility(
+    std::vector<AvailableServiceVersion> services) {
+    if (services.empty()) {
+        for (auto& service : ProcessAdapterServices().Snapshot())
+            services.push_back({std::move(service.id), service.version});
+    }
+    return CaptureFrameCompatibility(std::move(services));
+}
+
+static void DrawPlatformUiImpl(const std::optional<PlatformSettingsSnapshot>* settings) {
     g_platform_shell_root = nullptr;
     g_platform_shell_occlusion_active = false;
     // A frame that never ran the plugin sync (minimized host, suppressed route,
@@ -12942,7 +12871,15 @@ void DrawPlatformUi() {
         std::scoped_lock lock(g_platform_ui_lifecycle_mutex);
         ui = g_platform_ui;
     }
-    if (ui != nullptr) ui->Draw();
+    if (ui != nullptr) ui->Draw(settings);
+}
+
+void DrawPlatformUi(const std::optional<PlatformSettingsSnapshot>& settings) {
+    DrawPlatformUiImpl(&settings);
+}
+
+void DrawPlatformUi() {
+    DrawPlatformUiImpl(nullptr);
 }
 
 bool PlatformUiCapturingHotkey() noexcept {
@@ -13028,9 +12965,8 @@ bool ShutdownPlatformUi() {
         g_platform_ui_state = *result.state;
         g_platform_ui.reset();
         g_platform_ui_shutdown_pending = false;
-#if ABC_UI_DRAW_SUPPRESSION_UNTIL_DRAIN
+        // Keep the notice in force until the retiring owner has drained.
         abc::SetHostUiPluginDrawSuppressed(false);
-#endif
     }
     return true;
 }
@@ -13096,6 +13032,7 @@ void RunPlatform(
     PlatformWindowAppearance appearance) {
     static_cast<void>(memory_services);
     const auto game_tick_source = diagnostics.game_tick_source;
+    const auto render_pump = diagnostics.render_pump;
     const auto page_provider = diagnostics.page_provider;
     const auto host_features = diagnostics.features;
     if (plugin_owner == nullptr) return;
@@ -13118,11 +13055,12 @@ void RunPlatform(
     bool plugin_context_published{};
     bool plugin_service_published{};
     std::shared_ptr<abc::UiResourceRenderBackend> plugin_texture_backend;
-    bool tick_callback_installed{};
+    std::shared_ptr<std::atomic_bool> tick_enabled;
     bool ui_initialized{};
     bool cleanup_finished{};
     std::shared_ptr<std::mutex> plugin_mutex;
     auto retain_generation = [&]() noexcept {
+        host.local_lifecycle.request_stop();
         plugins.ResetInput(InputResetReason::Explicit);
         if (host.window != nullptr) ShowWindow(host.window, SW_HIDE);
         RetainStandaloneHostOwner(host.plugin_owner);
@@ -13131,6 +13069,27 @@ void RunPlatform(
         // the UI lifecycle lock.
         host_owner.release();
         cleanup_finished = true;
+    };
+    auto detach_tick = [&]() noexcept {
+        if (!tick_enabled) return true;
+        // A clock may still own a copied callback after the window closes.
+        // Close admission before asking it to drain, also on partial startup.
+        tick_enabled->store(false, std::memory_order_release);
+        tick_enabled.reset();
+        bool threw{};
+        try {
+            if (game_tick_source.clear_callback(std::chrono::seconds(5))) return true;
+        } catch (...) {
+            threw = true;
+        }
+        try {
+            std::ofstream(root / std::filesystem::path(ABC_TEXT(ABC_BRAND_LOWER "-platform.log")), std::ios::app)
+                << (threw ? "standalone tick shutdown failed" : "standalone tick shutdown deadline exceeded")
+                << "; retaining host generation\n";
+        } catch (...) { }
+        if (ui_initialized) static_cast<void>(QuarantinePlatformUi(std::chrono::milliseconds(100)));
+        retain_generation();
+        return false;
     };
     struct CleanupGuard final {
         std::function<void()> cleanup;
@@ -13142,21 +13101,7 @@ void RunPlatform(
         if (cleanup_finished) return;
         plugins.ResetInput(InputResetReason::Explicit);
         bool can_release = true;
-        if (tick_callback_installed && bool(game_tick_source)) {
-            const bool tick_drained = game_tick_source.clear_callback(std::chrono::seconds(5));
-            tick_callback_installed = false;
-            if (!tick_drained) {
-                std::ofstream(root / std::filesystem::path(ABC_TEXT(ABC_BRAND_LOWER "-platform.log")), std::ios::app)
-                    << "standalone tick shutdown deadline exceeded; "
-                       "retaining host generation\n";
-                if (ui_initialized) {
-                    try { static_cast<void>(QuarantinePlatformUi(std::chrono::milliseconds(100))); }
-                    catch (...) { }
-                }
-                retain_generation();
-                return;
-            }
-        }
+        if (!detach_tick()) return;
         if (ui_initialized) {
             bool ui_released{};
             try {
@@ -13230,9 +13175,8 @@ void RunPlatform(
             imgui_context_created = false;
         }
         try { DestroyDevice(host); } catch (...) { }
-        if (host.window != nullptr) {
-            try { DestroyWindow(host.window); } catch (...) { }
-            host.window = nullptr;
+        if (const HWND window = std::exchange(host.window, nullptr)) {
+            try { DestroyWindow(window); } catch (...) { }
         }
         if (class_registered) {
             try { UnregisterClassW(window_class.lpszClassName, instance); } catch (...) { }
@@ -13246,13 +13190,10 @@ void RunPlatform(
     host.hide_all_key = config.platform_hide_all_key;
     const auto settings_snapshot = diagnostics.settings_snapshot;
     bool settings_hotkeys{};
-    if (settings_snapshot) {
-        const auto settings = settings_snapshot();
-        if (settings.ready) {
-            host.toggle_key = settings.values.input_menu_toggle;
-            host.hide_all_key = settings.values.input_hide_all_toggle;
-            settings_hotkeys = true;
-        }
+    if (const auto settings = ReadPlatformSettings(settings_snapshot); settings && settings->ready) {
+        host.toggle_key = settings->values.input_menu_toggle;
+        host.hide_all_key = settings->values.input_hide_all_toggle;
+        settings_hotkeys = true;
     }
     const auto report_initialization_failure = [&root](const char* stage) noexcept {
         try {
@@ -13328,7 +13269,6 @@ void RunPlatform(
         report_initialization_failure("ImGui::CreateContext");
         return;
     }
-    static_cast<void>(ConfigurePlatformUiFontAtlas(root));
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigNavCursorVisibleAuto = false;
@@ -13345,11 +13285,23 @@ void RunPlatform(
         report_initialization_failure("ImGui_ImplDX11_Init");
         return;
     }
+    // Let the backend create its pipeline with the small built-in font before
+    // installing the window-owned multilingual atlas. The device and context
+    // live for exactly one standalone window generation.
     if (!ImGui_ImplDX11_CreateDeviceObjects()) {
         report_initialization_failure("ImGui_ImplDX11_CreateDeviceObjects");
         return;
     }
-    if (io.Fonts != nullptr) io.Fonts->ClearTexData();
+    static_cast<void>(PreparePlatformUiFontSources(root));
+    static_cast<void>(PopulatePreparedPlatformUiFontAtlas(*io.Fonts, root, host.font_inputs));
+    io.FontDefault = io.Fonts->Fonts.front();
+    static_cast<void>(ApplyPlatformUiFontScale(1.0f));
+    if (!io.Fonts->Build() || !render::detail::UploadHostFontAtlas(
+            *host.device, *host.context, *io.Fonts, host.font_view)) {
+        report_initialization_failure("UploadStandaloneFontAtlas");
+        return;
+    }
+    io.Fonts->ClearTexData();
     // The standalone host owns its device, so it can give the shell real
     // backdrop glass. A failure only costs the effect: every surface has a
     // solid fallback.
@@ -13376,26 +13328,48 @@ void RunPlatform(
             return ERROR_UNHANDLED_EXCEPTION;
         }
     };
-    const auto lifecycle_post = diagnostics.lifecycle_post;
-    diagnostics.lifecycle_post = [
-        lifecycle_post, lifecycle_invoke, plugin_mutex, plugin_manager](
-        std::function<void()> operation) -> std::uint32_t {
-        auto guarded = [plugin_mutex, plugin_manager, operation = std::move(operation)]() mutable {
-            plugin_manager->RunLifecycleOperation(*plugin_mutex, std::move(operation));
+    if (diagnostics.lifecycle_post) {
+        diagnostics.lifecycle_post = [post = std::move(diagnostics.lifecycle_post), plugin_mutex, plugin_manager](
+            std::function<void()> operation) -> std::uint32_t {
+            return post([plugin_mutex, plugin_manager, operation = std::move(operation)]() mutable {
+                plugin_manager->RunLifecycleOperation(*plugin_mutex, std::move(operation));
+            });
         };
-        if (lifecycle_post) return lifecycle_post(std::move(guarded));
-        if (lifecycle_invoke) return lifecycle_invoke(std::move(guarded));
-        try {
-            guarded();
-            return ERROR_SUCCESS;
-        } catch (...) {
-            return ERROR_UNHANDLED_EXCEPTION;
-        }
-    };
+    } else {
+        // An invoke-only host still owns the lifecycle thread. Wait for its
+        // synchronous dispatch on the preview worker, never on the window.
+        const auto queue = std::make_shared<Dispatcher>(DispatcherOptions{0});
+        host.local_lifecycle = std::jthread([queue](std::stop_token stop) {
+            queue->Run(stop);
+            static_cast<void>(queue->CancelPending());
+        });
+        diagnostics.lifecycle_post = [queue, invoke = diagnostics.lifecycle_invoke](
+            std::function<void()> operation) -> std::uint32_t {
+            return queue->Post("platform.ui", 1, [invoke, operation = std::move(operation)]() mutable {
+                static_cast<void>(invoke(std::move(operation)));
+            }) ? ERROR_SUCCESS : ERROR_NOT_READY;
+        };
+        diagnostics.lifecycle_drain = [queue, drain = std::move(diagnostics.lifecycle_drain)](
+            std::chrono::milliseconds timeout) {
+            // A timed-out Invoke can leave work on the external dispatcher.
+            const auto start = std::chrono::steady_clock::now();
+            if (!queue->DrainAll(timeout)) return false;
+            if (!drain) return true;
+            if (timeout == std::chrono::milliseconds::max()) return drain(timeout);
+            const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            return drain(used < timeout ? timeout - used : std::chrono::milliseconds::zero());
+        };
+    }
+    // Queue file changes on the same lifecycle domain as menu actions. A
+    // cancelled or rejected callback drops the last request reference, so
+    // the next frame can submit work still pending in PluginManager.
+    std::weak_ptr<void> pending_maintenance;
     if (bool(game_tick_source)) {
-        tick_callback_installed = true;
+        tick_enabled = std::make_shared<std::atomic_bool>(true);
         const auto game_pump = diagnostics.game_pump;
-        game_tick_source.set_callback([plugin_mutex, &plugins, game_pump](double delta_seconds) {
+        game_tick_source.set_callback([plugin_mutex, &plugins, game_pump, tick_enabled](double delta_seconds) {
+            if (!tick_enabled->load(std::memory_order_acquire)) return;
             if (game_pump) static_cast<void>(game_pump());
             abc::TryGameUpdate(*plugin_mutex, [&] { plugins.GameUpdate(delta_seconds); });
         });
@@ -13414,7 +13388,7 @@ void RunPlatform(
         plugins.SetImGuiContext(ImGui::GetCurrentContext());
         plugin_service_published = true;
 
-        plugins.SetUiService(abc::HostUiServiceTable());
+        plugins.SetUiService(abc::HostUiServiceTable(), PluginManager::UiActivation::OnMaintenance);
         if (page_provider) page_provider->OnHostServicesPublished(plugins);
         if (host_features.standalone_plugin_resources) {
             plugin_texture_backend = abc::CreateStandaloneUiResourceRenderBackend(
@@ -13439,27 +13413,27 @@ void RunPlatform(
 
     auto previous = std::chrono::steady_clock::now();
     HRESULT present_error = S_OK;
-    bool running = true;
-    while (running && !stop_token.stop_requested()) {
+    while (host.running && !stop_token.stop_requested()) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
-            if (message.message == WM_QUIT) running = false;
+            if (message.message == WM_QUIT) host.running = false;
         }
-        if (!running || stop_token.stop_requested()) break;
+        if (!host.running || stop_token.stop_requested()) break;
+        // Match the embedded path. A hidden or minimized host still owns
+        // Render work, which may be requested while Lifecycle holds the gate.
+        if (render_pump) static_cast<void>(render_pump());
         const bool target_ready = RefreshProcessWindow(host, stop_token);
-        if (settings_snapshot) {
-            const auto settings = settings_snapshot();
-            if (settings.ready) {
-                const bool hotkeys_changed = !settings_hotkeys ||
-                    host.toggle_key != settings.values.input_menu_toggle ||
-                    host.hide_all_key != settings.values.input_hide_all_toggle;
-                host.toggle_key = settings.values.input_menu_toggle;
-                host.hide_all_key = settings.values.input_hide_all_toggle;
-                settings_hotkeys = true;
-                if (hotkeys_changed) report_hotkeys(true);
-            }
+        const auto settings = ReadPlatformSettings(settings_snapshot);
+        if (settings && settings->ready) {
+            const bool hotkeys_changed = !settings_hotkeys ||
+                host.toggle_key != settings->values.input_menu_toggle ||
+                host.hide_all_key != settings->values.input_hide_all_toggle;
+            host.toggle_key = settings->values.input_menu_toggle;
+            host.hide_all_key = settings->values.input_hide_all_toggle;
+            settings_hotkeys = true;
+            if (hotkeys_changed) report_hotkeys(true);
         }
         // The menu hotkey must only react while the game (or, in attached mode,
         // the overlay host itself) owns focus, not while the user is typing in
@@ -13471,8 +13445,13 @@ void RunPlatform(
             host.attached && host.target != nullptr &&
             foreground_window == host.target;
         const bool menu_focus = host_window_focused || game_window_focused;
-        const int toggle_state = GetAsyncKeyState(static_cast<int>(host.toggle_key));
-        const int hide_all_state = GetAsyncKeyState(static_cast<int>(host.hide_all_key));
+        // Menu bindings and plugin input use the same physical sample.
+        const InputFrameState input_frame = PollPlatformInput(host, menu_focus);
+        const auto key_state = [&](unsigned key) {
+            return key < input_frame.keys.size() && input_frame.keys[key] ? 0x8000 : 0;
+        };
+        const int toggle_state = key_state(host.toggle_key);
+        const int hide_all_state = key_state(host.hide_all_key);
         const bool recording_hotkey = PlatformUiCapturingHotkey();
         host.menu_hotkey.Configure(host.toggle_key, toggle_state);
         host.hide_all_hotkey.Configure(host.hide_all_key, hide_all_state);
@@ -13508,20 +13487,27 @@ void RunPlatform(
             if (!host.attached || host.target != nullptr)
                 ShowWindow(host.window, host.attached ? SW_SHOWNOACTIVATE : SW_SHOW);
         }
-        // Poll and publish before maintenance, GameUpdate, and every render early exit.
-        const InputFrameState input_frame = PollPlatformInput(host, menu_focus);
+        // Publish after applying menu changes and before maintenance or GameUpdate.
         if (host.input_focused && !menu_focus) plugins.ResetInput(InputResetReason::FocusLost);
         else plugins.PublishInputFrame(input_frame, CurrentPlatformUiCapture(host, menu_focus));
         host.input_focused = menu_focus;
         const auto now = std::chrono::steady_clock::now();
         const double delta = std::chrono::duration<double>(now - previous).count();
         previous = now;
-        plugins.RunLifecycleOperation(*plugin_mutex, [&] {
-            if (!plugins.PluginLoadStepInProgress()) {
-                static_cast<void>(plugins.MaintenancePluginState());
-                if (!game_tick_source) plugins.GameUpdate(delta);
+        // RunLifecycleOperation waits for a yielded Load or Stop to finish.
+        // The window must continue dispatching messages during that wait.
+        if (pending_maintenance.expired() && !plugins.PluginLoadStepInProgress() &&
+            plugins.HasPendingMaintenance()) {
+            std::shared_ptr<PlatformUi> ui;
+            {
+                std::scoped_lock lock(g_platform_ui_lifecycle_mutex);
+                ui = g_platform_ui;
             }
-        });
+            if (ui && ui->BelongsTo(plugins)) pending_maintenance = ui->PostMaintenance();
+        }
+        if (!game_tick_source) {
+            abc::TryGameUpdate(*plugin_mutex, [&] { plugins.GameUpdate(delta); });
+        }
         plugins.PersistUiWindowState();
         if (io.WantSaveIniSettings) SaveStandaloneImGuiSettings(root);
         if (host.attached && !target_ready) {
@@ -13558,7 +13544,7 @@ void RunPlatform(
         plugins.PublishUiCapture(CurrentPlatformUiCapture(host, menu_focus));
         {
             std::scoped_lock lock(*plugin_mutex);
-            DrawPlatformUi();
+            DrawPlatformUi(settings);
             // No plugin draw before the notice is accepted.
             const bool plugin_draw_suppressed = abc::HostUiPluginDrawSuppressed();
             if (!plugin_draw_suppressed) {
@@ -13585,7 +13571,7 @@ void RunPlatform(
         const HRESULT presented = host.swap_chain->Present(1, 0);
         if (FAILED(presented)) {
             present_error = presented;
-            running = false;
+            host.running = false;
         }
         FlushPlatformUiActions();
     }
@@ -13599,20 +13585,7 @@ void RunPlatform(
 
     // Stop the external tick source before draining lifecycle UI callbacks so
     // it cannot reacquire the shared plugin gate during the handoff.
-    if (bool(game_tick_source)) {
-        const bool tick_drained = game_tick_source.clear_callback(std::chrono::seconds(5));
-        tick_callback_installed = false;
-        if (!tick_drained) {
-            std::ofstream(root / std::filesystem::path(ABC_TEXT(ABC_BRAND_LOWER "-platform.log")), std::ios::app)
-                << "standalone tick shutdown deadline exceeded; retaining host generation\n";
-            if (ui_initialized) {
-                try { static_cast<void>(QuarantinePlatformUi(std::chrono::milliseconds(100))); }
-                catch (...) { }
-            }
-            retain_generation();
-            return;
-        }
-    }
+    if (!detach_tick()) return;
     const auto shutdown_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     bool ui_shutdown{};

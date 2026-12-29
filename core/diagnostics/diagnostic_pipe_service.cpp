@@ -712,18 +712,29 @@ private:
                         ? IoResult{IoStatus::Completed, 0, ERROR_SUCCESS}
                         : read;
                 }
-                if (read.transferred == 0) break;
-                request.append(buffer.data(), read.transferred);
-                if (request.find('\n') != std::string::npos) break;
+                if (read.transferred == 0) return {IoStatus::Completed, 0, ERROR_SUCCESS};
+                const std::string_view part(buffer.data(), read.transferred);
+                const auto newline = part.find('\n');
+                request.append(part.substr(0, newline));
+                if (newline != std::string_view::npos) break;
             }
 
-            const auto newline = request.find('\n');
-            if (newline != std::string::npos) request.resize(newline);
-            const std::string response =
-                (IsJsonEnvelopeRequest(request)
-                    ? ExecuteJsonEnvelope(*options_.analyzer, request)
-                    : options_.analyzer->Execute(request)) +
-                "\n";
+            // The line terminator counts towards the wire limit. Never execute a truncated frame.
+            const bool envelope = IsJsonEnvelopeRequest(request);
+            std::string response;
+            if (request.size() == kMaximumRequestSize) {
+                response = envelope
+                    ? ProtocolError(nullptr, "request_too_large", "request exceeds the 64 KiB limit")
+                    : R"({"ok":false,"error":"request exceeds the 64 KiB limit"})";
+            } else if (request.find('\0') != std::string::npos) {
+                response = envelope
+                    ? ProtocolError(nullptr, "malformed_json", "request is not valid JSON")
+                    : R"({"ok":false,"error":"request contains a null byte"})";
+            } else {
+                response = envelope ? ExecuteJsonEnvelope(*options_.analyzer, request)
+                                    : options_.analyzer->Execute(request);
+            }
+            response.push_back('\n');
             std::size_t offset{};
             while (offset < response.size()) {
                 const DWORD size = static_cast<DWORD>((std::min<std::size_t>)(

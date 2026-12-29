@@ -12,8 +12,6 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::size_t kMaximumConfigBytes = 256ULL * 1024ULL;
-
 // Reads a string field, tolerating both the native ("url") and Dalamud-style
 // ("Url") capitalizations so a pasted Dalamud channel list still loads.
 const json* FindField(const json& object, std::string_view lower, std::string_view upper) {
@@ -74,7 +72,7 @@ PluginRepositoryConfigResult LoadPluginRepositoryConfig(const std::filesystem::p
     std::ostringstream buffer;
     buffer << input.rdbuf();
     const std::string text = buffer.str();
-    if (text.size() > kMaximumConfigBytes) {
+    if (text.size() > kMaximumPluginRepositoryConfigBytes) {
         PluginRepositoryConfigResult result;
         result.message = "plugin repository config is too large";
         return result;

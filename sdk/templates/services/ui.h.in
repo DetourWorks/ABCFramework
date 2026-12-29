@@ -333,6 +333,14 @@ typedef struct @ABC_BRAND_PASCAL@UiServiceV1 {
         void* user, @ABC_BRAND_PASCAL@StringViewV1 label,
         const @ABC_BRAND_PASCAL@StringViewV1* items, size_t item_count, size_t* selected_index);
 #endif
+#if @ABC_SDK_UI_HAS_ITEM_DRAWING@
+    // Optional on_draw extensions for the last visible item. Pointer
+    // coordinates and primitives are relative to the item's top left.
+    int (@ABC_BRAND_UPPER@_CALL *item_hover_fraction)(void* user, float* fraction);
+    int (@ABC_BRAND_UPPER@_CALL *draw_item_primitives)(
+        void* user, const @ABC_BRAND_PASCAL@UiScreenPrimitiveV1* primitives, size_t count);
+    int (@ABC_BRAND_UPPER@_CALL *item_pointer)(void* user, float* x, float* y, int32_t* pressed);
+#endif
 } @ABC_BRAND_PASCAL@UiServiceV1;
 
 #ifdef __cplusplus

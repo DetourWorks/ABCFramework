@@ -6,6 +6,7 @@
 #include <abc/unity/il2cpp.hpp>
 #include <abc/unity/unity_metadata.hpp>
 #include <abc/memory.hpp>
+#include <abc/path_utf8.hpp>
 
 #include <windows.h>
 
@@ -234,7 +235,7 @@ UnityBuildProfile UnityBuildProfile::Select(const std::filesystem::path& path,
         return profile;
     };
     std::ifstream stream(path);
-    if (!stream) return fail("cannot open " + path.string());
+    if (!stream) return fail("cannot open " + PathToUtf8(path));
     try {
         Json document;
         stream >> document;
@@ -244,7 +245,7 @@ UnityBuildProfile UnityBuildProfile::Select(const std::filesystem::path& path,
         }
         const auto profiles = document.find("profiles");
         if (profiles == document.end() || !profiles->is_array() || profiles->empty()) {
-            return fail("no nonempty \"profiles\" array in " + path.string());
+            return fail("no nonempty \"profiles\" array in " + PathToUtf8(path));
         }
         const Json* selected = nullptr;
         std::set<std::string> ids;
@@ -331,7 +332,7 @@ UnityBuildProfile UnityBuildProfile::Select(const std::filesystem::path& path,
         }
         return fallback;
     } catch (const std::exception& exception) {
-        return fail("cannot parse " + path.string() + ": " + exception.what());
+        return fail("cannot parse " + PathToUtf8(path) + ": " + exception.what());
     }
 }
 

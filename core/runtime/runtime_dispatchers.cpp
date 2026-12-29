@@ -57,12 +57,11 @@ std::chrono::steady_clock::time_point DeadlineAfter(
         : now + bounded;
 }
 
-const std::string kInvocationOwner = ABC_SERVICE_ID("service-affinity");
-
 class InvocationTracker final {
 public:
     struct Ticket final {
         std::promise<DWORD> completion;
+        std::stop_source lifecycle_wake{std::nostopstate};
         std::atomic_bool settled{};
         std::atomic_bool admission_finished{};
     };
@@ -100,6 +99,7 @@ public:
             ticket->completion.set_value(result);
         } catch (...) {
         }
+        ticket->lifecycle_wake.request_stop();
         {
             std::scoped_lock lock(mutex_);
             if (active_ != 0) --active_;
@@ -225,12 +225,10 @@ public:
         accepting_external_posts_.store(false, std::memory_order_release);
         // Affinity calls are internal work. A stop request can race service
         // teardown, which still needs these callbacks to release its resources.
-        static_cast<void>(lifecycle_.CancelPendingExcept(kInvocationOwner, 0));
-        static_cast<void>(game_.CancelPendingExcept(kInvocationOwner, 0));
-        static_cast<void>(render_.CancelPendingExcept(kInvocationOwner, 0));
-        for (const auto& worker : workers_) {
-            static_cast<void>(worker->CancelPendingExcept(kInvocationOwner, 0));
-        }
+        lifecycle_.CancelExternalPosts();
+        game_.CancelExternalPosts();
+        render_.CancelExternalPosts();
+        for (const auto& worker : workers_) worker->CancelExternalPosts();
     }
 
     bool DrainExternalWork(std::chrono::milliseconds timeout) noexcept {
@@ -311,7 +309,7 @@ public:
             !accepting_external_posts_.load(std::memory_order_acquire)) return {};
         if (domain == ExecutionDomain::Worker && !WorkersStarted()) return {};
 
-        PostState* post_state = BeginPost(owner, generation, false);
+        PostState* post_state = BeginPost(owner, generation);
         if (post_state == nullptr) return {};
         PostActivity post_activity(*this, *post_state);
 
@@ -343,7 +341,11 @@ public:
         const auto tracker = invocation_tracker_;
         const auto ticket = tracker->Begin();
         if (ticket == nullptr) return ERROR_CANCELLED;
-        if (dispatcher->IsCurrentThread()) {
+        // A worker can be running on any lane. Queuing a nested invocation
+        // while all workers are busy would block the very thread it needs.
+        if (domain == ExecutionDomain::Worker
+                ? g_runtime_dispatchers_worker_owner.Get() == this
+                : dispatcher->IsCurrentThread()) {
             tracker->FinishAdmission(ticket);
             DWORD error = ERROR_SUCCESS;
             try {
@@ -356,8 +358,12 @@ public:
             return error;
         }
 
+        const bool pump_lifecycle =
+            timeout_policy == InvocationTimeoutPolicy::WaitForRunning &&
+            domain != ExecutionDomain::Lifecycle && lifecycle_.IsCurrentThread();
         std::future<DWORD> result;
         try {
+            if (pump_lifecycle) ticket->lifecycle_wake = std::stop_source{};
             result = ticket->completion.get_future();
         } catch (...) {
             tracker->Complete(ticket, ERROR_UNHANDLED_EXCEPTION);
@@ -370,7 +376,7 @@ public:
             callback_state->ticket = ticket;
             callback_state->callback = std::move(callback);
             handle = PostInternal(
-                domain, std::string(kInvocationOwner), 0,
+                domain,
                 [callback_state = std::move(callback_state)]() mutable {
                     DWORD error = ERROR_SUCCESS;
                     try {
@@ -393,9 +399,6 @@ public:
         }
         const auto bounded = timeout < std::chrono::milliseconds::zero()
             ? std::chrono::milliseconds::zero() : timeout;
-        const bool pump_lifecycle =
-            timeout_policy == InvocationTimeoutPolicy::WaitForRunning &&
-            domain != ExecutionDomain::Lifecycle && lifecycle_.IsCurrentThread();
         const auto wait_for_result = [&](std::chrono::milliseconds wait) {
             if (!pump_lifecycle) {
                 if (wait == std::chrono::milliseconds::max()) {
@@ -404,15 +407,19 @@ public:
                 }
                 return result.wait_for(wait) == std::future_status::ready;
             }
-            // Service stop callbacks can synchronously finish work on Lifecycle.
-            // Keep that domain available while waiting for the affined callback.
+            // A service can synchronously call back to Lifecycle. Wake on either
+            // a new request or publication of the final result, including cancellation.
             const auto deadline = DeadlineAfter(wait);
-            while (result.wait_for(std::chrono::milliseconds::zero()) !=
-                   std::future_status::ready) {
-                if (Remaining(deadline) == std::chrono::milliseconds::zero()) return false;
-                static_cast<void>(lifecycle_.Pump(1));
-                static_cast<void>(result.wait_for((std::min)(
-                    Remaining(deadline), std::chrono::milliseconds(1))));
+            const auto finished = ticket->lifecycle_wake.get_token();
+            while (!finished.stop_requested()) {
+                const auto remaining = Remaining(deadline);
+                if (remaining == std::chrono::milliseconds::zero()) {
+                    return result.wait_for(remaining) == std::future_status::ready;
+                }
+                lifecycle_.WaitForWork(finished, remaining);
+                if (!finished.stop_requested() && Remaining(deadline) != std::chrono::milliseconds::zero()) {
+                    static_cast<void>(lifecycle_.Pump(1));
+                }
             }
             return true;
         };
@@ -433,9 +440,9 @@ public:
     bool DrainInvocations(std::chrono::milliseconds timeout) {
         ExternalActivity activity(*this);
         if (!activity) return false;
-        const auto deadline = DeadlineAfter(timeout);
-        if (!Drain(kInvocationOwner, 0, Remaining(deadline))) return false;
-        return invocation_tracker_->Drain(Remaining(deadline));
+        // The tracker covers admission, queued cancellation and inline calls.
+        // Completion is published only after releasing the caller's captures.
+        return invocation_tracker_->Drain(timeout);
     }
 
     void CloseInvocations() noexcept {
@@ -444,17 +451,10 @@ public:
     }
 
     void CancelQueuedInvocations() noexcept {
-        try {
-            static_cast<void>(lifecycle_.CancelOwnerGeneration(kInvocationOwner, 0));
-            static_cast<void>(game_.CancelOwnerGeneration(kInvocationOwner, 0));
-            static_cast<void>(render_.CancelOwnerGeneration(kInvocationOwner, 0));
-            for (const auto& worker : workers_) {
-                static_cast<void>(worker->CancelOwnerGeneration(kInvocationOwner, 0));
-            }
-        } catch (...) {
-            // A later RequestStop or dispatcher destruction will perform the
-            // broad cancellation pass if an individual lane rejects cleanup.
-        }
+        lifecycle_.CancelInvocations();
+        game_.CancelInvocations();
+        render_.CancelInvocations();
+        for (const auto& worker : workers_) worker->CancelInvocations();
     }
 
     bool Cancel(DomainTaskHandle handle) {
@@ -462,23 +462,16 @@ public:
         return dispatcher != nullptr && dispatcher->Cancel(handle.task);
     }
 
-    DomainTaskHandle PostInternal(
-        ExecutionDomain domain, std::string owner, std::uint64_t generation,
-        Callback callback) {
+    DomainTaskHandle PostInternal(ExecutionDomain domain, Callback callback) {
         if (stop_requested_.load(std::memory_order_acquire)) return {};
         if (domain == ExecutionDomain::Worker && !WorkersStarted()) return {};
 
-        PostState* post_state = BeginPost(owner, generation, true);
-        if (post_state == nullptr) return {};
-        PostActivity post_activity(*this, *post_state);
         const std::size_t lane = domain == ExecutionDomain::Worker
             ? next_worker_.fetch_add(1, std::memory_order_relaxed) % workers_.size()
             : 0;
         Dispatcher* dispatcher = Select(domain, lane);
         if (dispatcher == nullptr) return {};
-        return DomainTaskHandle{
-            domain, lane,
-            dispatcher->Post(std::move(owner), generation, std::move(callback))};
+        return DomainTaskHandle{domain, lane, dispatcher->PostInvocation(std::move(callback))};
     }
 
     std::size_t CancelOwnerGeneration(
@@ -580,6 +573,18 @@ public:
         std::stop_callback propagate_stop(
             stop_token, [this] { lifecycle_stop_source_.request_stop(); });
         lifecycle_.Run(lifecycle_stop_source_.get_token());
+    }
+
+    void PumpBeforeLifecycleCallback() noexcept {
+        // Inline starts and rollback must respect work already queued on Lifecycle.
+        // Limit this turn so a callback that reposts itself cannot stall the graph.
+        if (lifecycle_.IsCurrentThread()) {
+            static_cast<void>(PumpLifecycle(lifecycle_.PendingCount()));
+        }
+    }
+
+    void WaitForLifecycleWork(std::stop_token stop, std::chrono::milliseconds timeout) noexcept {
+        lifecycle_.WaitForWork(stop, timeout);
     }
 
     std::size_t PumpLifecycle(std::size_t max_callbacks) noexcept {
@@ -697,11 +702,10 @@ private:
         return workers_started_;
     }
 
-    PostState* BeginPost(
-        std::string_view owner, std::uint64_t generation, bool internal) {
+    PostState* BeginPost(std::string_view owner, std::uint64_t generation) {
         std::scoped_lock lock(post_mutex_);
         if (stop_requested_.load(std::memory_order_acquire) ||
-            (!internal && !accepting_external_posts_.load(std::memory_order_acquire))) {
+            !accepting_external_posts_.load(std::memory_order_acquire)) {
             return nullptr;
         }
         PostState& state = post_states_[std::string(owner)][generation];
@@ -858,7 +862,7 @@ DomainTaskHandle RuntimeDispatchers::Post(
     return impl_->Post(domain, std::move(owner), generation, std::move(callback));
 }
 
-DWORD RuntimeDispatchers::Invoke(
+DWORD RuntimeDispatchers::InvokeWithPolicy(
     ExecutionDomain domain, Callback callback, std::chrono::milliseconds timeout,
     InvocationTimeoutPolicy timeout_policy) {
     return impl_->Invoke(domain, std::move(callback), timeout, timeout_policy);
@@ -898,6 +902,15 @@ bool RuntimeDispatchers::Drain(
 
 void RuntimeDispatchers::RunLifecycle(std::stop_token stop_token) noexcept {
     impl_->RunLifecycle(stop_token);
+}
+
+void RuntimeDispatchers::PumpBeforeLifecycleCallback() noexcept {
+    impl_->PumpBeforeLifecycleCallback();
+}
+
+void RuntimeDispatchers::WaitForLifecycleWork(
+    std::stop_token stop, std::chrono::milliseconds timeout) noexcept {
+    impl_->WaitForLifecycleWork(stop, timeout);
 }
 
 std::size_t RuntimeDispatchers::PumpLifecycle(std::size_t max_callbacks) noexcept {

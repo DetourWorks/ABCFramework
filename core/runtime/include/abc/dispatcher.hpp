@@ -116,6 +116,14 @@ public:
     [[nodiscard]] std::size_t PendingCount() const noexcept;
 
 private:
+    friend class RuntimeDispatchers;
+    void WaitForWork(std::stop_token stop, std::chrono::milliseconds timeout) noexcept;
+    // Only RuntimeDispatchers can enqueue a service invocation. Its diagnostic
+    // name must never give an ordinary post the same shutdown lifetime.
+    [[nodiscard]] TaskHandle PostInvocation(Callback callback);
+    void CancelExternalPosts() noexcept;
+    void CancelInvocations() noexcept;
+
     class Impl;
     std::unique_ptr<Impl> impl_;
 };

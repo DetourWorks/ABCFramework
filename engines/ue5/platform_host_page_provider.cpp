@@ -1,5 +1,4 @@
 #include <abc/ue5/platform_host_page_provider.hpp>
-#include <abc/adapter_service_registry.hpp>
 #include <imgui.h>
 #include <algorithm>
 #include <array>
@@ -145,7 +144,7 @@ void DrawCompatibility(const PlatformHostPageContext& context, const Compatibili
         ImGui::TextWrapped("%s", profile.c_str());
     }
 
-class Ue5PlatformHostPageProvider final : public IPlatformHostPageProvider {
+class Ue5PlatformHostPageProvider final : public AdapterPlatformHostPageProvider {
 public:
     explicit Ue5PlatformHostPageProvider(CompatibilityPageOptions options)
         : options_(std::move(options)) {
@@ -153,10 +152,8 @@ public:
         for (const auto& feature : options_.required_features) required_features_.push_back(feature);
     }
 
-    EngineCompatibilitySnapshot CaptureCompatibility(std::vector<AvailableServiceVersion>) override {
-        std::vector<AvailableServiceVersion> services;
-        for (const auto& service : ProcessAdapterServices().Snapshot())
-            services.push_back({service.id, service.version});
+    EngineCompatibilitySnapshot CaptureFrameCompatibility(
+        std::vector<AvailableServiceVersion> services) override {
         auto snapshot = options_.compatibility ? options_.compatibility()
             : BuildCompatibilitySnapshot({}, {}, {}, {}, required_features_);
         snapshot.services = std::move(services);

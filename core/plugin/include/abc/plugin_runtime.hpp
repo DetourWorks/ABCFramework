@@ -4,6 +4,7 @@
 
 #include "abc/plugin_scope.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -73,6 +74,7 @@ private:
         std::shared_ptr<PluginModule> module;
         std::shared_ptr<PluginScope> scope;
     };
+    bool ChangeModule(bool stop_current, Factory next);
     bool StopCurrent();
     bool RollbackActivation(const std::shared_ptr<PluginModule>& module,
         const std::shared_ptr<PluginScope>& scope, std::string message);
@@ -83,6 +85,7 @@ private:
     std::string id_;
     std::shared_ptr<ResourceLedger> ledger_;
     std::chrono::milliseconds callback_timeout_;
+    std::atomic_flag changing_module_{};
     mutable std::mutex mutex_;
     PluginRuntimeState state_{PluginRuntimeState::Discovered};
     std::uint64_t generation_{};

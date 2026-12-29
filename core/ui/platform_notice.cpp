@@ -1,6 +1,7 @@
 #include <abc/brand_config.hpp>
 #include "abc/platform_notice.hpp"
 #include <abc/reliable_storage.hpp>
+#include <abc/http_response.hpp>
 
 #include <Windows.h>
 #include <winhttp.h>
@@ -298,7 +299,9 @@ NoticeDocument ParseNoticeMarkdown(
 
 std::optional<NoticeDocument> LoadNoticeMarkdown(
     const std::filesystem::path& path, const std::uint32_t version) {
-    const auto absolute = std::filesystem::absolute(path);
+    std::error_code error;
+    const auto absolute = std::filesystem::absolute(path, error);
+    if (error) return std::nullopt;
     ReliableStorage storage(absolute.parent_path().native());
     const auto read = storage.Read(absolute.filename().native(), kNoticeDocumentMaximumBytes);
     if (!read || read.bytes.empty()) return std::nullopt;
@@ -321,6 +324,7 @@ std::optional<NoticeDocument> DownloadNoticeDocument(
     const NoticeSourceConfig& source,
     const std::string_view document, const std::string_view locale_name,
     const std::uint32_t version, const std::stop_token stop_token) {
+    if (stop_token.stop_requested()) return std::nullopt;
     const std::string url = BuildNoticeRemoteUrl(source, document, locale_name);
     const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url.data(),
         static_cast<int>(url.size()), nullptr, 0);
@@ -359,9 +363,12 @@ std::optional<NoticeDocument> DownloadNoticeDocument(
     if (!WinHttpQueryHeaders(request.get(),
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX) ||
-        status < 200 || status >= 300) {
+        status < 200 || status >= 300 || status == HTTP_STATUS_PARTIAL_CONTENT) {
         return std::nullopt;
     }
+    std::optional<std::uint64_t> length;
+    if (!QueryHttpContentLength(request.get(), length) ||
+        (length && *length > kNoticeDocumentMaximumBytes)) return std::nullopt;
     std::string body;
     body.reserve(4096);
     while (!stop_token.stop_requested()) {
@@ -376,9 +383,10 @@ std::optional<NoticeDocument> DownloadNoticeDocument(
             return std::nullopt;
         }
         body.resize(offset + read);
-        if (read == 0) break;
+        if (read == 0) return std::nullopt;
     }
-    if (stop_token.stop_requested() || body.empty()) return std::nullopt;
+    if (stop_token.stop_requested() || body.empty() ||
+        (length && body.size() != *length)) return std::nullopt;
     return ParseNoticeMarkdown(body, version);
 }
 

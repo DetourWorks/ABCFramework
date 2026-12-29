@@ -516,7 +516,7 @@ public:
         std::vector<abc::PluginExtensionServiceView> result;
         for (const auto& service : ProcessAdapterServices().Snapshot())
             result.push_back({service.id, service.version, service.table != nullptr});
-        result.push_back({abi::kUNITY_METHOD_HOOK_SERVICE_V1_ID, 2, true});
+        result.push_back({abi::kUNITY_METHOD_HOOK_SERVICE_V1_ID, 2, true, true});
         return result;
     }
     const void* RawProvider(std::string_view id, std::uint32_t version) const noexcept override {

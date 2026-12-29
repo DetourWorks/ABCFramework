@@ -1,5 +1,4 @@
 #include <abc/unity/unity_platform_host_page_provider.hpp>
-#include <abc/adapter_service_registry.hpp>
 #include <abc/i18n.hpp>
 #include <abc/obfuscated_literal.hpp>
 #include <imgui.h>
@@ -10,15 +9,12 @@
 ABC_NAMESPACE_BEGIN
 namespace unity {
 namespace {
-class UnityPlatformHostPageProvider final : public abc::IPlatformHostPageProvider {
+class UnityPlatformHostPageProvider final : public abc::AdapterPlatformHostPageProvider {
 public:
     explicit UnityPlatformHostPageProvider(UnityCompatibilityProvider provider)
         : provider_(std::move(provider)) {}
-    abc::EngineCompatibilitySnapshot CaptureCompatibility(
-        std::vector<abc::AvailableServiceVersion>) override {
-        std::vector<abc::AvailableServiceVersion> services;
-        for (const auto& service : ProcessAdapterServices().Snapshot())
-            services.push_back({service.id, service.version});
+    abc::EngineCompatibilitySnapshot CaptureFrameCompatibility(
+        std::vector<abc::AvailableServiceVersion> services) override {
         auto snapshot = provider_ ? provider_() : BuildUnityCompatibilitySnapshot({});
         snapshot.services = std::move(services);
         if (!provider_) snapshot.reason = "UNITY compatibility provider is not published by this host";

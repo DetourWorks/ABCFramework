@@ -17,8 +17,11 @@ namespace render::dx12 {
 
 struct FrameContext {
     ID3D12CommandAllocator* allocator{};
-    D3D12_CPU_DESCRIPTOR_HANDLE render_target{};
     UINT64 fence_value{};
+};
+
+struct BackBufferTarget {
+    D3D12_CPU_DESCRIPTOR_HANDLE render_target{};
     bool queue_confirmed{};
 };
 
@@ -45,6 +48,7 @@ struct RenderState {
     std::mutex queue_mutex;
     EmbeddedQueueCapture queue_capture;
     ID3D12CommandQueue* render_queue{};
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> initial_render_queue;
     ID3D12CommandQueue* pending_resize_queue{};
     bool pending_resize_queue_valid{true};
     bool preserve_queue_on_plain_resize{true};
@@ -57,6 +61,7 @@ struct RenderState {
     ID3D12Fence* fence{};
     HANDLE fence_event{};
     std::vector<FrameContext> frames;
+    std::vector<BackBufferTarget> targets;
     UINT64 back_buffer_epoch{};
     bool initial_swap_chain_attach{true};
     bool back_buffers_pending{};
