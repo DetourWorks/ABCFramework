@@ -17,5 +17,13 @@
       "configuration": "RelWithDebInfo",
       "nativeToolOptions": ["/m"]
     }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-relwithdebinfo",
+      "configurePreset": "windows-vs2022",
+      "configuration": "RelWithDebInfo",
+      "output": { "outputOnFailure": true }
+    }
   ]
 }

@@ -23,7 +23,7 @@
 
 ---
 
-## ⚠️ 免责声明与定位说明
+## ⚠️ 免责声明
 
 > [!NOTE]
 > `ABCFramework` 是一套面向 Windows x64 插件平台的共享底层基础设施，专注于**研究、诊断、运行时托管与插件平台开发**，不得用于作弊行为。
@@ -147,9 +147,10 @@ flowchart TD
 ```powershell
 cmake --preset windows-vs2022
 cmake --build --preset windows-relwithdebinfo
+ctest --preset windows-relwithdebinfo
 ```
 
-独立构建默认只构建 Core 基础设施（无头模式，`ABC_UI_BUILD_SHELL=OFF`）；需要同时验证引擎套件或管理壳时可按需开启：
+独立构建默认只构建 Core 基础设施（无头模式，`ABC_UI_BUILD_SHELL=OFF`）并自动开启集成测试（`ABC_BUILD_TESTS=ON`）；需要同时验证引擎套件、管理壳与离屏渲染时可按需开启：
 
 ```powershell
 cmake --preset windows-vs2022 `
@@ -158,7 +159,36 @@ cmake --preset windows-vs2022 `
   -DABC_ENGINE_ENABLE_UE5=ON `
   -DABC_ENGINE_ENABLE_UNITY=ON
 cmake --build --preset windows-relwithdebinfo
+ctest --preset windows-relwithdebinfo
 ```
+
+### 运行集成测试（CTest）
+
+`tests/` 提供面向 `ABCFramework` 自身公开契约与跨模块链路的离线集成测试，不依赖真实游戏进程或外部网络：
+
+- **默认开关策略**：独立构建 `ABCFramework` 时 `ABC_BUILD_TESTS` 默认为 `ON`；作为 `add_subdirectory()` 被下游产品仓引入时默认 `OFF`，不会污染产品仓的构建目标或发布包（如需联调可显式传 `-DABC_BUILD_TESTS=ON`）。
+- **按标签分层执行**：
+
+```powershell
+# 运行全部已启用套件
+ctest --preset windows-relwithdebinfo
+
+# 仅运行纯内存 / 合成镜像快速套件（不含 WARP GPU 渲染）
+ctest --preset windows-relwithdebinfo -L fast
+
+# 仅运行 WARP DX11 / DX12 渲染与 IME 集成测试
+ctest --preset windows-relwithdebinfo -L gpu
+```
+
+| 套件 | 标签 | 启用条件 | 验证范围 |
+| --- | --- | --- | --- |
+| `abc_test_runtime_hook` | `core;fast` | 默认启用 | `ServiceGraph` 拓扑启停与部分失败回滚、`RuntimeSession` + `RuntimeDispatchers`、`PluginScope` 租约与 `ResourceLedger` 逆序回收、HookV2 优先级链/热摘除/原始字节透视、`PointerSlot`、`AdapterServiceRegistry` |
+| `abc_test_platform_services` | `core;fast` | 默认启用 | 内存与签名扫描、`ReliableStorage` 原子读写与路径越界拦截、`StructuredLogger` 轮转、`i18n` 目录与回退、`SignatureUpdater` 锚点学习恢复与 `ResolveLayout`、`AnalyzerConfig`、`MemoryFileSet` |
+| `abc_test_plugin_repository` | `plugin;fast` | `ABC_BUILD_PLUGIN_HOST` | 编译并装载真实 C ABI 示例插件（`abc_test_sample_plugin.dll`），端到端验证 `PluginManager` 发现/启停/配置持久化/本地化/Profile/IPC/热重载/排空；`ScopedPlatformServices`；`SafeZip` 越界防护与 `SemVer` |
+| `abc_test_ui_core` | `ui;fast` | `ABC_BUILD_UI` | `InputService` 热键与 UI 捕获仲裁、WIC RGBA8 解码、`PlatformSettingsStore` 版本冲突/校验/持久化；开启 `ABC_UI_BUILD_SHELL=ON` 时附带离屏 ImGui `PlatformHost` 生命周期验证 |
+| `abc_test_render_dx` | `render;gpu` | `ABC_BUILD_RENDER` | `EmbeddedImeContext`、WARP D3D11 RGBA 纹理/SRV 创建、WARP D3D12 描述符分配器保留槽与回收 |
+| `abc_test_engine_ue5` | `ue5;fast` | `ABC_ENGINE_ENABLE_UE5` | `LiveSymbolMemory` 合并已 Hook 原始字节、`SymbolResolver` 内置校验器与 `SignatureUpdater` 恢复、`ue5-streaming-source-layout-v1`、`Ue5BitReader` 与 `ReadPakModCatalog` |
+| `abc_test_engine_unity` | `unity;fast` | `ABC_ENGINE_ENABLE_UNITY` | `UnityBuildProfile` 加载与入口字节校验、`DispatchTickHook` 真 MinHook 启停与失败诊断、`SplitMethodImageFilter` |
 
 下载的依赖源码默认仅从当前构建目录的 `_deps/` 复用，不扫描兄弟产品仓。需要复用其他本地缓存时，可显式指定：
 
@@ -172,6 +202,15 @@ cmake --preset windows-vs2022 `
 `ABC_DEPS_SOURCE_DIR` 保留单目录入口，`ABC_DEPS_SOURCE_DIRS` 接受分号分隔的额外目录，`ABC_DEPS_SOURCE_PREFIXES` 可选，用于识别 `<前缀>_<依赖名>-src` 形式的旧缓存。搜索顺序为单目录、额外目录、当前构建目录；各目录优先查找无前缀的源码。三个参数均可通过同名环境变量为首次配置提供默认值，也可写入已被 Git 忽略的 `CMakeUserPresets.json`。显式设置的 `FETCHCONTENT_SOURCE_DIR_<依赖名大写>` 始终优先；未命中时仍由 FetchContent 下载。
 
 底座自行构建的 BLAKE3 在 MSVC x64 下默认启用 SSE2、SSE4.1、AVX2 与 AVX-512，通过上游运行时 CPU / 操作系统检测选择实现，仍保留便携回退。SIMD 使用 C intrinsics，不依赖汇编构建或加载器 TLS，兼容手工映射；AVX 编译选项仅用于对应实现文件。可用 `-DABC_BLAKE3_ENABLE_SIMD=OFF` 选择纯便携实现，其他工具链继续使用便携实现。产品仓已提供的 BLAKE3 target 沿用产品仓的配置。
+
+### 版本与发布（CI/CD）
+
+- **版本号唯一真源**：遵循语义化版本（`vMAJOR.MINOR.PATCH`，支持 `-alpha.N` / `-beta.N` / `-rc.N` 预发布后缀），由 Git Tag 统一驱动，不在仓库中维护易漂移的手工 `VERSION` 文件。[`cmake/ABCFrameworkVersion.cmake`](cmake/ABCFrameworkVersion.cmake) 支持通过 `-DABC_FRAMEWORK_VERSION=` 显式传入，未指定时自动回退到最近的 `v*` Git Tag（无 Tag 时默认 `0.0.0`），且不注入下游产品二进制。
+- **持续集成与发布**：[`.github/workflows/windows.yml`](.github/workflows/windows.yml) 在每次推送与 PR 时自动执行：
+  1. `static-checks`：运行 [`tools/check_framework_hygiene.ps1`](tools/check_framework_hygiene.ps1)（无裸 `thread_local`、SDK 模板清单一致、JSON Schema 模板语法校验与 `git diff --check`）。
+  2. `build-and-test`：`headless-minimal`（4 套 CTest）与 `full-all-kits`（含 Shell、DX11/DX12 WARP、UE5、Unity 与编译期字面量加密，全部 7 套 CTest）双矩阵构建与测试。
+  3. `subproject-smoke`：模拟外部自定义品牌 `add_subdirectory()` 链接出测试 Core DLL，校验 `ABC_BUILD_TESTS` 默认关闭、无 `.tls` 段且无品牌字面量泄漏。
+  4. `release`：推送 `v*` Tag 且上述门禁全绿后，由 `git-cliff`（[`.github/cliff.toml`](.github/cliff.toml)）生成更新日志，自动打包干净源码归档（`.zip` / `.tar.gz` + `SHA256SUMS.txt`）并签发构建溯源证明发布 GitHub Release。
 
 ### 在产品仓中联调开发
 
@@ -246,8 +285,11 @@ pwsh -NoProfile -File tools/sync_all_siblings.ps1 -Mode CHECK
 
 ```text
 ABCFramework/
+├── .github/
+│   ├── cliff.toml                     # git-cliff 变更日志配置
+│   └── workflows/windows.yml          # CI 矩阵测试、子项目无 TLS 冒烟与 v* Tag 自动发布
 ├── CMakeLists.txt                     # 根编排、abc_static_library 与分层 Target 装配
-├── CMakePresets.json                  # windows-vs2022 / windows-relwithdebinfo 预设
+├── CMakePresets.json                  # windows-vs2022 / windows-relwithdebinfo 构建与测试预设
 ├── cmake/                             # 依赖管理、SDK/Schema 同步脚本与各层 CMake 模块
 ├── core/
 │   ├── base/                          # brand_config 模板、consteval ABC_TEXT、FLS、Core API 模板
@@ -270,6 +312,7 @@ ABCFramework/
 │   └── unity/                         # 通用 Unity/IL2CPP、元数据、Dump、MethodSlot Hook 与扩展套件
 ├── schemas/templates/                 # 受管 JSON Schema 模板（Manifest / Profile / 仓储 / BuildProfile）
 ├── sdk/                               # 唯一真源纯 C11 + C++20 SDK 模板与 brand_abi_aliases 映射
+├── tests/                             # 独立 CTest 集成测试套件与示例 C ABI 插件 DLL
 └── tools/                             # 共享检查/打包/诊断脚本与 sync_all_siblings.ps1
 ```
 

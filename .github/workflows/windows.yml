@@ -1,0 +1,368 @@
+name: windows
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      dry_run_release:
+        description: Dry-run source release packaging without publishing a GitHub Release
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  meta:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      is-release: ${{ steps.resolve.outputs.is_release }}
+      is-prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve version metadata
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_release=false
+          is_prerelease=false
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            is_release=true
+            tag="${GITHUB_REF_NAME}"
+            if [[ "${tag}" == *-alpha.* || "${tag}" == *-beta.* || "${tag}" == *-rc.* ]]; then
+              is_prerelease=true
+            fi
+            if [[ ! "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)([-+][0-9A-Za-z.+-]+)?$ ]]; then
+              echo "::error::Release tag must match vMAJOR.MINOR.PATCH[-prerelease]: ${tag}"
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            commit_hash=$(git rev-parse --short HEAD)
+            raw_tag=$(git describe --tags --match "v*" --long 2>/dev/null || true)
+            if [[ "${raw_tag}" == v* ]]; then
+              base_tag="${raw_tag%-*-*}"
+              rest="${raw_tag#${base_tag}-}"
+              commits_since="${rest%%-*}"
+              tag="${base_tag}-post.${commits_since}-ci.${GITHUB_RUN_ID}"
+            else
+              tag="v0.0.0-ci.${GITHUB_RUN_ID}"
+            fi
+            version="${tag#v}+${commit_hash}.$(date -u +%Y%m%d)"
+          fi
+          {
+            echo "is_release=${is_release}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "tag=${tag}"
+            echo "version=${version}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+  static-checks:
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run framework hygiene checks
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/check_framework_hygiene.ps1
+
+  build-and-test:
+    needs: meta
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: headless-minimal
+            ui_shell: 'OFF'
+            render: 'OFF'
+            ue5: 'OFF'
+            unity: 'OFF'
+            obfuscate: 'OFF'
+            expected_min_tests: 4
+          - name: full-all-kits
+            ui_shell: 'ON'
+            render: 'ON'
+            ue5: 'ON'
+            unity: 'ON'
+            obfuscate: 'ON'
+            expected_min_tests: 7
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.build/sccache
+      SCCACHE_CACHE_SIZE: 2G
+      SCCACHE_IDLE_TIMEOUT: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore dependency sources
+        id: dependency-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/ci-${{ matrix.name }}/_deps/*-src
+          key: windows-2022-abc-deps-v1-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', '.github/workflows/windows.yml') }}
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/sccache
+          key: windows-2022-abc-sccache-v1-${{ matrix.name }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            windows-2022-abc-sccache-v1-${{ matrix.name }}-${{ github.ref_name }}-
+            windows-2022-abc-sccache-v1-${{ matrix.name }}-main-
+            windows-2022-abc-sccache-v1-${{ matrix.name }}-
+      - name: Configure (${{ matrix.name }})
+        shell: pwsh
+        env:
+          ABC_DEPS_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
+        run: |
+          $buildDir = ".build/ci-${{ matrix.name }}"
+          $args = @(
+            '-S', '.',
+            '-B', $buildDir,
+            '-G', 'Ninja Multi-Config',
+            '-DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo',
+            '-DCMAKE_DEFAULT_BUILD_TYPE=RelWithDebInfo',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=cl',
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            "-DABC_FRAMEWORK_VERSION=${{ needs.meta.outputs.version }}",
+            '-DABC_UI_BUILD_SHELL=${{ matrix.ui_shell }}',
+            '-DABC_BUILD_RENDER=${{ matrix.render }}',
+            '-DABC_ENGINE_ENABLE_UE5=${{ matrix.ue5 }}',
+            '-DABC_ENGINE_ENABLE_UNITY=${{ matrix.unity }}',
+            '-DABC_ENABLE_LITERAL_OBFUSCATION=${{ matrix.obfuscate }}',
+            '-DABC_BUILD_TESTS=ON',
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ABC_DEPS_CACHED"
+          )
+          cmake @args
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save dependency sources
+        if: steps.dependency-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/ci-${{ matrix.name }}/_deps/*-src
+          key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
+      - name: Build (${{ matrix.name }})
+        shell: pwsh
+        run: |
+          cmake --build ".build/ci-${{ matrix.name }}" --config RelWithDebInfo --parallel
+          $buildExit = $LASTEXITCODE
+          sccache --show-stats
+          sccache --stop-server | Out-Null
+          exit $buildExit
+      - name: Save sccache
+        if: steps.sccache-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v4
+        with:
+          path: .build/sccache
+          key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
+      - name: Run CTest (${{ matrix.name }})
+        shell: pwsh
+        run: |
+          $buildDir = ".build/ci-${{ matrix.name }}"
+          $listed = ctest --test-dir $buildDir -C RelWithDebInfo -N
+          $listed
+          if ($listed -match 'Total Tests:\s*(\d+)') {
+            $count = [int]$Matches[1]
+            if ($count -lt ${{ matrix.expected_min_tests }}) {
+              throw "Expected at least ${{ matrix.expected_min_tests }} CTest suites, found $count"
+            }
+          } else {
+            throw 'Unable to parse CTest total count'
+          }
+          ctest --test-dir $buildDir -C RelWithDebInfo --output-on-failure -V
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-${{ matrix.name }}
+          path: .build/ci-${{ matrix.name }}/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  subproject-smoke:
+    needs: meta
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.build/sccache-subproject
+      SCCACHE_CACHE_SIZE: 1G
+      SCCACHE_IDLE_TIMEOUT: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Restore dependency sources
+        id: dependency-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/subproject-smoke/_deps/*-src
+          key: windows-2022-abc-deps-v1-headless-minimal-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', '.github/workflows/windows.yml') }}
+      - name: Configure and build synthetic branded subproject DLL
+        shell: pwsh
+        env:
+          ABC_DEPS_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
+        run: |
+          $smokeSrc = Join-Path $PWD '.build/subproject-src'
+          $smokeBuild = Join-Path $PWD '.build/subproject-smoke'
+          New-Item -ItemType Directory -Path $smokeSrc -Force | Out-Null
+          $abcPath = ($PWD.Path -replace '\\', '/')
+          @"
+          cmake_minimum_required(VERSION 3.22)
+          project(SmokeBrand LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(ABC_BRAND_PASCAL SmokeBrand)
+          set(ABC_BRAND_UPPER SMOKEBRAND)
+          set(ABC_BRAND_LOWER smokebrand)
+          set(ABC_IMPL_NS smokebrand_fw)
+          set(ABC_GAME_ID smokegame)
+          set(ABC_ENABLE_LITERAL_OBFUSCATION ON)
+          add_subdirectory("${abcPath}" "\${CMAKE_BINARY_DIR}/_abc_framework")
+          if(TARGET abc_test_runtime_hook)
+            message(FATAL_ERROR "ABC_BUILD_TESTS must default to OFF when consumed as a subproject")
+          endif()
+          add_library(smoke_core SHARED smoke_core.cpp)
+          target_link_libraries(smoke_core PRIVATE abc_runtime abc_hook abc_plugin_host abc_services abc_platform_memory)
+          target_compile_options(smoke_core PRIVATE /W4 /permissive- /EHsc /utf-8 /Zc:threadSafeInit-)
+          "@ | Set-Content -Path (Join-Path $smokeSrc 'CMakeLists.txt') -Encoding UTF8
+          @"
+          #include <abc/hook_manager.hpp>
+          #include <abc/runtime_session.hpp>
+          #include <abc/service_graph.hpp>
+          extern "C" __declspec(dllexport) int SmokeBrandProbe() {
+              auto hooks = abc::CreateMinHookBackend();
+              abc::ServiceGraph graph;
+              return (hooks != nullptr && graph.Build() == ERROR_SUCCESS) ? 1 : 0;
+          }
+          "@ | Set-Content -Path (Join-Path $smokeSrc 'smoke_core.cpp') -Encoding UTF8
+
+          cmake -S $smokeSrc -B $smokeBuild -G "Ninja Multi-Config" `
+            -DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo `
+            -DCMAKE_DEFAULT_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ABC_DEPS_CACHED"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build $smokeBuild --config RelWithDebInfo --target smoke_core --parallel
+          $rc = $LASTEXITCODE
+          sccache --stop-server | Out-Null
+          if ($rc -ne 0) { exit $rc }
+
+          $dll = Join-Path $smokeBuild 'RelWithDebInfo/smoke_core.dll'
+          if (!(Test-Path -LiteralPath $dll)) { throw "Missing $dll" }
+
+          # Verify zero static .tls section and empty TLS directory
+          $headers = dumpbin /HEADERS $dll | Out-String
+          if ($headers -match 'SECTION HEADER #[0-9A-F]+\s+\.tls\b') {
+            throw 'smoke_core.dll contains a .tls section (manual-map violation)'
+          }
+          if ($headers -notmatch '0\s+\[\s*0\]\s+RVA\s+\[size\]\s+of\s+Thread Storage Directory') {
+            throw 'smoke_core.dll has a non-empty Thread Storage Directory'
+          }
+
+          # Verify zero ABCFramework / AbcTest literal leaks in branded binary
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($forbidden in @('ABCFramework', 'AbcTest', 'abctest.')) {
+            if ($ascii.Contains($forbidden)) {
+              throw "Branded smoke_core.dll leaked forbidden literal: $forbidden"
+            }
+          }
+          Write-Output 'Subproject smoke passed: ABC_BUILD_TESTS=OFF, zero .tls section, zero brand leaks.'
+
+  release:
+    if: needs.meta.outputs.is-release == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run_release == true)
+    needs: [meta, static-checks, build-and-test, subproject-smoke]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: >-
+            -vv --latest --strip header
+            ${{ needs.meta.outputs.is-prerelease == 'false' && '--tag-pattern "^v[0-9]+\\.[0-9]+\\.[0-9]+$"' || '' }}
+        env:
+          OUTPUT: CHANGES.md
+          GITHUB_REPO: ${{ github.repository }}
+      - name: Verify release notes
+        shell: bash
+        run: |
+          if [[ ! -s CHANGES.md ]]; then
+            echo "::error::git-cliff did not generate release notes."
+            exit 1
+          fi
+          cat CHANGES.md
+      - name: Package clean source archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.meta.outputs.tag }}"
+          mkdir -p .build/release
+          git archive --format=zip --prefix="ABCFramework-${tag}/" -o ".build/release/ABCFramework-${tag}.zip" HEAD
+          git archive --format=tar.gz --prefix="ABCFramework-${tag}/" -o ".build/release/ABCFramework-${tag}.tar.gz" HEAD
+          (cd .build/release && sha256sum "ABCFramework-${tag}.zip" "ABCFramework-${tag}.tar.gz" > SHA256SUMS.txt)
+          cat .build/release/SHA256SUMS.txt
+      - name: Attest release archives
+        if: needs.meta.outputs.is-release == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            .build/release/ABCFramework-*.zip
+            .build/release/ABCFramework-*.tar.gz
+            .build/release/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        if: needs.meta.outputs.is-release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          prerelease: ${{ needs.meta.outputs.is-prerelease == 'true' }}
+          files: |
+            .build/release/ABCFramework-*.zip
+            .build/release/ABCFramework-*.tar.gz
+            .build/release/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          body_path: CHANGES.md
