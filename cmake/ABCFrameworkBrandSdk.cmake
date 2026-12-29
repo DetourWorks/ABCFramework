@@ -1,7 +1,10 @@
 include_guard(GLOBAL)
 function(abc_configure_brand_sdk)
+    # Match configure_file's normalized inputs so Ninja emits each dependency once.
+    get_filename_component(_abc_sdk_template_dir
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/templates" ABSOLUTE)
     file(GLOB_RECURSE _abc_sdk_templates CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/templates/*.in")
+        "${_abc_sdk_template_dir}/*.in")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_abc_sdk_templates})
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/BrandSdkFeatures.cmake")
     if(NOT DEFINED ABC_SDK_HAS_UNITY_NUMBER)
@@ -46,7 +49,7 @@ function(abc_configure_brand_sdk)
         endif()
         foreach(_abc_template IN LISTS _abc_templates)
             string(REGEX REPLACE "\\.in$" "" _abc_output "${_abc_template}")
-            configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/templates/${_abc_template}"
+            configure_file("${_abc_sdk_template_dir}/${_abc_template}"
                 "${ABC_GENERATED_INCLUDE_DIR}/${ABC_BRAND_LOWER}/sdk/${_abc_output}" @ONLY)
         endforeach()
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../sdk/standalone/sdk.h.in"
