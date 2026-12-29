@@ -19,7 +19,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') && format('-{0}', github.sha) || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}${{ ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('-{0}', github.sha)) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -188,8 +188,9 @@ jobs:
         shell: pwsh
         run: |
           $buildDir = ".build/ci-${{ matrix.name }}"
-          $listed = ctest --test-dir $buildDir -C RelWithDebInfo -N
-          $listed
+          $listed = (ctest --test-dir $buildDir -C RelWithDebInfo -N | Out-String)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $listed
           if ($listed -match 'Total Tests:\s*(\d+)') {
             $count = [int]$Matches[1]
             if ($count -lt ${{ matrix.expected_min_tests }}) {
@@ -230,8 +231,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .build/subproject-smoke/_deps/*-src
-          key: windows-2022-abc-deps-v1-headless-minimal-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', '.github/workflows/windows.yml') }}
-      - name: Configure and build synthetic branded subproject DLL
+          key: windows-2022-abc-deps-v1-subproject-smoke-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', '.github/workflows/windows.yml') }}
+      - name: Configure synthetic branded subproject
         shell: pwsh
         env:
           ABC_DEPS_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
@@ -257,6 +258,7 @@ jobs:
           add_library(smoke_core SHARED smoke_core.cpp)
           target_link_libraries(smoke_core PRIVATE abc_runtime abc_hook abc_plugin_host abc_services abc_platform_memory)
           target_compile_options(smoke_core PRIVATE /W4 /permissive- /EHsc /utf-8 /Zc:threadSafeInit-)
+          target_link_options(smoke_core PRIVATE /PDBALTPATH:%_PDB%)
           "@ | Set-Content -Path (Join-Path $smokeSrc 'CMakeLists.txt') -Encoding UTF8
           @"
           #include <abc/hook_manager.hpp>
@@ -280,7 +282,16 @@ jobs:
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ABC_DEPS_CACHED"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
+      - name: Save dependency sources
+        if: steps.dependency-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/subproject-smoke/_deps/*-src
+          key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
+      - name: Build and verify synthetic branded subproject DLL
+        shell: pwsh
+        run: |
+          $smokeBuild = Join-Path $PWD '.build/subproject-smoke'
           cmake --build $smokeBuild --config RelWithDebInfo --target smoke_core --parallel
           $rc = $LASTEXITCODE
           sccache --stop-server | Out-Null
@@ -327,8 +338,10 @@ jobs:
         with:
           config: .github/cliff.toml
           args: >-
-            -vv --latest --strip header
-            ${{ needs.meta.outputs.is-prerelease == 'false' && '--tag-pattern "^v[0-9]+\\.[0-9]+\\.[0-9]+$"' || '' }}
+            -vv --strip header
+            ${{ needs.meta.outputs.is-release == 'true' && '--latest' || '' }}
+            ${{ needs.meta.outputs.is-release == 'true' && needs.meta.outputs.is-prerelease == 'false' && '--tag-pattern "^v[0-9]+\.[0-9]+\.[0-9]+$"' || '' }}
+            ${{ needs.meta.outputs.is-release == 'true' && needs.meta.outputs.is-prerelease == 'true' && '--ignore-tags ""' || '' }}
         env:
           OUTPUT: CHANGES.md
           GITHUB_REPO: ${{ github.repository }}
