@@ -9,6 +9,15 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    # Embed object debug info (/Z7) instead of sharing per-target .pdb (/Zi) so
+    # parallel Ninja compiles and sccache never contend on mspdbsrv.exe (C1041).
+    foreach(_abc_z7_var IN ITEMS
+            CMAKE_C_FLAGS_DEBUG CMAKE_CXX_FLAGS_DEBUG
+            CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        string(REPLACE "/Zi" "/Z7" ${_abc_z7_var} "${${_abc_z7_var}}")
+    endforeach()
+endif()
 if(NOT ABC_BRAND_PASCAL)
     set(ABC_BRAND_PASCAL AbcTest)
     set(ABC_BRAND_UPPER ABCTEST)

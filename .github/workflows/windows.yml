@@ -151,6 +151,8 @@ jobs:
             '-DCMAKE_CXX_COMPILER=cl',
             '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
             '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_POLICY_DEFAULT_CMP0141=NEW',
+            '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded',
             "-DABC_FRAMEWORK_VERSION=${{ needs.meta.outputs.version }}",
             '-DABC_UI_BUILD_SHELL=${{ matrix.ui_shell }}',
             '-DABC_BUILD_RENDER=${{ matrix.render }}',
@@ -248,7 +250,7 @@ jobs:
           set(ABC_IMPL_NS smokebrand_fw)
           set(ABC_GAME_ID smokegame)
           set(ABC_ENABLE_LITERAL_OBFUSCATION ON)
-          add_subdirectory("${abcPath}" "\${CMAKE_BINARY_DIR}/_abc_framework")
+          add_subdirectory("${abcPath}" "`${CMAKE_BINARY_DIR}/_abc_framework")
           if(TARGET abc_test_runtime_hook)
             message(FATAL_ERROR "ABC_BUILD_TESTS must default to OFF when consumed as a subproject")
           endif()
@@ -274,6 +276,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache `
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ABC_DEPS_CACHED"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
