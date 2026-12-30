@@ -2,6 +2,7 @@
 
 #include <abc/i18n.hpp>
 #include <abc/input_service.hpp>
+#include <abc/menu_keys.hpp>
 #include <abc/platform_notice.hpp>
 #include <abc/platform_settings.hpp>
 #include <abc/platform_ui_layout.hpp>
@@ -153,6 +154,38 @@ ABC_TEST(platform_settings_and_notice_persistence) {
         REQUIRE(snap.values.advanced_developer_mode == true);
         REQUIRE(snap.values.interface_notice_accepted_version == kPlatformNoticeVersion);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Extended virtual key naming (bit 24 avoids Insert/Delete -> Num 0/Del)
+// ---------------------------------------------------------------------------
+ABC_TEST(extended_virtual_key_name_resolution) {
+    constexpr LONG kExtendedBit = 1L << 24;
+    for (const std::uint32_t key : {
+             VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT,
+             VK_INSERT, VK_DELETE, VK_RCONTROL, VK_RMENU, VK_NUMLOCK, VK_DIVIDE,
+             VK_LWIN, VK_RWIN, VK_APPS}) {
+        REQUIRE(IsExtendedVirtualKey(key));
+        REQUIRE((VirtualKeyNameLParam(key) & kExtendedBit) != 0);
+    }
+    for (const std::uint32_t key : {
+             static_cast<std::uint32_t>(VK_NUMPAD0),
+             static_cast<std::uint32_t>(VK_DECIMAL),
+             static_cast<std::uint32_t>('A')}) {
+        REQUIRE(!IsExtendedVirtualKey(key));
+        REQUIRE((VirtualKeyNameLParam(key) & kExtendedBit) == 0);
+    }
+    const auto insert_name = ResolveVirtualKeyNameUtf8(VK_INSERT);
+    const auto num0_name = ResolveVirtualKeyNameUtf8(VK_NUMPAD0);
+    REQUIRE(insert_name.has_value() && !insert_name->empty());
+    REQUIRE(num0_name.has_value() && !num0_name->empty());
+    REQUIRE(*insert_name != *num0_name);
+
+    const auto delete_name = ResolveVirtualKeyNameUtf8(VK_DELETE);
+    const auto num_del_name = ResolveVirtualKeyNameUtf8(VK_DECIMAL);
+    REQUIRE(delete_name.has_value() && !delete_name->empty());
+    REQUIRE(num_del_name.has_value() && !num_del_name->empty());
+    REQUIRE(*delete_name != *num_del_name);
 }
 
 #if ABC_TEST_HAS_UI_SHELL

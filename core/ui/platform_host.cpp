@@ -5,6 +5,7 @@
 #include <abc/imgui_win32_loader.hpp>
 #include <abc/platform_host.hpp>
 #include <abc/embedded_ui_session.hpp>
+#include <abc/menu_keys.hpp>
 #include <abc/path_utf8.hpp>
 #include <abc/ui_config.hpp>
 #include <abc/platform_window_region.hpp>
@@ -8782,25 +8783,12 @@ private:
     }
 
     std::string VirtualKeyName(const std::uint32_t key) const {
-        const auto fallback = [&] {
-            const std::string key_text = std::to_string(key);
-            const std::array<std::string_view, 1> arguments{key_text};
-            return Format(abc::MessageId::SettingsVirtualKey, arguments);
-        };
-        const UINT scan_code = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
-        wchar_t buffer[64]{};
-        const LONG parameter = static_cast<LONG>(scan_code << 16U);
-        if (GetKeyNameTextW(parameter, buffer, static_cast<int>(std::size(buffer))) <= 0) {
-            return fallback();
+        if (auto resolved = abc::ResolveVirtualKeyNameUtf8(key)) {
+            return std::move(*resolved);
         }
-        const int size = WideCharToMultiByte(
-            CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
-        if (size <= 1) return fallback();
-        std::string result(static_cast<std::size_t>(size), '\0');
-        static_cast<void>(WideCharToMultiByte(
-            CP_UTF8, 0, buffer, -1, result.data(), size, nullptr, nullptr));
-        result.pop_back();
-        return result;
+        const std::string key_text = std::to_string(key);
+        const std::array<std::string_view, 1> arguments{key_text};
+        return Format(abc::MessageId::SettingsVirtualKey, arguments);
     }
 
     [[nodiscard]] const char* LanguagePreferenceLabel(

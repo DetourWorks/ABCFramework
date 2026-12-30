@@ -6,7 +6,9 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <optional>
+#include <string>
 #include <string_view>
 
 ABC_NAMESPACE_BEGIN
@@ -55,5 +57,42 @@ private:
         return IsMenuKeyValid(value) ? std::optional<std::uint32_t>(value) : std::nullopt;
     }
 };
+
+[[nodiscard]] inline bool IsExtendedVirtualKey(const std::uint32_t key) noexcept {
+    switch (key) {
+    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+    case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+    case VK_INSERT: case VK_DELETE: case VK_RCONTROL: case VK_RMENU:
+    case VK_NUMLOCK: case VK_DIVIDE:
+    case VK_LWIN: case VK_RWIN: case VK_APPS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline LONG VirtualKeyNameLParam(const std::uint32_t key) noexcept {
+    const UINT scan_code = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+    LONG parameter = static_cast<LONG>((scan_code & 0xFFU) << 16U);
+    if (IsExtendedVirtualKey(key)) parameter |= 1L << 24;
+    return parameter;
+}
+
+[[nodiscard]] inline std::optional<std::string> ResolveVirtualKeyNameUtf8(
+    const std::uint32_t key) {
+    wchar_t buffer[64]{};
+    if (GetKeyNameTextW(VirtualKeyNameLParam(key), buffer,
+            static_cast<int>(std::size(buffer))) <= 0) {
+        return std::nullopt;
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return std::nullopt;
+    std::string result(static_cast<std::size_t>(size), '\0');
+    static_cast<void>(WideCharToMultiByte(
+        CP_UTF8, 0, buffer, -1, result.data(), size, nullptr, nullptr));
+    result.pop_back();
+    return result;
+}
 
 ABC_NAMESPACE_END
