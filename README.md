@@ -5,14 +5,6 @@
 **稳定、模块化、编译期品牌化的 Windows x64 游戏插件框架底座**
 
 <p align="center">
-  <a href="#-核心能力">核心能力</a> ·
-  <a href="#-架构概览">架构概览</a> ·
-  <a href="#-快速开始">快速开始</a> ·
-  <a href="#-版本与质量保障">版本与保障</a> ·
-  <a href="#-鸣谢">鸣谢</a>
-</p>
-
-<p align="center">
   <a href="https://github.com/DetourWorks/ABCFramework/releases"><img src="https://img.shields.io/github/v/release/DetourWorks/ABCFramework?include_prereleases" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
