@@ -2,6 +2,7 @@
 
 #include <abc/ue/platform_host_page_provider.hpp>
 #include <abc/ue5/compatibility.hpp>
+#include <abc/ue5/profile_runtime.hpp>
 
 ABC_NAMESPACE_BEGIN
 namespace ue5 {
