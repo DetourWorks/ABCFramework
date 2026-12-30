@@ -34,6 +34,7 @@ if(ABC_SDK_PRODUCT_ROOT)
     set(_abc_ui_shell_default ON)
 endif()
 option(ABC_UI_BUILD_SHELL "Build the platform shell and ImGui services" ${_abc_ui_shell_default})
+option(ABC_BUILD_LAUNCHER_UI "Build the shared Liquid Glass desktop launcher UI" ${ABC_UI_BUILD_SHELL})
 option(ABC_BUILD_RENDER "Build the shared embedded rendering suites" ${ABC_UI_BUILD_SHELL})
 include(cmake/ABCFrameworkEngineFeatures.cmake)
 include(cmake/ABCFrameworkInfrastructure.cmake)
@@ -98,6 +99,13 @@ if(ABC_BUILD_INFRASTRUCTURE)
         include(cmake/ABCFrameworkUi.cmake)
         abc_configure_ui()
     endif()
+    if(ABC_BUILD_LAUNCHER_UI)
+        if(NOT ABC_UI_BUILD_SHELL)
+            message(FATAL_ERROR "ABC_BUILD_LAUNCHER_UI requires ABC_UI_BUILD_SHELL")
+        endif()
+        include(cmake/ABCFrameworkLauncherUi.cmake)
+        abc_configure_launcher_ui()
+    endif()
     if(ABC_BUILD_RENDER)
         if(NOT ABC_UI_BUILD_SHELL)
             message(FATAL_ERROR "Rendering suites require ABC_UI_BUILD_SHELL")
@@ -141,6 +149,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         "${CMAKE_CURRENT_SOURCE_DIR}/core/diagnostics/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/repository/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/launcher/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/launcher_ui/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/bootstrap/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/ui/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/render/include"

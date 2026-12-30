@@ -198,6 +198,12 @@ function(abc_configure_infrastructure_headers)
             file(GLOB_RECURSE _abc_ui_message_sources CONFIGURE_DEPENDS
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../core/ui/*.cpp"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../core/ui/*.hpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../core/launcher_ui/*.cpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../core/launcher_ui/*.hpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue/*.cpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue/*.hpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue4/*.cpp"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue4/*.hpp"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue5/*.cpp"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/ue5/*.hpp"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/unity/*.cpp"
