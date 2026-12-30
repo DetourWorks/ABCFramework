@@ -13,7 +13,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DetourWorks/ABCFramework/actions/workflows/windows.yml"><img src="https://github.com/DetourWorks/ABCFramework/actions/workflows/windows.yml/badge.svg" alt="Windows CI" /></a>
   <a href="https://github.com/DetourWorks/ABCFramework/releases"><img src="https://img.shields.io/github/v/release/DetourWorks/ABCFramework?include_prereleases" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
