@@ -75,7 +75,7 @@ Agent 请在会话开始时手动引用本文件。
 - **渲染与 UI 边界**：`core/ui/` 与 `engines/render_*` 负责 Present/Resize/输入/IME/界面生命周期。
   Render 回调不得扫描插件包、加载 DLL、等待生命周期任务或执行同步文件/网络 I/O。所有 HLSL 着色器
   必须离线预编译为字节码数组，生产 Core 镜像不得引入 `d3dcompiler*.dll` 运行期导入。
-- **引擎套件按需装配**：`engines/ue5/`、`engines/unity/` 与 `engines/render_*` 均通过 CMake 选项按需启用，
+- **引擎套件按需装配**：`engines/ue/`（`ue4`/`ue5` 共享底座）、`engines/ue4/`、`engines/ue5/`、`engines/unity/` 与 `engines/render*` 均通过 CMake 选项按需启用，
   未启用时不得引入对应依赖或破坏最小核心构建。
 
 ## SDK 与 Schema 模板（强制）
@@ -127,6 +127,6 @@ Retry API 或测试验证路径；集中安全原语后，reparse、原子性、
 | 插件宿主、隔离与仓储 | `core/plugin/`、`core/repository/` |
 | 平台服务、本地化与诊断 | `core/platform/windows/`、`core/services/`、`core/i18n/`、`core/diagnostics/` |
 | 共享界面、启动器与引导 | `core/ui/`、`core/launcher/`、`core/bootstrap/` |
-| 渲染与引擎套件 | `engines/render_common/`、`engines/render_dx11/`、`engines/render_dx12/`、`engines/ue5/`、`engines/unity/` |
+| 渲染与引擎套件 | `engines/render/`、`engines/render_dx11/`、`engines/render_dx12/`、`engines/ue/`、`engines/ue4/`、`engines/ue5/`、`engines/unity/` |
 | SDK / Schema 模板与同步 | `sdk/templates/`、`schemas/templates/`、`cmake/SyncBrandSdk.cmake`、`cmake/SyncBrandSchemas.cmake` |
 | 集成测试、版本与 CI 门禁 | `tests/`、`cmake/ABCFrameworkVersion.cmake`、`tools/check_framework_hygiene.ps1`、`.github/workflows/windows.yml` |

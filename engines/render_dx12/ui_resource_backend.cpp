@@ -1,6 +1,6 @@
 #include <abc/render/dx12/ui_resource_backend.hpp>
 #include <abc/render/dx12/shared_texture_import.hpp>
-#include "../render_common/font_pixels.hpp"
+#include "../render/font_pixels.hpp"
 
 #include <abc/brand_abi_aliases.hpp>
 #include <abc/plugin_ui_contracts.hpp>

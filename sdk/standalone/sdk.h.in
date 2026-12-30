@@ -22,6 +22,9 @@
 #include "@ABC_BRAND_LOWER@/sdk/services/mods.h"
 #endif
 
+#if @ABC_SDK_HAS_UE4@
+#include "@ABC_BRAND_LOWER@/sdk/services/ue4.h"
+#endif
 #if @ABC_SDK_HAS_UE5@
 #include "@ABC_BRAND_LOWER@/sdk/services/ue5.h"
 #endif

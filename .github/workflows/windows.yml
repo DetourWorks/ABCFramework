@@ -96,6 +96,7 @@ jobs:
           - name: headless-minimal
             ui_shell: 'OFF'
             render: 'OFF'
+            ue4: 'OFF'
             ue5: 'OFF'
             unity: 'OFF'
             obfuscate: 'OFF'
@@ -103,10 +104,11 @@ jobs:
           - name: full-all-kits
             ui_shell: 'ON'
             render: 'ON'
+            ue4: 'ON'
             ue5: 'ON'
             unity: 'ON'
             obfuscate: 'ON'
-            expected_min_tests: 7
+            expected_min_tests: 8
     env:
       SCCACHE_DIR: ${{ github.workspace }}/.build/sccache
       SCCACHE_CACHE_SIZE: 2G
@@ -156,6 +158,7 @@ jobs:
             "-DABC_FRAMEWORK_VERSION=${{ needs.meta.outputs.version }}",
             '-DABC_UI_BUILD_SHELL=${{ matrix.ui_shell }}',
             '-DABC_BUILD_RENDER=${{ matrix.render }}',
+            '-DABC_ENGINE_ENABLE_UE4=${{ matrix.ue4 }}',
             '-DABC_ENGINE_ENABLE_UE5=${{ matrix.ue5 }}',
             '-DABC_ENGINE_ENABLE_UNITY=${{ matrix.unity }}',
             '-DABC_ENABLE_LITERAL_OBFUSCATION=${{ matrix.obfuscate }}',

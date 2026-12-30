@@ -6,7 +6,9 @@
 #include <abc/signature_updater.hpp>
 #include <abc/ue5/bit_reader.hpp>
 #include <abc/ue5/build_profile.hpp>
+#if defined(ABC_UE5_HAS_MODS) && ABC_UE5_HAS_MODS
 #include <abc/ue5/pak_mod_catalog.hpp>
+#endif
 #include <abc/ue5/symbol_resolver.hpp>
 
 #include <Windows.h>
@@ -216,11 +218,13 @@ ABC_TEST(ue5_bit_reader_and_pak_catalog) {
     REQUIRE(reader.ReadSerializeInt(16, packed));
     REQUIRE(packed < 16);
 
+#if defined(ABC_UE5_HAS_MODS) && ABC_UE5_HAS_MODS
     Sandbox sb("abc-ue5-pakcat");
     WriteFile(sb.root / "SampleMod" / "SampleMod_P.pak", "not-a-real-pak-placeholder");
     const auto mods = ReadPakModCatalog(sb.root, nlohmann::json::object());
     REQUIRE(mods.size() == 1);
     REQUIRE(mods[0].name == "SampleMod");
+#endif
 }
 
 }  // namespace

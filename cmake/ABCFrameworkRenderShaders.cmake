@@ -8,7 +8,7 @@ function(abc_configure_render_shaders target)
         if(NOT DEFINED ABC_RENDER_ENABLE_DX12)
             set(ABC_RENDER_ENABLE_DX12 ON)
         endif()
-        set(_abc_shader_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/render_common/shaders")
+        set(_abc_shader_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines/render/shaders")
         set(_abc_shader_output "${ABC_GENERATED_INCLUDE_DIR}/abc/shaders")
         file(MAKE_DIRECTORY "${_abc_shader_output}")
         file(GLOB _abc_fxc_candidates

@@ -29,18 +29,19 @@ function(abc_configure_render)
         endif()
     endwhile()
     set(_abc_engines "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../engines")
-    configure_file("${_abc_engines}/render_common/render_config.hpp.in"
+    configure_file("${_abc_engines}/render/render_config.hpp.in"
         "${ABC_GENERATED_INCLUDE_DIR}/abc/render_config.hpp" @ONLY)
 
-    file(GLOB _abc_common_sources CONFIGURE_DEPENDS "${_abc_engines}/render_common/*.cpp")
+    file(GLOB _abc_common_sources CONFIGURE_DEPENDS "${_abc_engines}/render/*.cpp")
     if(TARGET abc_render_shader_bytecode)
         list(FILTER _abc_common_sources EXCLUDE REGEX "/(liquid_glass_internal|imgui_shader_shim|imgui_win32_loader)\\.cpp$")
     endif()
-    abc_static_library(abc_render_common ${_abc_common_sources})
-    target_include_directories(abc_render_common PUBLIC "${_abc_engines}/render_common/include")
-    target_link_libraries(abc_render_common PUBLIC abc_ui abc_hook abc_platform_windows
+    abc_static_library(abc_render ${_abc_common_sources})
+    target_include_directories(abc_render PUBLIC "${_abc_engines}/render/include")
+    target_link_libraries(abc_render PUBLIC abc_ui abc_hook abc_platform_windows
         PRIVATE imm32 user32 gdi32 dwmapi.lib)
-    abc_configure_render_shaders(abc_render_common)
+    abc_configure_render_shaders(abc_render)
+    add_library(abc_render_common ALIAS abc_render)
 
     if(ABC_RENDER_ENABLE_DX11)
         file(GLOB _abc_dx11_sources CONFIGURE_DEPENDS "${_abc_engines}/render_dx11/*.cpp")
@@ -49,7 +50,7 @@ function(abc_configure_render)
         endif()
         abc_static_library(abc_render_dx11 ${_abc_dx11_sources})
         target_include_directories(abc_render_dx11 PUBLIC "${_abc_engines}/render_dx11/include")
-        target_link_libraries(abc_render_dx11 PUBLIC abc_render_common abc_ui abc_imgui
+        target_link_libraries(abc_render_dx11 PUBLIC abc_render abc_ui abc_imgui
             PRIVATE d3d11 dxgi dxguid)
         abc_configure_render_shaders(abc_render_dx11)
     endif()
@@ -70,7 +71,7 @@ function(abc_configure_render)
         list(FILTER _abc_dx12_sources EXCLUDE REGEX "/frame_aux[^/]*\\.cpp$")
         abc_static_library(abc_render_dx12 ${_abc_dx12_sources})
         target_include_directories(abc_render_dx12 PUBLIC "${_abc_engines}/render_dx12/include")
-        target_link_libraries(abc_render_dx12 PUBLIC abc_render_common abc_ui abc_imgui
+        target_link_libraries(abc_render_dx12 PUBLIC abc_render abc_ui abc_imgui
             PRIVATE d3d12 dxgi dxguid)
         if(ABC_RENDER_ENABLE_DX11)
             target_link_libraries(abc_render_dx12 PRIVATE abc_render_dx11)

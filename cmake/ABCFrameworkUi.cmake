@@ -109,15 +109,15 @@ function(abc_configure_ui)
         # Vendor shader and Win32 shims have no host-shell link dependency.
         # Both material backends share the same bytecode/callback owner.
         abc_static_library(abc_render_shader_bytecode
-            "${_abc_engines}/render_common/liquid_glass_internal.cpp"
-            "${_abc_engines}/render_common/imgui_shader_shim.cpp"
-            "${_abc_engines}/render_common/imgui_win32_loader.cpp")
+            "${_abc_engines}/render/liquid_glass_internal.cpp"
+            "${_abc_engines}/render/imgui_shader_shim.cpp"
+            "${_abc_engines}/render/imgui_win32_loader.cpp")
         set(_abc_imgui_headers_target abc_imgui)
         if(ABC_UI_IMGUI_TARGET)
             set(_abc_imgui_headers_target "${ABC_UI_IMGUI_TARGET}")
         endif()
         target_include_directories(abc_render_shader_bytecode PUBLIC
-            "${_abc_engines}/render_common/include" "${_abc_ui_root}/include"
+            "${_abc_engines}/render/include" "${_abc_ui_root}/include"
             PRIVATE "$<TARGET_PROPERTY:${_abc_imgui_headers_target},INTERFACE_INCLUDE_DIRECTORIES>")
         abc_configure_render_shaders(abc_render_shader_bytecode)
         target_link_libraries(abc_imgui INTERFACE abc_render_shader_bytecode)
@@ -127,7 +127,7 @@ function(abc_configure_ui)
             "${_abc_ui_root}/platform_ui_palette.cpp"
             "${_abc_engines}/render_dx11/liquid_glass.cpp")
         target_include_directories(abc_ui_materials PUBLIC "${_abc_ui_root}/include"
-            "${_abc_engines}/render_common/include")
+            "${_abc_engines}/render/include")
         target_link_libraries(abc_ui_materials PUBLIC abc_render_shader_bytecode abc_imgui
             PRIVATE d3d11 dxgi dxguid)
         abc_configure_render_shaders(abc_ui_materials)

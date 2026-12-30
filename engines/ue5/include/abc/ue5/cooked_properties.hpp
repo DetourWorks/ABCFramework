@@ -1,52 +1,26 @@
 #pragma once
-#include <abc/brand_config.hpp>
-
+#include <abc/ue/cooked_properties.hpp>
 #include <abc/ue5/symbol_resolver.hpp>
-
-#include <cstdint>
-#include <functional>
-#include <map>
-#include <memory>
-#include <span>
-#include <string>
-#include <vector>
 
 ABC_NAMESPACE_BEGIN
 namespace ue5 {
+using Ue5CookedProperty = ue::UeCookedProperty;
+using Ue5CookedSchemas = ue::UeCookedSchemas;
+using Ue5CookedStruct = ue::UeCookedStruct;
+using Ue5CookedType = ue::UeCookedType;
 
-struct Ue5CookedType {
-    std::string kind;
-    std::string structure;
-    std::uint32_t enum_size{};
-    std::vector<Ue5CookedType> inner;
-    bool operator==(const Ue5CookedType&) const = default;
-};
+inline Ue5CookedSchemas SnapshotUe5CookedSchemas(
+    const BuildProfile& profile, const SymbolMemory& memory, std::uintptr_t root,
+    const std::function<std::string(std::uint32_t)>& resolve_name) {
+    return ue::SnapshotUeCookedSchemas(profile, memory, root, resolve_name);
+}
 
-struct Ue5CookedProperty {
-    std::string name;
-    std::uint32_t array_index{};
-    Ue5CookedType type;
-    bool operator==(const Ue5CookedProperty&) const = default;
-};
-
-struct Ue5CookedStruct {
-    bool native_serializer{};
-    std::vector<Ue5CookedProperty> properties;
-};
-using Ue5CookedSchemas = std::map<std::string, Ue5CookedStruct, std::less<>>;
-
-// Native reflected metadata is immutable after registration. The caller looks
-// up the native root on Game; this copies its metadata on Worker without retaining
-// any engine pointers. Every memory layout comes from the active Profile.
-Ue5CookedSchemas SnapshotUe5CookedSchemas(const BuildProfile& profile,
-    const SymbolMemory& memory, std::uintptr_t root,
-    const std::function<std::string(std::uint32_t)>& resolve_name);
-
-// Validate the original CDO stream and its null sparse-class-data reference
-// against the current declarations. Never reinterpret or rewrite field indices.
-bool ValidateUe5CookedDefault(std::span<const std::uint8_t> bytes,
-    std::span<const Ue5CookedProperty> properties, const Ue5CookedSchemas& schemas,
-    std::size_t name_count, std::size_t import_count, std::size_t export_count);
-
-} // namespace ue5
+inline bool ValidateUe5CookedDefault(
+    std::span<const std::uint8_t> bytes, std::span<const Ue5CookedProperty> properties,
+    const Ue5CookedSchemas& schemas, std::size_t name_count, std::size_t import_count,
+    std::size_t export_count) {
+    return ue::ValidateUeCookedDefault(
+        bytes, properties, schemas, name_count, import_count, export_count, ue::UeVectorPrecision::Float64);
+}
+}  // namespace ue5
 ABC_NAMESPACE_END

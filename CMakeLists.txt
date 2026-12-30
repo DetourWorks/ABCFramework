@@ -105,8 +105,12 @@ if(ABC_BUILD_INFRASTRUCTURE)
         include(cmake/ABCFrameworkRender.cmake)
         abc_configure_render()
     endif()
+    if(ABC_ENGINE_ENABLE_UE4)
+        include(cmake/ABCFrameworkUE4.cmake)
+        abc_configure_engine_ue4()
+    endif()
     if(ABC_ENGINE_ENABLE_UE5)
-        include(cmake/ABCFrameworkUe5.cmake)
+        include(cmake/ABCFrameworkUE5.cmake)
         abc_configure_engine_ue5()
     endif()
     if(ABC_ENGINE_ENABLE_UNITY)
@@ -139,9 +143,11 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         "${CMAKE_CURRENT_SOURCE_DIR}/core/launcher/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/bootstrap/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/core/ui/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/engines/render_common/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engines/render/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/render_dx11/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/render_dx12/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engines/ue/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engines/ue4/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/ue5/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/engines/unity/include" PARENT_SCOPE)
     set(ABC_GENERATED_INCLUDE_DIR "${ABC_GENERATED_INCLUDE_DIR}" PARENT_SCOPE)

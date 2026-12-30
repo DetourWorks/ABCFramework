@@ -69,7 +69,7 @@ endif()
 
 # 5. Embedded DX11 / DX12 rendering integration on WARP software adapter
 if(ABC_BUILD_RENDER)
-    set(_abc_render_test_libs abc_render_common abc_ui abc_imgui d3d11 dxgi)
+    set(_abc_render_test_libs abc_render abc_ui abc_imgui d3d11 dxgi)
     set(_abc_render_test_defs)
     if(TARGET abc_render_dx11)
         list(APPEND _abc_render_test_libs abc_render_dx11)
@@ -89,10 +89,21 @@ if(ABC_BUILD_RENDER)
         LABELS "render;gpu")
 endif()
 
-# 6. Generic UE5 engine kit integration (synthetic memory & pak containers, no game process)
+# 6. Generic UE4 engine kit integration (synthetic Float32 memory & profiles, no game process)
+if(ABC_ENGINE_ENABLE_UE4)
+    abc_add_integration_test(abc_test_engine_ue4 test_engine_ue4.cpp
+        LIBS abc_engine_ue4 abc_hook abc_platform_memory abc_services nlohmann_json::nlohmann_json
+        LABELS "ue4;fast")
+endif()
+
+# 7. Generic UE5 engine kit integration (synthetic Float64 LWC memory & pak containers, no game process)
 if(ABC_ENGINE_ENABLE_UE5)
+    set(_abc_ue5_test_libs abc_engine_ue5 abc_hook abc_platform_memory abc_services nlohmann_json::nlohmann_json)
+    if(ABC_UE_ENABLE_MODS)
+        list(APPEND _abc_ue5_test_libs abc_blake3)
+    endif()
     abc_add_integration_test(abc_test_engine_ue5 test_engine_ue5.cpp
-        LIBS abc_engine_ue5 abc_hook abc_platform_memory abc_services abc_blake3 nlohmann_json::nlohmann_json
+        LIBS ${_abc_ue5_test_libs}
         LABELS "ue5;fast")
 endif()
 
