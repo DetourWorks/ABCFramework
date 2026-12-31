@@ -192,6 +192,46 @@ const char* LanguageSettingText(const Translator& t) noexcept {
     }
 }
 
+template <class Enum = MessageId>
+const char* SkipOfficialLauncherText(const Translator& t, const LauncherAppSpec& spec) noexcept {
+    if (!spec.skip_official_launcher_label.empty()) return spec.skip_official_launcher_label.c_str();
+    if constexpr (requires { Enum::LauncherSettingSkipOfficialLauncher; }) {
+        return t.Text(Enum::LauncherSettingSkipOfficialLauncher).data();
+    } else {
+        return "Skip official launcher";
+    }
+}
+
+template <class Enum = MessageId>
+const char* CompatibilityModeText(const Translator& t, const LauncherAppSpec& spec) noexcept {
+    if (!spec.compatibility_mode_label.empty()) return spec.compatibility_mode_label.c_str();
+    if constexpr (requires { Enum::LauncherSettingCompatibilityMode; }) {
+        return t.Text(Enum::LauncherSettingCompatibilityMode).data();
+    } else {
+        return "Compatibility injection mode";
+    }
+}
+
+template <class Enum = MessageId>
+const char* PrimaryLaunchModeText(const Translator& t, const LauncherAppSpec& spec) noexcept {
+    if (!spec.primary_launch_mode_label.empty()) return spec.primary_launch_mode_label.c_str();
+    if constexpr (requires { Enum::LauncherModeLiveAttach; }) {
+        return t.Text(Enum::LauncherModeLiveAttach).data();
+    } else {
+        return "Inject Mode";
+    }
+}
+
+template <class Enum = MessageId>
+const char* OpenOfficialLauncherText(const Translator& t, const LauncherAppSpec& spec) noexcept {
+    if (!spec.open_official_launcher_label.empty()) return spec.open_official_launcher_label.c_str();
+    if constexpr (requires { Enum::LauncherOpenJapaneseLauncher; }) {
+        return t.Text(Enum::LauncherOpenJapaneseLauncher).data();
+    } else {
+        return "Open Official Launcher";
+    }
+}
+
 const char* OfficialLauncherDirText(const Translator& t) noexcept {
     return TextOrFallback(t, IsChineseLocale(t), "启动器目录", "Launcher Directory");
 }
@@ -468,8 +508,7 @@ struct LauncherUpdateStatus final {
     std::string page_url;
     launcher::ReleaseAsset asset;
     std::string notes;
-    std::string quark_url;
-    std::string baidu_url;
+    std::vector<LauncherExternalLink> extra_links;
     LauncherUpdateFailure failure{LauncherUpdateFailure::None};
     int http_status{};
     std::string detail;
@@ -1223,11 +1262,9 @@ public:
             state_.update.remote_version = release->version;
             state_.update.page_url = release->page_url;
             state_.update.notes = release->notes;
-            if constexpr (requires { release->quark_url; }) {
-                state_.update.quark_url = release->quark_url;
-            }
-            if constexpr (requires { release->baidu_url; }) {
-                state_.update.baidu_url = release->baidu_url;
+            state_.update.extra_links.clear();
+            if (spec_.extract_update_links && state_.translator != nullptr) {
+                state_.update.extra_links = spec_.extract_update_links(body, *state_.translator);
             }
             if (const auto* asset = launcher::FindRuntimeAsset(*release)) {
                 state_.update.asset = *asset;
@@ -2350,28 +2387,6 @@ void DrawLaunchMode(
         .request_redraw = [&graphics] { graphics.redraw_required = true; },
     };
 
-    if (!spec.extra_launch_modes.empty()) {
-        std::vector<const char*> mode_labels;
-        const std::string primary = !spec.primary_launch_mode_label.empty()
-            ? spec.primary_launch_mode_label
-            : std::string(IsChineseLocale(translator) ? "注入模式" : "Inject Mode");
-        mode_labels.push_back(primary.c_str());
-        for (const auto& m : spec.extra_launch_modes) mode_labels.push_back(m.label.c_str());
-        glass::SegmentedOptions seg;
-        seg.height = 46.0f;
-        seg.padding_x = 26.0f;
-        seg.scale = g_launcher_dpi_scale;
-        if (snapshot.busy) seg.disabled_mask = (1U << mode_labels.size()) - 1U;
-        if (selected_launch_mode >= static_cast<int>(mode_labels.size())) selected_launch_mode = 0;
-        static_cast<void>(glass::SegmentedControl("launch-delivery-mode", mode_labels, selected_launch_mode, seg));
-        ImGui::Spacing();
-        if (selected_launch_mode > 0) {
-            const auto& extra = spec.extra_launch_modes[static_cast<std::size_t>(selected_launch_mode - 1)];
-            if (extra.draw) extra.draw(tab_ctx);
-            return;
-        }
-    }
-
     const auto& client = controller.ActiveClientSpec(snapshot.selected_client);
     if (spec.show_official_launcher_path) {
         ImGui::TextUnformatted(OfficialLauncherDirText(translator));
@@ -2401,7 +2416,7 @@ void DrawLaunchMode(
     if (spec.show_skip_official_launcher_toggle) {
         ImGui::Spacing();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(IsChineseLocale(translator) ? "跳过官方启动器" : "Skip official launcher");
+        ImGui::TextUnformatted(SkipOfficialLauncherText(translator, spec));
         ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(80.0f));
         bool skip_official = snapshot.skip_official_launcher;
         ImGui::BeginDisabled(snapshot.busy);
@@ -2427,7 +2442,7 @@ void DrawLaunchMode(
     if (spec.show_compatibility_mode_toggle) {
         ImGui::Spacing();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(IsChineseLocale(translator) ? "兼容注入模式" : "Compatibility injection mode");
+        ImGui::TextUnformatted(CompatibilityModeText(translator, spec));
         ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(80.0f));
         bool compat = snapshot.compatibility_mode;
         ImGui::BeginDisabled(snapshot.busy);
@@ -2441,57 +2456,95 @@ void DrawLaunchMode(
     ImGui::Separator();
     ImGui::Spacing();
 
+    if (!spec.extra_launch_modes.empty()) {
+        std::vector<const char*> mode_labels;
+        mode_labels.push_back(PrimaryLaunchModeText(translator, spec));
+        for (const auto& m : spec.extra_launch_modes) mode_labels.push_back(m.label.c_str());
+        glass::SegmentedOptions seg;
+        seg.height = 54.0f;
+        seg.padding_x = 38.0f;
+        seg.scale = g_launcher_dpi_scale;
+        if (snapshot.busy) seg.disabled_mask = (1U << mode_labels.size()) - 1U;
+        if (selected_launch_mode >= static_cast<int>(mode_labels.size())) selected_launch_mode = 0;
+        static_cast<void>(glass::SegmentedControl("launch-mode", mode_labels, selected_launch_mode, seg));
+        ImGui::Spacing();
+    } else {
+        selected_launch_mode = 0;
+    }
+
     if (ImGui::BeginChild("LaunchModeContent", {0.0f, 0.0f}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        DrawProcessOverview(controller, snapshot, translator);
+        if (selected_launch_mode > 0) {
+            const auto& extra = spec.extra_launch_modes[static_cast<std::size_t>(selected_launch_mode - 1)];
+            if (extra.draw) extra.draw(tab_ctx);
+        } else {
+            DrawProcessOverview(controller, snapshot, translator);
 
-        // Bottom command row matching AnomalyLauncher pixel geometry.
-        const bool has_attachable = std::any_of(snapshot.processes.begin(), snapshot.processes.end(),
-            [](const auto& p) { return p.Compatible(); });
-        const bool can_inject = !snapshot.busy && snapshot.core_available && has_attachable;
-        const bool can_launch = !snapshot.busy && snapshot.core_available && !snapshot.game_directory.empty() &&
-            (!spec.show_inject_running_button || snapshot.processes.empty());
+            // Bottom command row matching main launcher pixel geometry.
+            const bool open_launcher_only = client.require_launcher_approval && snapshot.game_directory.empty();
+            const bool direct_launch = (!spec.show_official_launcher_path || snapshot.skip_official_launcher) &&
+                !open_launcher_only;
+            const bool launch_path_available = direct_launch
+                ? !snapshot.game_directory.empty() : !snapshot.launcher_executable.empty();
+            const bool has_attachable = std::any_of(snapshot.processes.begin(), snapshot.processes.end(),
+                [](const auto& p) { return p.Compatible(); });
+            const bool can_inject = !snapshot.busy && snapshot.core_available && has_attachable;
+            const bool can_launch = !snapshot.busy && launch_path_available &&
+                (open_launcher_only || (snapshot.core_available &&
+                    (!spec.show_inject_running_button || snapshot.processes.empty())));
 
-        const char* launch_label = Text(translator, MessageId::LauncherLaunchAttach);
-        const float launch_width = (std::max)(240.0f, CommandButtonWidth(0xe768, launch_label));
-        const char* inject_label = InjectRunningActionText(translator);
-        const float inject_width = spec.show_inject_running_button
-            ? (std::max)(200.0f, CommandButtonWidth(0xe8e5, inject_label))
-            : 0.0f;
-        const char* official_label = IsChineseLocale(translator) ? "打开官方启动器" : "Open Official Launcher";
-        const float official_width = spec.show_open_official_launcher_button
-            ? (std::max)(180.0f, CommandButtonWidth(0xe8b7, official_label))
-            : 0.0f;
-        const float gap_inject = spec.show_inject_running_button ? 12.0f : 0.0f;
-        const float gap_official = spec.show_open_official_launcher_button ? 12.0f : 0.0f;
+            const char* launch_label = open_launcher_only
+                ? OpenOfficialLauncherText(translator, spec)
+                : Text(translator, MessageId::LauncherLaunchAttach);
+            const float launch_width = (std::max)(240.0f, CommandButtonWidth(0xe768, launch_label));
+            const char* inject_label = InjectRunningActionText(translator);
+            const float inject_width = spec.show_inject_running_button
+                ? (std::max)(200.0f, CommandButtonWidth(0xe8e5, inject_label))
+                : 0.0f;
+            const char* official_label = OpenOfficialLauncherText(translator, spec);
+            const float official_width = spec.show_open_official_launcher_button
+                ? (std::max)(180.0f, CommandButtonWidth(0xe8b7, official_label))
+                : 0.0f;
+            const float gap_inject = spec.show_inject_running_button ? 12.0f : 0.0f;
+            const float gap_official = spec.show_open_official_launcher_button ? 12.0f : 0.0f;
 
-        const float row_y = (std::max)(ImGui::GetCursorPosY() + Scale(20.0f),
-            ImGui::GetWindowHeight() - Scale(kLaunchActionRowBottom));
-        if (spec.draw_launch_footer_left) {
+            const float row_y = (std::max)(ImGui::GetCursorPosY() + Scale(20.0f),
+                ImGui::GetWindowHeight() - Scale(kLaunchActionRowBottom));
+            if (spec.draw_launch_footer_left) {
+                ImGui::SetCursorPosY(row_y);
+                spec.draw_launch_footer_left(tab_ctx);
+            }
             ImGui::SetCursorPosY(row_y);
-            spec.draw_launch_footer_left(tab_ctx);
-        }
-        ImGui::SetCursorPosY(row_y);
-        ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
-            ImGui::GetWindowWidth() - Scale(official_width + gap_official + inject_width + gap_inject + launch_width) - Scale(16.0f)));
-        if (spec.show_open_official_launcher_button) {
-            const bool can_open_official = !snapshot.busy && !snapshot.launcher_executable.empty() &&
-                (!client.require_launcher_approval || snapshot.launcher_executable_approved);
-            if (CommandButton("open-official-launcher", 0xe8b7, official_label, false, can_open_official,
-                    {official_width, kLaunchActionRowHeight})) {
-                controller.OpenOfficialLauncher();
+            ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
+                ImGui::GetWindowWidth() - Scale(official_width + gap_official + inject_width + gap_inject + launch_width) - Scale(16.0f)));
+            if (spec.show_open_official_launcher_button) {
+                const bool can_open_official = !snapshot.busy && !snapshot.launcher_executable.empty() &&
+                    (!client.require_launcher_approval || snapshot.launcher_executable_approved);
+                if (CommandButton("open-official-launcher", 0xe8b7, official_label, false, can_open_official,
+                        {official_width, kLaunchActionRowHeight})) {
+                    controller.OpenOfficialLauncher();
+                }
+                ImGui::SameLine(0.0f, Scale(12.0f));
             }
-            ImGui::SameLine(0.0f, Scale(12.0f));
-        }
-        if (spec.show_inject_running_button) {
-            if (CommandButton("inject-running-process", 0xe8e5, inject_label, false, can_inject,
-                    {inject_width, kLaunchActionRowHeight})) {
-                controller.InjectIntoRunning();
+            if (spec.show_inject_running_button) {
+                if (CommandButton("inject-running-process", 0xe8e5, inject_label, false, can_inject,
+                        {inject_width, kLaunchActionRowHeight})) {
+                    controller.InjectIntoRunning();
+                }
+                ImGui::SameLine(0.0f, Scale(12.0f));
             }
-            ImGui::SameLine(0.0f, Scale(12.0f));
-        }
-        if (CommandButton("launch-attach-core", 0xe768, launch_label, true, can_launch,
-                {launch_width, kLaunchActionRowHeight})) {
-            controller.LaunchAndAttach();
+            if (CommandButton("launch-attach-core", 0xe768, launch_label, true, can_launch,
+                    {launch_width, kLaunchActionRowHeight})) {
+                if (!direct_launch && client.require_launcher_approval && !snapshot.launcher_executable_approved) {
+                    if (const auto selected = ChooseFile(window, snapshot.launcher_executable,
+                            Utf8Wide(ChooseOfficialLauncherText(translator)), L"Executable", L"*.exe")) {
+                        controller.SelectLauncherExecutable(*selected);
+                    }
+                } else if (open_launcher_only) {
+                    controller.OpenOfficialLauncher();
+                } else {
+                    controller.LaunchAndAttach();
+                }
+            }
         }
     }
     ImGui::EndChild();
@@ -2879,21 +2932,22 @@ void DrawUpdatePrompt(
             {install_w, 44.0f})) {
         controller.InstallUpdate();
     }
-    if (!update.quark_url.empty() || !update.baidu_url.empty()) {
+    if (!update.extra_links.empty()) {
         ImGui::Spacing();
-        const float mirror_h = ButtonHeight(36.0f);
-        if (!update.quark_url.empty()) {
-            const char* label = IsChineseLocale(translator) ? "夸克网盘下载" : "Quark Drive";
-            if (LauncherChip(label, {0.0f, mirror_h})) {
-                const std::wstring url = Utf8Wide(update.quark_url);
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            if (!update.baidu_url.empty()) ImGui::SameLine(0.0f, Scale(12.0f));
+        const float link_h = ButtonHeight(36.0f);
+        float total_w = 0.0f;
+        for (std::size_t i = 0; i < update.extra_links.size(); ++i) {
+            if (i != 0) total_w += Scale(12.0f);
+            total_w += ImGui::CalcTextSize(update.extra_links[i].label.c_str()).x + Scale(30.0f);
         }
-        if (!update.baidu_url.empty()) {
-            const char* label = IsChineseLocale(translator) ? "百度网盘下载" : "Baidu Drive";
-            if (LauncherChip(label, {0.0f, mirror_h})) {
-                const std::wstring url = Utf8Wide(update.baidu_url);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+            (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - total_w) * 0.5f));
+        for (std::size_t i = 0; i < update.extra_links.size(); ++i) {
+            if (i != 0) ImGui::SameLine(0.0f, Scale(12.0f));
+            const auto& link = update.extra_links[i];
+            const float w = ImGui::CalcTextSize(link.label.c_str()).x + Scale(30.0f);
+            if (LauncherChip(link.label.c_str(), {w, link_h}, !link.url.empty())) {
+                const std::wstring url = Utf8Wide(link.url);
                 ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
         }
@@ -3178,8 +3232,14 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     SetPlatformUiRuntimeRoot(runtime_root);
+    std::vector<char32_t> baked_icons(kLauncherIcons.begin(), kLauncherIcons.end());
+    for (const char32_t cp : spec.extra_icons) {
+        if (std::find(baked_icons.begin(), baked_icons.end(), cp) == baked_icons.end()) {
+            baked_icons.push_back(cp);
+        }
+    }
     static_cast<void>(ConfigurePlatformUiFontAtlas(runtime_root,
-        PlatformUiFontBake{.scales = kLauncherFontScales, .icons = kLauncherIcons,
+        PlatformUiFontBake{.scales = kLauncherFontScales, .icons = baked_icons,
             .tight_atlas = true, .symbol_blocks = false}));
     g_launcher_dpi_scale = DpiScale(GetDpiForWindow(window));
     ApplyLauncherDpiScale();
@@ -3208,11 +3268,10 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
     initial_config.language = std::string(LanguagePreferenceName(language));
     LauncherController controller(exe_dir, runtime_root, ini_path, spec, initial_config, translator);
     controller.AttachWindow(window);
-    ShowWindow(window, SW_SHOWDEFAULT);
-    UpdateWindow(window);
 
     const std::string title_utf8 = WideUtf8(spec.window_title);
     bool running = true;
+    bool window_shown = false;
     using Clock = std::chrono::steady_clock;
     const HANDLE frame_timer = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -3279,6 +3338,11 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
             }
             const HRESULT presented = graphics.swap_chain->Present1(0, 0, &update);
             graphics.redraw_required = presented != S_OK;
+        }
+        if (!window_shown && (snapshot.theme_layout == nullptr || graphics.theme_revision != 0)) {
+            window_shown = true;
+            ShowWindow(window, SW_SHOWDEFAULT);
+            UpdateWindow(window);
         }
     }
 

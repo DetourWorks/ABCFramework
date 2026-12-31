@@ -51,6 +51,11 @@ struct LauncherTabContext final {
     std::function<void()> request_redraw;
 };
 
+struct LauncherExternalLink final {
+    std::string label;
+    std::string url;
+};
+
 struct LauncherLaunchModeSpec final {
     std::string id;
     std::string label;
@@ -103,12 +108,22 @@ struct LauncherAppSpec final {
     bool enable_telemetry{true};
     bool accept_dropped_files{false};
 
-    // Optional label for the built-in primary launch mode tab when extra_launch_modes is non-empty.
+    // Optional extra icon codepoints baked into the launcher font atlas alongside the defaults.
+    std::vector<char32_t> extra_icons;
+
+    // Optional label overrides for optional launch-page controls.
     std::string primary_launch_mode_label;
+    std::string skip_official_launcher_label;
+    std::string compatibility_mode_label;
+    std::string open_official_launcher_label;
     std::vector<LauncherLaunchModeSpec> extra_launch_modes;
 
     // Optional footer widget drawn on the left side of the Launch command row (e.g. support buttons).
     std::function<void(const LauncherTabContext& context)> draw_launch_footer_left;
+
+    // Optional product-specific release mirror / extra download link extractor.
+    std::function<std::vector<LauncherExternalLink>(
+        const std::string& release_json, const Translator& translator)> extract_update_links;
 
     // Optional product-specific config persistence adapters (preserves legacy JSON schemas).
     std::function<LauncherConfigLoadResult(const std::filesystem::path& payload_root)> load_config;
