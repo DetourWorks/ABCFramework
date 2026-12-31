@@ -115,21 +115,21 @@ if(ABC_ENGINE_ENABLE_UNITY)
 endif()
 
 # 8. Shared UE runtime/tick/compatibility page contract tests
-if(ABC_ENGINE_ENABLE_UE4 OR ABC_ENGINE_ENABLE_UE5)
+if((ABC_ENGINE_ENABLE_UE4 OR ABC_ENGINE_ENABLE_UE5) AND ABC_UI_BUILD_SHELL)
     abc_add_integration_test(abc_test_ue_shared test_ue_shared.cpp
         LIBS abc_engine_ue abc_hook abc_platform_memory abc_services abc_ui nlohmann_json::nlohmann_json
         LABELS "ue;fast")
 endif()
 
 # 9. Reusable CoreHostApp lifecycle & validation contract tests
-if(ABC_BUILD_CORE_HOST)
+if(TARGET abc_core_host)
     abc_add_integration_test(abc_test_core_host test_core_host.cpp
         LIBS abc_core_host abc_runtime abc_hook abc_plugin_host abc_services abc_i18n abc_diagnostics abc_platform_memory abc_platform_windows nlohmann_json::nlohmann_json
         LABELS "core_host;fast")
 endif()
 
 # 10. Reusable CLI tools (diagnostic_cli / plugin_cli) contract tests
-if(ABC_BUILD_CLI_TOOLS AND ABC_BUILD_PLUGIN_HOST)
+if(TARGET abc_cli_tools AND TARGET abc_test_sample_plugin)
     abc_add_integration_test(abc_test_cli_tools test_cli_tools.cpp
         LIBS abc_cli_tools abc_plugin_host abc_services abc_platform_memory abc_platform_windows abc_miniz nlohmann_json::nlohmann_json
         DEFS "ABC_TEST_SAMPLE_PLUGIN_PATH=\"$<TARGET_FILE:abc_test_sample_plugin>\""
@@ -138,7 +138,7 @@ if(ABC_BUILD_CLI_TOOLS AND ABC_BUILD_PLUGIN_HOST)
 endif()
 
 # 11. Reusable Launcher UI config & markdown release notes contract tests
-if(ABC_BUILD_LAUNCHER_UI)
+if(TARGET abc_launcher_ui)
     abc_add_integration_test(abc_test_launcher_ui test_launcher_ui.cpp
         LIBS abc_launcher_ui abc_ui abc_services abc_i18n nlohmann_json::nlohmann_json
         LABELS "launcher_ui;fast")
