@@ -719,6 +719,10 @@ public:
               .launcher_executable = initial_config.FindClient(initial_config.selected_client)
                   ? initial_config.FindClient(initial_config.selected_client)->launcher_executable
                   : std::filesystem::path{},
+              .update = {
+                  .auto_check = initial_config.update.auto_check,
+                  .skipped_version = initial_config.update.skipped_version,
+              },
               .theme = initial_config.theme,
               .language = initial_config.language,
               .artwork = initial_config.artwork,
