@@ -434,12 +434,30 @@ PlatformDiagnostics BuildBasePlatformDiagnostics(
     };
     diagnostics.settings_apply = [context](const PlatformSettingsApplyRequest& request) {
         if (context->settings == nullptr) return PlatformSettingsApplyResult{};
+        const auto previous = context->settings->Snapshot().values;
         auto result = context->settings->Apply(request);
         if (!result.Applied()) return result;
-        if (context->logger != nullptr) {
-            static_cast<void>(context->logger->Reconfigure(
-                MapMinimumLogLevel(result.snapshot.values.diagnostics_log_level),
-                result.snapshot.values.diagnostics_ring_capacity));
+        const auto& values = result.snapshot.values;
+        if (previous.diagnostics_log_level != values.diagnostics_log_level ||
+            previous.diagnostics_ring_capacity != values.diagnostics_ring_capacity) {
+            std::shared_ptr<StructuredLogger> active_logger;
+            {
+                std::scoped_lock lock(context->log_mutex);
+                active_logger = context->logger;
+            }
+            if (active_logger != nullptr) {
+                const auto level = MapMinimumLogLevel(values.diagnostics_log_level);
+                const auto capacity = values.diagnostics_ring_capacity;
+                const bool applied = active_logger->Reconfigure(level, capacity);
+                LogDetails details;
+                details.event_id = applied ? "logging.configured" : "logging.reconfigure_failed";
+                details.fields = {{"minimum_level", std::string(LogLevelName(level))},
+                                  {"ring_capacity", std::to_string(capacity)}};
+                static_cast<void>(active_logger->Log(
+                    applied ? LogLevel::Info : LogLevel::Error, "runtime",
+                    applied ? "Log settings applied" : "Failed to apply log settings",
+                    std::move(details)));
+            }
         }
         if (context->repository != nullptr) {
             static_cast<void>(context->repository->Refresh());
@@ -802,7 +820,7 @@ std::shared_ptr<ServiceGraph> BuildServiceGraph(
             return ERROR_SUCCESS;
         },
         .stop = [context, spec]() {
-            const DWORD stopped = StopPluginHost(context, spec, std::chrono::seconds(1));
+            const DWORD stopped = StopPluginHost(context, spec, spec->plugin_stop_timeout);
             if (stopped != ERROR_SUCCESS) {
                 throw std::system_error(static_cast<int>(stopped), std::system_category());
             }
@@ -853,16 +871,22 @@ std::shared_ptr<ServiceGraph> BuildServiceGraph(
                 pipe->Stop();
                 return ERROR_CANCELLED;
             }
-            std::string pipe_message{"pipe="};
-            for (const auto ch : pipe_name) pipe_message.push_back(static_cast<char>(ch));
+            std::string pipe_message = "pipe=" + PathToUtf8(std::filesystem::path(pipe_name));
             context->Log(LogLevel::Info, "diagnostics.pipe_ready", std::move(pipe_message));
-            context->diagnostic_pipe = std::move(pipe);
+            {
+                std::scoped_lock lock(context->log_mutex);
+                context->diagnostic_pipe = std::move(pipe);
+            }
             return ERROR_SUCCESS;
         },
         .stop = [context]() {
-            if (context->diagnostic_pipe != nullptr) {
-                context->diagnostic_pipe->Stop();
-                context->diagnostic_pipe.reset();
+            std::shared_ptr<DiagnosticPipeService> pipe;
+            {
+                std::scoped_lock lock(context->log_mutex);
+                pipe = std::move(context->diagnostic_pipe);
+            }
+            if (pipe != nullptr) {
+                pipe->Stop();
             }
         },
     }, "register diagnostic pipe service");
@@ -888,18 +912,24 @@ void ShutdownHost(
         context->Log(LogLevel::Info, "runtime.stop", "runtime=stopped");
     } catch (...) {
     }
-    if (context->logger != nullptr) {
+    std::shared_ptr<StructuredLogger> active_logger;
+    {
+        std::scoped_lock lock(context->log_mutex);
+        active_logger = std::move(context->logger);
+    }
+    if (active_logger != nullptr) {
         try {
-            const bool stopped = context->logger->Stop();
-            const auto stats = context->logger->Stats();
+            const bool stopped = active_logger->Stop();
+            const auto stats = active_logger->Stats();
             if (!stopped || stats.error_count != 0 || stats.dropped != 0) {
+                std::scoped_lock lock(context->log_mutex);
                 std::ofstream output(
                     context->log_directory / context->runtime_log_name_, std::ios::app);
                 output << "pid=" << GetCurrentProcessId()
                        << " structured_logger=degraded stopped=" << (stopped ? 1 : 0)
                        << " errors=" << stats.error_count
                        << " dropped=" << stats.dropped;
-                if (const auto failure = context->logger->LastError()) {
+                if (const auto failure = active_logger->LastError()) {
                     output << " operation=" << static_cast<unsigned>(failure->operation)
                            << " code=" << failure->code.value();
                 }
@@ -907,6 +937,7 @@ void ShutdownHost(
             }
         } catch (...) {
             try {
+                std::scoped_lock lock(context->log_mutex);
                 std::ofstream(
                     context->log_directory / context->runtime_log_name_, std::ios::app)
                     << "pid=" << GetCurrentProcessId()
@@ -914,7 +945,6 @@ void ShutdownHost(
             } catch (...) {
             }
         }
-        context->logger.reset();
     }
 }
 
@@ -967,13 +997,18 @@ void CoreHostContext::Log(
     std::string message,
     LogThreadDomain domain) const noexcept {
     try {
-        std::ofstream(log_directory / runtime_log_name_, std::ios::app)
-            << "pid=" << GetCurrentProcessId() << ' ' << message << '\n';
-        if (logger == nullptr) return;
+        std::shared_ptr<StructuredLogger> active_logger;
+        {
+            std::scoped_lock lock(log_mutex);
+            std::ofstream(log_directory / runtime_log_name_, std::ios::app)
+                << "pid=" << GetCurrentProcessId() << ' ' << message << '\n';
+            active_logger = logger;
+        }
+        if (active_logger == nullptr) return;
         LogDetails details;
         details.thread_domain = domain;
         details.event_id = std::move(event_id);
-        static_cast<void>(logger->Log(level, "runtime", std::move(message), std::move(details)));
+        static_cast<void>(active_logger->Log(level, "runtime", std::move(message), std::move(details)));
     } catch (...) {
     }
 }
@@ -999,16 +1034,33 @@ void CoreHostApp::ArchiveStoppedSessionLocked() {
 }
 
 DWORD CoreHostApp::Start(const CoreStartRequest& request, CoreHostSpec spec) noexcept {
+    bool committed = false;
+    bool claimed = false;
     try {
-        std::scoped_lock lock(mutex_);
-        ArchiveStoppedSessionLocked();
-        if (session_ != nullptr) {
-            return ERROR_ALREADY_INITIALIZED;
+        {
+            std::scoped_lock lock(mutex_);
+            ArchiveStoppedSessionLocked();
+            if (session_ != nullptr || starting_) {
+                return ERROR_ALREADY_INITIALIZED;
+            }
+            const DWORD claim_error = process_claim_.Acquire();
+            if (claim_error != ERROR_SUCCESS) {
+                return claim_error;
+            }
+            starting_ = true;
+            claimed = true;
         }
-        const DWORD claim_error = process_claim_.Acquire();
-        if (claim_error != ERROR_SUCCESS) {
-            return claim_error;
-        }
+        struct StartCleanup final {
+            CoreHostApp* self;
+            bool& committed;
+            bool& claimed;
+            ~StartCleanup() {
+                if (committed || !claimed) return;
+                std::scoped_lock lock(self->mutex_);
+                self->starting_ = false;
+                self->process_claim_.Release();
+            }
+        } cleanup{this, committed, claimed};
 
         auto shared_spec = std::make_shared<CoreHostSpec>(std::move(spec));
         const auto start_context = NormalizeStartContext(request, *shared_spec);
@@ -1053,7 +1105,11 @@ DWORD CoreHostApp::Start(const CoreStartRequest& request, CoreHostSpec spec) noe
         options.workers.push_back({
             "pipe",
             [context](std::stop_token stop_token) -> DWORD {
-                const auto pipe = context->diagnostic_pipe;
+                std::shared_ptr<DiagnosticPipeService> pipe;
+                {
+                    std::scoped_lock lock(context->log_mutex);
+                    pipe = context->diagnostic_pipe;
+                }
                 if (pipe == nullptr) return ERROR_SUCCESS;
                 const DWORD result = pipe->Run(stop_token);
                 if (result != ERROR_SUCCESS && !stop_token.stop_requested()) {
@@ -1093,10 +1149,12 @@ DWORD CoreHostApp::Start(const CoreStartRequest& request, CoreHostSpec spec) noe
                 "runtime-health",
                 [context](std::stop_token stop_token) -> DWORD {
                     constexpr auto kStabilityWindow = std::chrono::seconds(5);
-                    const auto deadline = std::chrono::steady_clock::now() + kStabilityWindow;
-                    while (!stop_token.stop_requested() &&
-                           std::chrono::steady_clock::now() < deadline) {
-                        Sleep(50);
+                    std::condition_variable_any timer;
+                    std::mutex wait_mutex;
+                    {
+                        std::unique_lock wait_lock(wait_mutex);
+                        timer.wait_for(wait_lock, stop_token, kStabilityWindow,
+                            [] { return false; });
                     }
                     if (stop_token.stop_requested()) return ERROR_SUCCESS;
                     const auto session = context->session.lock();
@@ -1135,8 +1193,14 @@ DWORD CoreHostApp::Start(const CoreStartRequest& request, CoreHostSpec spec) noe
                     std::mutex wait_mutex;
                     while (!stop_token.stop_requested()) {
                         const auto began = GetTickCount64();
+                        std::shared_ptr<StructuredLogger> active_logger;
+                        {
+                            std::scoped_lock lock(context->log_mutex);
+                            active_logger = context->logger;
+                        }
                         const auto result = ReclaimStalePluginCaches(
-                            directory / L".cache", stop_token, context->logger);
+                            directory / L".cache", stop_token, active_logger);
+                        if (stop_token.stop_requested()) break;
                         context->Log(LogLevel::Info, "plugin.cache.sweep",
                             "reclaimed=" + std::to_string(result.reclaimed) +
                                 " in_use=" + std::to_string(result.in_use) +
@@ -1159,9 +1223,15 @@ DWORD CoreHostApp::Start(const CoreStartRequest& request, CoreHostSpec spec) noe
         auto session = std::make_shared<RuntimeSession>(start_context, std::move(options));
         context->session = session;
         const DWORD started = session->Start();
-        session_ = session;
-        if (started != ERROR_SUCCESS) {
-            ArchiveStoppedSessionLocked();
+        {
+            std::scoped_lock lock(mutex_);
+            starting_ = false;
+            session_ = session;
+            if (started != ERROR_SUCCESS) {
+                ArchiveStoppedSessionLocked();
+                process_claim_.Release();
+            }
+            committed = true;
         }
         return started;
     } catch (...) {

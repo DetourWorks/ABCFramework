@@ -4,7 +4,9 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -109,9 +111,24 @@ std::filesystem::path DefaultCorePath(
     return directory / core_dll_name;
 }
 
+bool ParseStrictDecimalUlong(std::wstring_view text, unsigned long& output) noexcept {
+    if (text.empty() || !std::all_of(text.begin(), text.end(),
+            [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) {
+        return false;
+    }
+    std::wstring copy(text);
+    errno = 0;
+    wchar_t* end{};
+    const unsigned long parsed = std::wcstoul(copy.c_str(), &end, 10);
+    if (errno == ERANGE || end == copy.c_str() || *end != L'\0') return false;
+    output = parsed;
+    return true;
+}
+
 }  // namespace
 
 int RunInjectorCli(int argc, wchar_t** argv, const InjectorCliSpec& spec) {
+    if (argc < 0 || (argc > 0 && argv == nullptr)) return 2;
     const std::string tool = spec.tool_name.empty()
         ? (LowerAscii(ABC_BRAND_PASCAL) + "-inject") : spec.tool_name;
     const std::wstring target_exe = spec.target_executable.empty()
@@ -139,24 +156,53 @@ int RunInjectorCli(int argc, wchar_t** argv, const InjectorCliSpec& spec) {
     bool list{};
     bool valid{true};
 
-    std::vector<std::wstring> arguments(argv, argv + argc);
+    std::vector<std::wstring> arguments;
+    if (argc > 0 && argv != nullptr) arguments.assign(argv, argv + argc);
     for (std::size_t index = 1; index < arguments.size(); ++index) {
         const std::wstring& argument = arguments[index];
-        const auto next = [&arguments, &index]() -> std::wstring {
-            return index + 1 < arguments.size() ? arguments[++index] : std::wstring{};
+        const auto consume_next = [&arguments, &index, &valid](const char* flag, std::wstring& out) -> bool {
+            if (index + 1 >= arguments.size()) {
+                std::printf("[x] missing value for %s\n", flag);
+                valid = false;
+                return false;
+            }
+            out = arguments[++index];
+            return true;
         };
         if (argument == L"--pid") {
-            process_id = static_cast<DWORD>(std::wcstoul(next().c_str(), nullptr, 10));
+            std::wstring raw;
+            unsigned long parsed{};
+            if (consume_next("--pid", raw)) {
+                if (!ParseStrictDecimalUlong(raw, parsed) || parsed == 0 || parsed == 4) {
+                    std::printf("[x] invalid --pid value\n");
+                    valid = false;
+                } else {
+                    process_id = static_cast<DWORD>(parsed);
+                }
+            }
         } else if (argument == L"--core") {
-            core_path = next();
+            std::wstring raw;
+            if (consume_next("--core", raw)) core_path = std::move(raw);
         } else if (argument == L"--runtime-root") {
-            runtime_root = next();
+            std::wstring raw;
+            if (consume_next("--runtime-root", raw)) runtime_root = std::move(raw);
         } else if (argument == L"--logs") {
-            log_directory = next();
+            std::wstring raw;
+            if (consume_next("--logs", raw)) log_directory = std::move(raw);
         } else if (argument == L"--timeout") {
-            timeout = std::chrono::seconds(std::wcstol(next().c_str(), nullptr, 10));
+            std::wstring raw;
+            unsigned long parsed{};
+            if (consume_next("--timeout", raw)) {
+                if (!ParseStrictDecimalUlong(raw, parsed) || parsed == 0 || parsed > 3600) {
+                    std::printf("[x] invalid --timeout value\n");
+                    valid = false;
+                } else {
+                    timeout = std::chrono::seconds(parsed);
+                }
+            }
         } else if (argument == L"--delivery") {
-            if (!ParseDelivery(next(), delivery)) {
+            std::wstring raw;
+            if (consume_next("--delivery", raw) && !ParseDelivery(raw, delivery)) {
                 std::printf("[x] unknown delivery method\n");
                 valid = false;
             }

@@ -1,6 +1,7 @@
 #include <abc/unity/il2cpp.hpp>
 
 #include <abc/memory.hpp>
+#include <abc/thread_local_value.hpp>
 
 #include <algorithm>
 #include <array>
@@ -272,26 +273,14 @@ struct ThreadState final {
     Il2CppThread* attached_thread{};
 };
 
-DWORD g_fls_index = FLS_OUT_OF_INDEXES;
-std::once_flag g_fls_once;
+ThreadLocalObject<ThreadState> g_thread_state;
 
-void WINAPI FreeThreadState(void* value) {
-    delete static_cast<ThreadState*>(value);
-}
-
-ThreadState* ThreadStateForCurrentThread() {
-    std::call_once(g_fls_once, []() { g_fls_index = ::FlsAlloc(&FreeThreadState); });
-    if (g_fls_index == FLS_OUT_OF_INDEXES) {
-        // Cannot happen in practice; stay inert rather than share state across
-        // threads, which would make the depth counter meaningless.
+ThreadState* ThreadStateForCurrentThread() noexcept {
+    try {
+        return &g_thread_state.Get();
+    } catch (...) {
         return nullptr;
     }
-    auto* state = static_cast<ThreadState*>(::FlsGetValue(g_fls_index));
-    if (state == nullptr) {
-        state = new ThreadState{};
-        ::FlsSetValue(g_fls_index, state);
-    }
-    return state;
 }
 
 }  // namespace

@@ -450,15 +450,20 @@ public:
         }
     }
 
-    std::vector<LogRecord> RingSnapshot() const {
+    std::vector<LogRecord> RingSnapshotSince(
+        std::uint64_t after, std::uint64_t& first_retained) const {
         std::vector<LogRecord> result;
         std::scoped_lock ring_lock(ring_mutex_);
-        result.reserve(ring_count_);
-        if (ring_capacity_ == 0) return result;
-
+        first_retained = (std::numeric_limits<std::uint64_t>::max)();
+        if (ring_count_ == 0 || ring_capacity_ == 0) return result;
         const std::size_t first =
             (ring_write_position_ + ring_capacity_ - ring_count_) % ring_capacity_;
-        for (std::size_t index = 0; index < ring_count_; ++index) {
+        if (!ring_[first].record) return result;
+        first_retained = ring_[first].record->sequence;
+        const auto skip = after < first_retained ? 0 :
+            (std::min)(ring_count_, static_cast<std::size_t>(after - first_retained + 1));
+        result.reserve(ring_count_ - skip);
+        for (std::size_t index = skip; index < ring_count_; ++index) {
             const auto& cell = ring_[(first + index) % ring_capacity_];
             if (cell.record) result.push_back(*cell.record);
         }
@@ -1317,7 +1322,13 @@ bool StructuredLogger::Reconfigure(
 }
 
 std::vector<LogRecord> StructuredLogger::RingSnapshot() const {
-    return impl_->RingSnapshot();
+    std::uint64_t first{};
+    return impl_->RingSnapshotSince(0, first);
+}
+
+std::vector<LogRecord> StructuredLogger::RingSnapshotSince(
+    std::uint64_t after, std::uint64_t& first_retained) const {
+    return impl_->RingSnapshotSince(after, first_retained);
 }
 
 StructuredLoggerStats StructuredLogger::Stats() const noexcept {

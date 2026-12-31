@@ -342,8 +342,6 @@ void Bundle(const fs::path& input, const fs::path& output_file, const PluginCliS
     if (fs::exists(output) && !fs::is_regular_file(output)) Fail("bundle output is not a regular file");
     const auto leaf = ValidatePluginPackageRelativePath(Utf8Path(output.filename()));
     if (!leaf.Ok()) Fail("bundle output filename: " + leaf.message);
-    const auto temporary = CheckedPath(output.wstring() + L".tmp-" + std::to_wstring(GetCurrentProcessId()));
-    if (fs::exists(temporary)) Fail("bundle temporary path already exists");
     const auto result = CreateArtifactBundle(package.root, output);
     if (!result.Ok()) Fail("bundle failed: " + result.message);
     std::cout << "bundled output=" << Utf8Path(output) << " files=" << result.entries

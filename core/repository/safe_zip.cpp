@@ -25,12 +25,14 @@ SafeZipResult Fail(SafeZipError error, std::string message) {
 struct ExtractionWriter {
     std::ofstream* output{};
     std::uint64_t offset{};
+    std::uint64_t limit{};
 };
 
 std::size_t WriteExtracted(
     void* opaque, mz_uint64 file_offset, const void* data, std::size_t size) {
     auto& writer = *static_cast<ExtractionWriter*>(opaque);
     if (writer.output == nullptr || file_offset != writer.offset) return 0;
+    if (size > writer.limit - writer.offset) return 0;
     writer.output->write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
     if (!*writer.output) return 0;
     writer.offset += size;
@@ -147,7 +149,10 @@ SafeZipResult ExtractZip(const std::filesystem::path& zip_file,
         if (ec) return Fail(SafeZipError::IoFailure, "cannot create parent directory");
 
         std::ofstream file(target, std::ios::binary | std::ios::trunc);
-        ExtractionWriter writer{&file};
+        const std::uint64_t limit = (std::min)(
+            static_cast<std::uint64_t>(stat.m_uncomp_size),
+            static_cast<std::uint64_t>(kMaximumZipBytes - result.bytes));
+        ExtractionWriter writer{&file, 0, limit};
         const bool written = file &&
             mz_zip_reader_extract_to_callback(&zip, i, WriteExtracted, &writer, 0) != MZ_FALSE &&
             writer.offset == stat.m_uncomp_size;

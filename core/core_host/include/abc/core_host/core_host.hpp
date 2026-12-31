@@ -92,6 +92,7 @@ struct CoreHostContext final {
     std::string profile_diagnostics{"null"};
     std::string plugin_stop_diagnostics{"[]"};
     mutable std::mutex plugins_mutex;
+    mutable std::mutex log_mutex;
     std::shared_ptr<PluginManager> plugins;
 
     [[nodiscard]] std::shared_ptr<PluginManager> PluginHostSnapshot() const;
@@ -203,6 +204,7 @@ private:
 
     mutable std::mutex mutex_;
     CoreInstanceClaim process_claim_;
+    bool starting_{};
     std::shared_ptr<ResourceLedger> process_hook_ledger_;
     std::shared_ptr<HookManager> process_hooks_;
     std::shared_ptr<RuntimeSession> session_;

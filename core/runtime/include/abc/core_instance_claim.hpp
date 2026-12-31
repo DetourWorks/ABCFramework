@@ -28,6 +28,13 @@ public:
         handle_ = candidate;
         return ERROR_SUCCESS;
     }
+
+    void Release() noexcept {
+        if (handle_ != nullptr) {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
 private:
     HANDLE handle_{};
 };

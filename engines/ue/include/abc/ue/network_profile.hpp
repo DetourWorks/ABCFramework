@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <abc/brand_config.hpp>
 
 #include <abc/ue/build_profile.hpp>

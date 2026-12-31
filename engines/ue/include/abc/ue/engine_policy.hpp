@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <abc/ue/symbol_resolver.hpp>
 ABC_NAMESPACE_BEGIN
 namespace ue {

@@ -164,6 +164,9 @@ public:
     [[nodiscard]] bool Reconfigure(LogLevel minimum_level, std::size_t ring_capacity) noexcept;
 
     [[nodiscard]] std::vector<LogRecord> RingSnapshot() const;
+    // Returns only newer records and the oldest sequence retained in the same snapshot.
+    [[nodiscard]] std::vector<LogRecord> RingSnapshotSince(
+        std::uint64_t after, std::uint64_t& first_retained) const;
     [[nodiscard]] StructuredLoggerStats Stats() const noexcept;
     [[nodiscard]] std::optional<LoggerError> LastError() const;
     [[nodiscard]] bool IsRunning() const noexcept;

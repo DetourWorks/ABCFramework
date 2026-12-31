@@ -220,7 +220,8 @@ int RunDiagnosticCli(int argc, wchar_t** argv, const DiagnosticCliSpec& spec) {
     DWORD pipe_error = ERROR_FILE_NOT_FOUND;
     for (int attempt = 0; attempt < 50; ++attempt) {
         pipe = CreateFileW(
-            pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) break;
         pipe_error = GetLastError();
         if (pipe_error == ERROR_PIPE_BUSY) {
@@ -240,6 +241,13 @@ int RunDiagnosticCli(int argc, wchar_t** argv, const DiagnosticCliSpec& spec) {
             std::cerr << "hint: access denied; the pipe belongs to a runtime of a higher integrity "
                          "level, or to another Windows user\n";
         }
+        return 3;
+    }
+
+    ULONG server_pid = 0;
+    if (GetNamedPipeServerProcessId(pipe, &server_pid) == FALSE || server_pid != pid) {
+        std::cerr << "pipe server PID mismatch: expected=" << pid << " actual=" << server_pid << '\n';
+        CloseHandle(pipe);
         return 3;
     }
 

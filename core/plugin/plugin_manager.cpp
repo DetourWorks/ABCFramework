@@ -4646,7 +4646,9 @@ void PluginManager::LogImpl(
     GetLocalTime(&time);
     line << std::setfill('0') << std::setw(2) << time.wHour << ':' << std::setw(2) << time.wMinute
          << ':' << std::setw(2) << time.wSecond << " [pid " << GetCurrentProcessId() << "] ["
-         << LevelName(level) << "] " << message;
+         << LevelName(level) << "] ";
+    if (!plugin_id.empty()) line << '[' << plugin_id << "] ";
+    line << message;
     const std::string rendered = line.str();
     {
         std::scoped_lock events_lock(events_mutex_);

@@ -530,12 +530,56 @@ struct LauncherDownloadProgress final {
     std::atomic<long long> bytes{};
     std::atomic<long long> total{};
     std::atomic<bool> cancel{};
+    std::mutex handle_mutex;
+    HINTERNET active_session{};
+
+    void SetActiveSession(HINTERNET session) noexcept {
+        std::scoped_lock lock(handle_mutex);
+        active_session = session;
+    }
+
+    void Cancel() noexcept {
+        cancel.store(true);
+        HINTERNET session{};
+        {
+            std::scoped_lock lock(handle_mutex);
+            session = std::exchange(active_session, nullptr);
+        }
+        if (session != nullptr) WinHttpCloseHandle(session);
+    }
 };
 
 LauncherDownloadProgress g_update_download;
 
-std::string HttpGetUrl(const std::string& url, int* status_code, DWORD timeout_ms = 8000) {
+constexpr long long kMaximumUpdateDownloadBytes = 256LL * 1024LL * 1024LL;
+
+bool IsSafeHttpsUrl(std::string_view url) noexcept {
+    if (url.empty() || url.size() > 2048U) return false;
+    for (const unsigned char ch : url) {
+        if (ch < 0x20U || ch == 0x7FU) return false;
+    }
+    const std::wstring wide = Utf8Wide(url);
+    if (wide.empty()) return false;
+    URL_COMPONENTSW parts{sizeof(parts)};
+    wchar_t host[256]{};
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
+    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts)) return false;
+    return parts.nScheme == INTERNET_SCHEME_HTTPS && parts.dwHostNameLength > 0;
+}
+
+void OpenExternalUrl(std::string_view url) noexcept {
+    if (!IsSafeHttpsUrl(url)) return;
+    const std::wstring wide = Utf8Wide(url);
+    if (wide.empty()) return;
+    ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+std::string HttpGetUrl(
+    const std::string& url, int* status_code, DWORD timeout_ms = 8000,
+    std::stop_token stop = {}) {
     if (status_code != nullptr) *status_code = 0;
+    if (stop.stop_requested() || !IsSafeHttpsUrl(url)) return {};
     const std::wstring wide_url = Utf8Wide(url);
     if (wide_url.empty()) return {};
     URL_COMPONENTSW parts{sizeof(parts)};
@@ -545,7 +589,10 @@ std::string HttpGetUrl(const std::string& url, int* status_code, DWORD timeout_m
     parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
     parts.lpszUrlPath = path;
     parts.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-    if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts)) return {};
+    if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        return {};
+    }
 
     HINTERNET session = WinHttpOpen(
         (Utf8Wide(ABC_BRAND_PASCAL) + L"Launcher/1.0").c_str(),
@@ -554,34 +601,49 @@ std::string HttpGetUrl(const std::string& url, int* status_code, DWORD timeout_m
     WinHttpSetTimeouts(session, static_cast<int>(timeout_ms), static_cast<int>(timeout_ms),
         static_cast<int>(timeout_ms), static_cast<int>(timeout_ms));
 
-    std::string body;
-    if (HINTERNET conn = WinHttpConnect(session, host, parts.nPort, 0)) {
-        const DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-        if (HINTERNET req = WinHttpOpenRequest(
-                conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                WINHTTP_DEFAULT_ACCEPT_TYPES, flags)) {
-            const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
-            if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1), nullptr, 0, 0, 0) &&
-                WinHttpReceiveResponse(req, nullptr)) {
-                DWORD code{};
-                DWORD code_size = sizeof(code);
-                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &code, &code_size, WINHTTP_NO_HEADER_INDEX)) {
-                    if (status_code != nullptr) *status_code = static_cast<int>(code);
-                }
-                std::array<char, 8192> buf{};
-                DWORD read{};
-                while (WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &read) && read > 0) {
-                    if (body.size() + read > 2U * 1024U * 1024U) break;
-                    body.append(buf.data(), read);
-                }
-            }
-            WinHttpCloseHandle(req);
+    std::mutex session_mutex;
+    HINTERNET owned_session = session;
+    const auto close_session = [&]() noexcept {
+        HINTERNET handle{};
+        {
+            std::scoped_lock lock(session_mutex);
+            handle = std::exchange(owned_session, nullptr);
         }
-        WinHttpCloseHandle(conn);
+        if (handle != nullptr) WinHttpCloseHandle(handle);
+    };
+    std::stop_callback on_stop(stop, close_session);
+
+    std::string body;
+    if (!stop.stop_requested()) {
+        if (HINTERNET conn = WinHttpConnect(session, host, parts.nPort, 0)) {
+            if (HINTERNET req = WinHttpOpenRequest(
+                    conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+                    WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
+                const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+                if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1), nullptr, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req, nullptr)) {
+                    DWORD code{};
+                    DWORD code_size = sizeof(code);
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &code, &code_size, WINHTTP_NO_HEADER_INDEX)) {
+                        if (status_code != nullptr) *status_code = static_cast<int>(code);
+                    }
+                    std::array<char, 8192> buf{};
+                    DWORD read{};
+                    while (!stop.stop_requested() &&
+                           WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &read) &&
+                           read > 0) {
+                        if (body.size() + read > 2U * 1024U * 1024U) break;
+                        body.append(buf.data(), read);
+                    }
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(conn);
+        }
     }
-    WinHttpCloseHandle(session);
-    return body;
+    close_session();
+    return stop.stop_requested() ? std::string{} : body;
 }
 
 bool DownloadUrlToFile(const std::string& url, const std::filesystem::path& destination,
@@ -591,6 +653,7 @@ bool DownloadUrlToFile(const std::string& url, const std::filesystem::path& dest
         progress->total.store(0);
         progress->cancel.store(false);
     }
+    if (!IsSafeHttpsUrl(url)) return false;
     const std::wstring wide_url = Utf8Wide(url);
     if (wide_url.empty()) return false;
     URL_COMPONENTSW parts{sizeof(parts)};
@@ -600,20 +663,23 @@ bool DownloadUrlToFile(const std::string& url, const std::filesystem::path& dest
     parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
     parts.lpszUrlPath = path;
     parts.dwUrlPathLength = static_cast<DWORD>(std::size(path));
-    if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts)) return false;
+    if (!WinHttpCrackUrl(wide_url.c_str(), 0, 0, &parts) ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        return false;
+    }
 
     HINTERNET session = WinHttpOpen(
         (Utf8Wide(ABC_BRAND_PASCAL) + L"Launcher/1.0").c_str(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (session == nullptr) return false;
     WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
+    if (progress != nullptr) progress->SetActiveSession(session);
 
     bool ok = false;
     if (HINTERNET conn = WinHttpConnect(session, host, parts.nPort, 0)) {
-        const DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
         if (HINTERNET req = WinHttpOpenRequest(
                 conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                WINHTTP_DEFAULT_ACCEPT_TYPES, flags)) {
+                WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
             if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
                 WinHttpReceiveResponse(req, nullptr)) {
                 DWORD code{};
@@ -622,18 +688,23 @@ bool DownloadUrlToFile(const std::string& url, const std::filesystem::path& dest
                     WINHTTP_HEADER_NAME_BY_INDEX, &code, &code_size, WINHTTP_NO_HEADER_INDEX);
                 wchar_t len_text[64]{};
                 DWORD len_size = sizeof(len_text);
-                if (progress != nullptr &&
-                    WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH,
+                long long declared_length = 0;
+                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH,
                         WINHTTP_HEADER_NAME_BY_INDEX, len_text, &len_size, WINHTTP_NO_HEADER_INDEX)) {
-                    progress->total.store(_wcstoi64(len_text, nullptr, 10));
+                    declared_length = _wcstoi64(len_text, nullptr, 10);
+                    if (progress != nullptr && declared_length > 0) progress->total.store(declared_length);
                 }
-                if (code == 200) {
+                if (code == 200 && declared_length <= kMaximumUpdateDownloadBytes) {
                     std::ofstream out(destination, std::ios::binary | std::ios::trunc);
                     std::array<char, 32768> buf{};
                     DWORD read{};
                     long long total_written = 0;
                     ok = static_cast<bool>(out);
                     while (ok && WinHttpReadData(req, buf.data(), static_cast<DWORD>(buf.size()), &read) && read > 0) {
+                        if (total_written + static_cast<long long>(read) > kMaximumUpdateDownloadBytes) {
+                            ok = false;
+                            break;
+                        }
                         out.write(buf.data(), read);
                         total_written += read;
                         if (progress != nullptr) {
@@ -652,7 +723,16 @@ bool DownloadUrlToFile(const std::string& url, const std::filesystem::path& dest
         }
         WinHttpCloseHandle(conn);
     }
-    WinHttpCloseHandle(session);
+    if (progress != nullptr) {
+        HINTERNET handle{};
+        {
+            std::scoped_lock lock(progress->handle_mutex);
+            handle = std::exchange(progress->active_session, nullptr);
+        }
+        if (handle != nullptr) WinHttpCloseHandle(handle);
+    } else {
+        WinHttpCloseHandle(session);
+    }
     if (!ok) {
         std::error_code ec;
         std::filesystem::remove(destination, ec);
@@ -734,7 +814,7 @@ public:
     }
 
     ~LauncherController() {
-        g_update_download.cancel.store(true);
+        g_update_download.Cancel();
         update_check_worker_.request_stop();
         if (update_check_worker_.joinable()) update_check_worker_.join();
         worker_.request_stop();
@@ -1147,7 +1227,7 @@ public:
                 }
                 const DWORD launched_pid = pi.dwProcessId;
                 CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
+                const HANDLE launched_process = pi.hProcess;
 
                 DWORD attach_pid = 0;
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
@@ -1160,7 +1240,9 @@ public:
                             break;
                         }
                     }
-                    if (attach_pid == 0) {
+                    // Only fall back to another matching game process if the launched process has
+                    // already exited (e.g. a bootstrapper spawned the real game child process).
+                    if (attach_pid == 0 && WaitForSingleObject(launched_process, 0) == WAIT_OBJECT_0) {
                         for (const auto& p : procs) {
                             if (p.Compatible()) {
                                 attach_pid = p.process_id;
@@ -1171,6 +1253,7 @@ public:
                     if (attach_pid != 0) break;
                     Sleep(300);
                 }
+                CloseHandle(launched_process);
                 if (attach_pid == 0) {
                     std::scoped_lock lock(state_mutex_);
                     state_.message = MakeMessage(MessageId::LauncherStatusLaunchAttachFailed, {"1460"});
@@ -1232,11 +1315,25 @@ public:
             state_.update.detail.clear();
         }
         if (update_check_worker_.joinable()) update_check_worker_.join();
-        update_check_worker_ = std::jthread([this](std::stop_token) {
+        update_check_worker_ = std::jthread([this](std::stop_token stop) {
             const std::string api_url =
                 "https://api.github.com/repos/" + launcher::release_metadata::kReleaseRepository + "/releases/latest";
             int status = 0;
-            const std::string body = HttpGetUrl(api_url, &status, 8000);
+            const std::string body = HttpGetUrl(api_url, &status, 8000, stop);
+            if (stop.stop_requested()) return;
+            std::shared_ptr<const Translator> current_translator;
+            {
+                std::scoped_lock lock(state_mutex_);
+                current_translator = state_.translator;
+            }
+            decltype(launcher::ParseLatestRelease(body)) release;
+            std::vector<LauncherExternalLink> extra_links;
+            if (status == 200) {
+                release = launcher::ParseLatestRelease(body);
+                if (release && spec_.extract_update_links && current_translator != nullptr) {
+                    extra_links = spec_.extract_update_links(body, *current_translator);
+                }
+            }
             std::scoped_lock lock(state_mutex_);
             if (status == 0) {
                 state_.update.phase = LauncherUpdatePhase::Failed;
@@ -1255,7 +1352,6 @@ public:
                 state_.update.http_status = status;
                 return;
             }
-            const auto release = launcher::ParseLatestRelease(body);
             if (!release) {
                 state_.update.phase = LauncherUpdatePhase::Failed;
                 state_.update.failure = LauncherUpdateFailure::NotRelease;
@@ -1266,10 +1362,7 @@ public:
             state_.update.remote_version = release->version;
             state_.update.page_url = release->page_url;
             state_.update.notes = release->notes;
-            state_.update.extra_links.clear();
-            if (spec_.extract_update_links && state_.translator != nullptr) {
-                state_.update.extra_links = spec_.extract_update_links(body, *state_.translator);
-            }
+            state_.update.extra_links = std::move(extra_links);
             if (const auto* asset = launcher::FindRuntimeAsset(*release)) {
                 state_.update.asset = *asset;
             }
@@ -2805,9 +2898,8 @@ void DrawUpdateSettings(
     if (!spec.repository_url.empty()) {
         ImGui::SameLine();
         if (LauncherChip(Text(translator, MessageId::LauncherUpdateOpenPage), {})) {
-            const std::wstring url = Utf8Wide(update.page_url.empty()
+            OpenExternalUrl(update.page_url.empty()
                 ? (spec.repository_url + "/releases") : update.page_url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
 }
@@ -2819,15 +2911,13 @@ void DrawAboutSettings(const LauncherAppSpec& spec, const Translator& translator
     if (!spec.repository_url.empty()) {
         first = false;
         if (LauncherChip(Text(translator, MessageId::LauncherAboutGithub), {})) {
-            const std::wstring url = Utf8Wide(spec.repository_url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            OpenExternalUrl(spec.repository_url);
         }
     }
     if (!spec.discord_url.empty()) {
         if (!first) ImGui::SameLine();
         if (LauncherChip(Text(translator, MessageId::LauncherAboutDiscord), {})) {
-            const std::wstring url = Utf8Wide(spec.discord_url);
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            OpenExternalUrl(spec.discord_url);
         }
     }
 }
@@ -2902,8 +2992,7 @@ void LauncherDrawNoticeRuns(const std::vector<NoticeRun>& runs) {
                 ImGui::SetTooltip("%s", run.url.c_str());
             }
             if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !run.url.empty()) {
-                const std::wstring url = Utf8Wide(run.url);
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                OpenExternalUrl(run.url);
             }
             break;
         }
@@ -2968,32 +3057,29 @@ std::string LauncherNotesMarkdown(const std::string& notes) {
     std::string cleaned;
     cleaned.reserve(notes.size());
     for (std::size_t index = 0; index < notes.size(); ++index) {
-        const char character = notes[index];
-        if (character != '*') {
-            cleaned.push_back(character);
-            continue;
+        // Strip git-cliff single-asterisk scope italics "*(scope)*" without destroying globs like "*.dll".
+        if (notes[index] == '*' && index + 1 < notes.size() && notes[index + 1] == '(') {
+            const auto close = notes.find(")*", index + 2);
+            const auto newline = notes.find('\n', index + 2);
+            if (close != std::string::npos && (newline == std::string::npos || close < newline)) {
+                cleaned.append(notes, index + 1, close - index);
+                index = close + 1;
+                continue;
+            }
         }
-        const bool line_start = index == 0 || notes[index - 1] == '\n' ||
-            (notes[index - 1] == ' ' && index > 1 && notes[index - 2] == '\n');
-        if (line_start) {
-            cleaned.push_back(character);
-            continue;
-        }
-        if (index + 1 < notes.size() && notes[index + 1] == '*') {
-            cleaned.append("**");
-            ++index;
-        }
+        cleaned.push_back(notes[index]);
     }
     return cleaned;
 }
 
 const NoticeDocument* LauncherReleaseNotes(const std::string& version, const std::string& notes) {
-    static std::string parsed_for;
+    static std::string cached_version;
+    static std::string cached_notes;
     static NoticeDocument document;
-    const std::string key = version + ':' + std::to_string(notes.size());
-    if (key != parsed_for) {
+    if (version != cached_version || notes != cached_notes) {
         document = ParseNoticeMarkdown(LauncherNotesMarkdown(notes), 0);
-        parsed_for = key;
+        cached_version = version;
+        cached_notes = notes;
     }
     return &document;
 }
@@ -3093,8 +3179,7 @@ void DrawUpdatePrompt(
             const auto& link = update.extra_links[i];
             const float w = ImGui::CalcTextSize(link.label.c_str()).x + Scale(30.0f);
             if (LauncherChip(link.label.c_str(), {w, row_height}, !link.url.empty())) {
-                const std::wstring url = Utf8Wide(link.url);
-                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                OpenExternalUrl(link.url);
             }
         }
     }
@@ -3304,7 +3389,13 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
     if (translator_result.translator == nullptr) return ERROR_RESOURCE_DATA_NOT_FOUND;
     const std::shared_ptr<const Translator> translator = translator_result.translator;
 
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct ComGuard final {
+        HRESULT hr;
+        ComGuard() noexcept : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+        ~ComGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
+        ComGuard(const ComGuard&) = delete;
+        ComGuard& operator=(const ComGuard&) = delete;
+    } com_guard;
     const std::wstring class_name = Utf8Wide(ABC_BRAND_PASCAL) + L"LauncherDesktopClass";
     WNDCLASSEXW window_class{
         .cbSize = sizeof(window_class),
@@ -3505,7 +3596,6 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
     graphics = {};
     DestroyWindow(window);
     UnregisterClassW(window_class.lpszClassName, instance);
-    if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
 

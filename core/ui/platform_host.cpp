@@ -52,6 +52,7 @@
 #include <cmath>
 #include <cfloat>
 #include <cstdio>
+#include <ctime>
 #include <deque>
 #include <fstream>
 #include <iterator>
@@ -2979,10 +2980,8 @@ private:
 
     void SyncInputBuffers() {
         std::snprintf(search_.data(), search_.size(), "%s", model_.State().search.c_str());
-        const auto& state = model_.State();
-        const auto& filter = state.diagnostics_plugin_id.empty()
-            ? state.diagnostics_log_filter : state.diagnostics_plugin_id;
-        std::snprintf(log_filter_.data(), log_filter_.size(), "%s", filter.c_str());
+        std::snprintf(log_filter_.data(), log_filter_.size(), "%s",
+            model_.State().diagnostics_log_filter.c_str());
     }
 
     void RecordPerformance(
@@ -7782,7 +7781,6 @@ private:
         SetAvailableItemWidth(IsCompact() ? 40.0f : 0.0f, 280.0f);
         if (ImGui::InputTextWithHint("##diagnostic-log-filter",
                 Text(abc::MessageId::DiagnosticsSearchLogs), log_filter_.data(), log_filter_.size())) {
-            state.diagnostics_plugin_id.clear();
             state.diagnostics_log_filter = log_filter_.data();
         }
         ImGui::SameLine();
@@ -7800,11 +7798,109 @@ private:
             state.diagnostics_log_filter.clear();
             state.diagnostics_plugin_id.clear();
         }
+        if (!state.diagnostics_plugin_id.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("[%s]", state.diagnostics_plugin_id.c_str());
+        }
+    }
+
+    struct PanelLogLine {
+        std::uint64_t sequence;
+        std::string plugin;
+        std::string text;
+    };
+
+    std::deque<PanelLogLine> log_lines_;
+    std::deque<std::uint64_t> log_matches_;
+    std::uint64_t log_selection_{};
+    std::uint64_t log_revision_{};
+    std::string log_search_;
+    std::string log_owner_;
+
+    static PanelLogLine FormatPanelLog(const abc::LogRecord& record) {
+        const auto timestamp = std::chrono::system_clock::to_time_t(
+            std::chrono::floor<std::chrono::seconds>(record.timestamp));
+        std::tm local{};
+        localtime_s(&local, &timestamp);
+        char prefix[64]{};
+        std::snprintf(prefix, sizeof(prefix), "%02d:%02d:%02d [pid %u] [",
+            local.tm_hour, local.tm_min, local.tm_sec, record.process_id);
+        PanelLogLine line{record.sequence, {}, prefix};
+        line.text += abc::LogLevelName(record.level);
+        line.text += "] [" + record.component + "]";
+        if (record.details.plugin) {
+            line.plugin = record.details.plugin->owner;
+            line.text += " [" + line.plugin + "]";
+        }
+        if (!record.details.event_id.empty()) line.text += " " + record.details.event_id;
+        line.text += " " + record.message;
+        for (const auto& field : record.details.fields) line.text += " " + field.key + "=" + field.value;
+        return line;
+    }
+
+    [[nodiscard]] const PanelLogLine* FindPanelLog(std::uint64_t sequence) const noexcept {
+        if (log_lines_.empty()) return nullptr;
+        if (sequence >= log_lines_.front().sequence) {
+            const auto offset = sequence - log_lines_.front().sequence;
+            if (offset < log_lines_.size()) {
+                const auto& candidate = log_lines_[static_cast<std::size_t>(offset)];
+                if (candidate.sequence == sequence) return &candidate;
+            }
+        }
+        const auto found = std::lower_bound(log_lines_.begin(), log_lines_.end(), sequence,
+            [](const PanelLogLine& entry, std::uint64_t target) { return entry.sequence < target; });
+        if (found != log_lines_.end() && found->sequence == sequence) return &(*found);
+        return nullptr;
+    }
+
+    void RefreshPanelLogs() {
+        const auto& state = model_.State();
+        bool refilter = log_search_ != state.diagnostics_log_filter ||
+            log_owner_ != state.diagnostics_plugin_id;
+        const auto match = [&](const PanelLogLine& line) {
+            if (!state.diagnostics_plugin_id.empty() && (diagnostics_.logger
+                    ? line.plugin != state.diagnostics_plugin_id
+                    : line.text.find("[" + state.diagnostics_plugin_id + "]") == std::string::npos)) return;
+            if (line.text.find(state.diagnostics_log_filter) != std::string::npos)
+                log_matches_.push_back(line.sequence);
+        };
+        if (const auto& logger = diagnostics_.logger) {
+            const auto stats = logger->Stats();
+            if (stats.processed != log_revision_ || stats.ring_size != log_lines_.size()) {
+                std::uint64_t first{};
+                const auto added = logger->RingSnapshotSince(log_revision_, first);
+                while (!log_lines_.empty() && log_lines_.front().sequence < first) log_lines_.pop_front();
+                while (!log_matches_.empty() && log_matches_.front() < first) log_matches_.pop_front();
+                for (const auto& record : added) {
+                    log_lines_.push_back(FormatPanelLog(record));
+                    if (!refilter) match(log_lines_.back());
+                    log_revision_ = record.sequence;
+                }
+            }
+        } else if (const auto revision = plugins_.EventsRevision(); revision != log_revision_) {
+            // Standalone hosts and sessions where opening the JSONL file failed.
+            log_revision_ = revision;
+            log_lines_.clear();
+            log_selection_ = 0;
+            for (auto& text : plugins_.Events()) {
+                log_lines_.push_back({log_lines_.size() + 1, {}, std::move(text)});
+            }
+            refilter = true;
+        }
+        if (refilter) {
+            log_search_ = state.diagnostics_log_filter;
+            log_owner_ = state.diagnostics_plugin_id;
+            log_matches_.clear();
+            for (const auto& line : log_lines_) match(line);
+        }
+        if (log_matches_.empty()) log_selection_ = 0;
+        else if (logs_follow_live_) log_selection_ = log_matches_.back();
+        else if (refilter || log_selection_ < log_matches_.front() || FindPanelLog(log_selection_) == nullptr)
+            log_selection_ = log_matches_.front();
     }
 
     void DrawLogsShell() {
 #if ABC_UI_FLAT_CONTENT_STYLE
-
         ImGui::BeginChild("PlatformLogsToolbar",
             ImVec2(0.0f, Scaled(50.0f)), true,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -7816,25 +7912,18 @@ private:
         if (ui::CentredButton(live_label.c_str())) logs_follow_live_ = !logs_follow_live_;
         ImGui::PopStyleColor();
 
-        const auto events = plugins_.Events();
-        const std::string_view text_filter(model_.State().diagnostics_log_filter);
-        const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
-        std::vector<std::size_t> filtered;
-        filtered.reserve(events.size());
-        for (std::size_t index = 0; index < events.size(); ++index) {
-            if (!text_filter.empty() && events[index].find(text_filter) == std::string::npos) continue;
-            if (!plugin_filter.empty() && events[index].find(plugin_filter) == std::string::npos) continue;
-            filtered.push_back(index);
-        }
+        RefreshPanelLogs();
         ImGui::SameLine();
-        ImGui::BeginDisabled(filtered.empty());
+        ImGui::BeginDisabled(log_matches_.empty());
         const std::string copy_filtered = StableLabel(
             abc::MessageId::DiagnosticsCopyFiltered, "diagnostics-copy-filtered");
         if (ui::CentredButton(copy_filtered.c_str())) {
             std::string copied;
-            for (const std::size_t index : filtered) {
-                copied += events[index];
-                copied += '\n';
+            for (const auto sequence : log_matches_) {
+                if (const auto* line = FindPanelLog(sequence)) {
+                    copied += line->text;
+                    copied += '\n';
+                }
             }
             ImGui::SetClipboardText(copied.c_str());
             status_ = Text(abc::MessageId::DiagnosticsFilteredCopied);
@@ -7842,65 +7931,8 @@ private:
         }
         ImGui::EndDisabled();
         ImGui::EndChild();
-
-        if (selected_log_index_ >= events.size() && !filtered.empty()) selected_log_index_ = filtered.front();
-        const float detail_height = IsCompact() ? 0.0f : 160.0f;
-        BeginShellBodyChild("PlatformLogRecords", ImVec2(0.0f,
-            detail_height == 0.0f ? 0.0f : -detail_height - 4.0f), true,
-            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        ImGui::TextUnformatted(Text(abc::MessageId::DiagnosticsRawLogStream));
-        ImGui::SameLine();
-        const std::string event_count = std::to_string(events.size());
-        const std::array<std::string_view, 1> count_arguments{event_count};
-        const std::string buffered =
-            Format(abc::MessageId::DiagnosticsBufferedRecords, count_arguments);
-        ImGui::TextDisabled("%s", buffered.c_str());
-        if (ImGui::BeginTable("PlatformLogTable", IsCompact() ? 1 : 2,
-                ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY |
-                ImGuiTableFlags_SizingStretchProp, ShellScrollTableSize())) {
-            if (!IsCompact()) ImGui::TableSetupColumn(Text(abc::MessageId::CommonRecord),
-                ImGuiTableColumnFlags_WidthFixed, 84.0f);
-            ImGui::TableSetupColumn(Text(abc::MessageId::CommonMessage),
-                ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableHeadersRow();
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(filtered.size()));
-            while (clipper.Step()) {
-                for (int display_index = clipper.DisplayStart; display_index < clipper.DisplayEnd; ++display_index) {
-                    const std::size_t event_index = filtered[static_cast<std::size_t>(display_index)];
-                    ImGui::PushID(static_cast<int>(event_index));
-                    ImGui::TableNextRow();
-                    if (!IsCompact()) {
-                        ImGui::TableNextColumn();
-                        ImGui::Text("%zu", event_index + 1);
-                    }
-                    ImGui::TableNextColumn();
-                    if (ImGui::Selectable(events[event_index].c_str(), selected_log_index_ == event_index,
-                            ImGuiSelectableFlags_SpanAllColumns)) {
-                        selected_log_index_ = event_index;
-                    }
-                    ImGui::PopID();
-                }
-            }
-            if (logs_follow_live_ && !filtered.empty()) ImGui::SetScrollHereY(1.0f);
-            ImGui::EndTable();
-        }
-        EndShellBodyChild();
-        if (!IsCompact()) {
-            BeginShellBodyChild("PlatformLogDetail", ImVec2(0.0f, detail_height), true);
-            ImGui::TextUnformatted(Text(abc::MessageId::DiagnosticsSelectedRecord));
-            if (selected_log_index_ < events.size()) {
-                ImGui::Separator();
-                ImGui::TextWrapped("%s", events[selected_log_index_].c_str());
-            } else {
-                ImGui::TextDisabled("%s", Text(abc::MessageId::DiagnosticsSelectRecord));
-            }
-            EndShellBodyChild();
-        }
-
+        constexpr ImGuiTableFlags kLogTableBorders = ImGuiTableFlags_Borders;
 #else
-
         ImGui::BeginChild("PlatformLogsToolbar",
             ImVec2(0.0f, Scaled(IsCompact() ? 82.0f : 50.0f)), false,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -7911,64 +7943,39 @@ private:
             logs_follow_live_ = !logs_follow_live_;
         }
 
-        const std::uint64_t events_revision = plugins_.EventsRevision();
-        const std::string_view text_filter(model_.State().diagnostics_log_filter);
-        const std::string_view plugin_filter(model_.State().diagnostics_plugin_id);
-        const bool events_changed = !logs_cache_valid_ || logs_cache_revision_ != events_revision;
-        if (events_changed) {
-            cached_log_events_ = plugins_.Events();
-            logs_cache_revision_ = events_revision;
-        }
-        if (events_changed || logs_cache_text_filter_ != text_filter ||
-            logs_cache_plugin_filter_ != plugin_filter) {
-            cached_log_filtered_.clear();
-            cached_log_filtered_.reserve(cached_log_events_.size());
-            for (std::size_t index = 0; index < cached_log_events_.size(); ++index) {
-                if (!text_filter.empty() &&
-                    cached_log_events_[index].find(text_filter) == std::string::npos) {
-                    continue;
-                }
-                if (!plugin_filter.empty() &&
-                    cached_log_events_[index].find(plugin_filter) == std::string::npos) {
-                    continue;
-                }
-                cached_log_filtered_.push_back(index);
-            }
-            logs_cache_text_filter_.assign(text_filter);
-            logs_cache_plugin_filter_.assign(plugin_filter);
-            logs_cache_valid_ = true;
-        }
-        const auto& events = cached_log_events_;
-        const auto& filtered = cached_log_filtered_;
+        RefreshPanelLogs();
         ImGui::SameLine();
         if (DrawShellCommandButton("diagnostics-copy-filtered",
                 Text(abc::MessageId::DiagnosticsCopyFiltered), ShellGlyph::Copy, false,
-                !filtered.empty())) {
+                !log_matches_.empty())) {
             std::string copied;
-            for (const std::size_t index : filtered) {
-                copied += events[index];
-                copied += '\n';
+            for (const auto sequence : log_matches_) {
+                if (const auto* line = FindPanelLog(sequence)) {
+                    copied += line->text;
+                    copied += '\n';
+                }
             }
             ImGui::SetClipboardText(copied.c_str());
             status_ = Text(abc::MessageId::DiagnosticsFilteredCopied);
             status_failure_ = false;
         }
         ImGui::EndChild();
+        constexpr ImGuiTableFlags kLogTableBorders = ImGuiTableFlags_BordersInnerH;
+#endif
 
-        if (selected_log_index_ >= events.size() && !filtered.empty()) selected_log_index_ = filtered.front();
         const float detail_height = IsCompact() ? 0.0f : 160.0f;
         BeginShellBodyChild("PlatformLogRecords", ImVec2(0.0f,
             detail_height == 0.0f ? 0.0f : -detail_height - 4.0f), true,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::TextUnformatted(Text(abc::MessageId::DiagnosticsRawLogStream));
         ImGui::SameLine();
-        const std::string event_count = std::to_string(events.size());
+        const std::string event_count = std::to_string(log_lines_.size());
         const std::array<std::string_view, 1> count_arguments{event_count};
         const std::string buffered =
             Format(abc::MessageId::DiagnosticsBufferedRecords, count_arguments);
         ImGui::TextDisabled("%s", buffered.c_str());
         if (ImGui::BeginTable("PlatformLogTable", IsCompact() ? 1 : 2,
-                ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |
+                ImGuiTableFlags_RowBg | kLogTableBorders | ImGuiTableFlags_ScrollY |
                 ImGuiTableFlags_SizingStretchProp, ShellScrollTableSize())) {
             if (!IsCompact()) ImGui::TableSetupColumn(Text(abc::MessageId::CommonRecord),
                 ImGuiTableColumnFlags_WidthFixed, 84.0f);
@@ -7977,41 +7984,47 @@ private:
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
             ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(filtered.size()));
+            const int count = static_cast<int>(log_matches_.size());
+            clipper.Begin(count);
+            if (logs_follow_live_ && count) clipper.IncludeItemByIndex(count - 1);
             while (clipper.Step()) {
-                for (int display_index = clipper.DisplayStart; display_index < clipper.DisplayEnd; ++display_index) {
-                    const std::size_t event_index = filtered[static_cast<std::size_t>(display_index)];
-                    ImGui::PushID(static_cast<int>(event_index));
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto* line = FindPanelLog(log_matches_[static_cast<std::size_t>(i)]);
+                    if (line == nullptr) continue;
+                    ImGui::PushID(static_cast<int>(line->sequence));
                     ImGui::TableNextRow();
                     if (!IsCompact()) {
                         ImGui::TableNextColumn();
-                        ImGui::Text("%zu", event_index + 1);
+                        ImGui::Text("%llu", static_cast<unsigned long long>(line->sequence));
                     }
                     ImGui::TableNextColumn();
-                    if (ImGui::Selectable(events[event_index].c_str(), selected_log_index_ == event_index,
-                            ImGuiSelectableFlags_SpanAllColumns)) {
-                        selected_log_index_ = event_index;
+                    const auto origin = ImGui::GetCursorScreenPos();
+                    if (ImGui::Selectable("##record", log_selection_ == line->sequence,
+                            ImGuiSelectableFlags_SpanAllColumns, {0.0f, ImGui::GetTextLineHeight()})) {
+                        log_selection_ = line->sequence;
+                        logs_follow_live_ = false;
                     }
+                    const auto end = line->text.find_first_of("\r\n");
+                    ImGui::SetCursorScreenPos(origin);
+                    ImGui::TextUnformatted(line->text.c_str(), line->text.c_str() + (std::min)(end, line->text.size()));
+                    if (logs_follow_live_ && i == count - 1) ImGui::SetScrollHereY(1.0f);
                     ImGui::PopID();
                 }
             }
-            if (logs_follow_live_ && !filtered.empty()) ImGui::SetScrollHereY(1.0f);
             ImGui::EndTable();
         }
         EndShellBodyChild();
         if (!IsCompact()) {
             BeginShellBodyChild("PlatformLogDetail", ImVec2(0.0f, detail_height), true);
             ImGui::TextUnformatted(Text(abc::MessageId::DiagnosticsSelectedRecord));
-            if (selected_log_index_ < events.size()) {
+            if (const auto* selected = log_selection_ ? FindPanelLog(log_selection_) : nullptr) {
                 ImGui::Separator();
-                ImGui::TextWrapped("%s", events[selected_log_index_].c_str());
+                ImGui::TextWrapped("%s", selected->text.c_str());
             } else {
                 ImGui::TextDisabled("%s", Text(abc::MessageId::DiagnosticsSelectRecord));
             }
             EndShellBodyChild();
         }
-
-#endif
     }
 
     [[nodiscard]] const char* DeveloperPanelLabel(const DeveloperPanel panel) const noexcept {
@@ -12423,7 +12436,7 @@ private:
     bool focus_plugin_search_{};
     std::string keyboard_plugin_focus_id_;
     bool keyboard_plugin_navigation_consumed_{};
-    bool logs_follow_live_{};
+    bool logs_follow_live_{true};
     bool operation_details_open_{};
     bool operation_details_popup_requested_{};
     float plugin_list_width_{};
@@ -12460,7 +12473,6 @@ private:
     float plugin_zoom_grow_{};
     std::string performance_selected_plugin_id_;
     bool performance_selected_update_{true};
-    std::size_t selected_log_index_{};
     std::uint64_t favorites_revision_{1};
     bool visible_plugins_cache_valid_{};
     std::string visible_plugins_cache_search_;
@@ -12492,12 +12504,6 @@ private:
     float tile_text_cache_name_size_{};
     float tile_text_cache_small_size_{};
     std::unordered_map<std::string, CachedPluginTileText> tile_text_cache_;
-    bool logs_cache_valid_{};
-    std::uint64_t logs_cache_revision_{};
-    std::string logs_cache_text_filter_;
-    std::string logs_cache_plugin_filter_;
-    std::vector<std::string> cached_log_events_;
-    std::vector<std::size_t> cached_log_filtered_;
     int performance_callback_filter_{};
     int performance_state_filter_{};
     int performance_sort_{diagnostics_.features.initial_performance_sort ==

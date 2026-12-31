@@ -3,7 +3,11 @@
 #include <Windows.h>
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cwctype>
+#include <limits>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -22,9 +26,13 @@ std::string LowerAscii(std::string_view input) {
 }
 
 std::uint64_t ParseInteger(const wchar_t* text, bool& valid) {
+    valid = false;
+    if (text == nullptr || text[0] == L'\0') return 0;
+    if (text[0] == L'+' || text[0] == L'-' || std::iswspace(text[0]) != 0) return 0;
+    errno = 0;
     wchar_t* end{};
     const auto value = _wcstoui64(text, &end, 0);
-    valid = end != text && *end == L'\0';
+    valid = errno != ERANGE && end != text && *end == L'\0';
     return value;
 }
 
@@ -103,20 +111,29 @@ int RunInspectCli(int argc, wchar_t** argv, const InspectCliSpec& spec) {
         bool size_valid{};
         const auto ins_size = ParseInteger(argv[6], size_valid);
         std::int32_t disp{};
-        if (!valid || !size_valid || disp_offset > 32 || ins_size > 32) {
+        if (!valid || !size_valid || disp_offset > 32 || ins_size > 32 ||
+            address > (std::numeric_limits<std::uint64_t>::max)() - disp_offset ||
+            address > (std::numeric_limits<std::uint64_t>::max)() - ins_size) {
             result = 2;
         } else if (!Read(process, address + disp_offset, &disp, sizeof(disp))) {
             std::cerr << "ReadProcessMemory failed: " << GetLastError() << '\n';
             result = 4;
         } else {
-            const auto target = address + ins_size + disp;
-            std::uint64_t pointer{};
-            const bool has_pointer = Read(process, target, &pointer, sizeof(pointer));
-            std::cout << "{\"ok\":true,\"instruction\":\"" << Hex(address)
-                      << "\",\"displacement\":" << disp
-                      << ",\"target\":\"" << Hex(target) << "\"";
-            if (has_pointer) std::cout << ",\"pointer\":\"" << Hex(pointer) << "\"";
-            std::cout << "}\n";
+            const std::uint64_t next_rip = address + ins_size;
+            const std::int64_t signed_disp = static_cast<std::int64_t>(disp);
+            if ((signed_disp < 0 && next_rip < static_cast<std::uint64_t>(-signed_disp)) ||
+                (signed_disp > 0 && next_rip > (std::numeric_limits<std::uint64_t>::max)() - static_cast<std::uint64_t>(signed_disp))) {
+                result = 2;
+            } else {
+                const auto target = static_cast<std::uint64_t>(next_rip + static_cast<std::uint64_t>(signed_disp));
+                std::uint64_t pointer{};
+                const bool has_pointer = Read(process, target, &pointer, sizeof(pointer));
+                std::cout << "{\"ok\":true,\"instruction\":\"" << Hex(address)
+                          << "\",\"displacement\":" << disp
+                          << ",\"target\":\"" << Hex(target) << "\"";
+                if (has_pointer) std::cout << ",\"pointer\":\"" << Hex(pointer) << "\"";
+                std::cout << "}\n";
+            }
         }
     } else if (command == L"ptr" && argc == 5) {
         std::uint64_t pointer{};
@@ -140,7 +157,11 @@ int RunInspectCli(int argc, wchar_t** argv, const InspectCliSpec& spec) {
                 std::cout << "{\"ok\":true,\"address\":\"" << Hex(address) << "\",\"values\":[";
                 for (std::size_t i = 0; i < values.size(); ++i) {
                     if (i != 0) std::cout << ',';
-                    std::cout << std::setprecision(9) << values[i];
+                    if (std::isfinite(values[i])) {
+                        std::cout << std::setprecision(9) << values[i];
+                    } else {
+                        std::cout << "null";
+                    }
                 }
                 std::cout << "]}\n";
             }

@@ -50,6 +50,26 @@ std::string HexColorText(const PlatformUiColor color) {
     return text;
 }
 
+std::string JsonString(const nlohmann::json& object, const char* key, std::string fallback = {}) {
+    const auto it = object.find(key);
+    return (it != object.end() && it->is_string()) ? it->get<std::string>() : std::move(fallback);
+}
+
+bool JsonBool(const nlohmann::json& object, const char* key, bool fallback) noexcept {
+    const auto it = object.find(key);
+    return (it != object.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+}
+
+int JsonInt(const nlohmann::json& object, const char* key, int fallback) noexcept {
+    const auto it = object.find(key);
+    return (it != object.end() && it->is_number_integer()) ? it->get<int>() : fallback;
+}
+
+float JsonFloat(const nlohmann::json& object, const char* key, float fallback) noexcept {
+    const auto it = object.find(key);
+    return (it != object.end() && it->is_number()) ? it->get<float>() : fallback;
+}
+
 PlatformUiColor ReadHexColor(
     const nlohmann::json& object, const char* key, const PlatformUiColor fallback) {
     const auto item = object.find(key);
@@ -117,7 +137,11 @@ LauncherConfigLoadResult LoadLauncherConfig(
         }
         std::string text(static_cast<std::size_t>(end), '\0');
         input.seekg(0, std::ios::beg);
-        input.read(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!text.empty() && !input.read(text.data(), static_cast<std::streamsize>(text.size()))) {
+            result.win32_error = ERROR_READ_FAULT;
+            result.message = "launcher configuration could not be read";
+            return result;
+        }
 
         const auto document = nlohmann::json::parse(text, nullptr, false);
         if (document.is_discarded() || !document.is_object()) {
@@ -129,13 +153,13 @@ LauncherConfigLoadResult LoadLauncherConfig(
         if (const auto theme = document.find("theme"); theme != document.end() && theme->is_string()) {
             result.config.theme = ValidLauncherTheme(theme->get_ref<const std::string&>(), default_theme);
         }
-        result.config.selected_client = document.value("selectedClient", std::string{"default"});
+        result.config.selected_client = JsonString(document, "selectedClient", "default");
         if (const auto clients = document.find("clients"); clients != document.end() && clients->is_object()) {
             for (const auto& [key, entry] : clients->items()) {
                 if (!entry.is_object()) continue;
                 LauncherClientPaths paths;
-                paths.game_directory = Utf8ToWide(entry.value("gameDirectory", std::string{}));
-                paths.launcher_executable = Utf8ToWide(entry.value("launcherExecutable", std::string{}));
+                paths.game_directory = Utf8ToWide(JsonString(entry, "gameDirectory"));
+                paths.launcher_executable = Utf8ToWide(JsonString(entry, "launcherExecutable"));
                 result.config.clients[key] = std::move(paths);
             }
         } else if (const auto legacy_dir = document.find("gameDirectory");
@@ -144,9 +168,9 @@ LauncherConfigLoadResult LoadLauncherConfig(
                 Utf8ToWide(legacy_dir->get_ref<const std::string&>());
         }
 
-        result.config.skip_official_launcher = document.value("skipOfficialLauncher", true);
-        result.config.close_after_attach = document.value("closeAfterAttach", false);
-        result.config.compatibility_mode = document.value("compatibilityMode", false);
+        result.config.skip_official_launcher = JsonBool(document, "skipOfficialLauncher", true);
+        result.config.close_after_attach = JsonBool(document, "closeAfterAttach", false);
+        result.config.compatibility_mode = JsonBool(document, "compatibilityMode", false);
 
         if (const auto lang = document.find("language"); lang != document.end() && lang->is_string()) {
             const auto& value = lang->get_ref<const std::string&>();
@@ -156,11 +180,11 @@ LauncherConfigLoadResult LoadLauncherConfig(
         }
         if (const auto artwork = document.find("artwork");
             artwork != document.end() && artwork->is_object()) {
-            result.config.artwork.background = artwork->value("background", std::string{});
+            result.config.artwork.background = JsonString(*artwork, "background");
             result.config.artwork.background_mode =
-                std::clamp(artwork->value("backgroundMode", -1), -1, 3);
+                std::clamp(JsonInt(*artwork, "backgroundMode", -1), -1, 3);
             result.config.artwork.surface_opacity =
-                std::clamp(artwork->value("surfaceOpacity", -1.0f), -1.0f, 1.0f);
+                std::clamp(JsonFloat(*artwork, "surfaceOpacity", -1.0f), -1.0f, 1.0f);
         }
         if (const auto colors = document.find("customColors");
             colors != document.end() && colors->is_object()) {
@@ -178,9 +202,9 @@ LauncherConfigLoadResult LoadLauncherConfig(
             }
         }
         if (const auto update = document.find("update"); update != document.end() && update->is_object()) {
-            result.config.update.auto_check = update->value("autoCheck", true);
-            result.config.update.endpoint = update->value("endpoint", std::string{});
-            result.config.update.skipped_version = update->value("skippedVersion", std::string{});
+            result.config.update.auto_check = JsonBool(*update, "autoCheck", true);
+            result.config.update.endpoint = JsonString(*update, "endpoint");
+            result.config.update.skipped_version = JsonString(*update, "skippedVersion");
         }
         result.loaded = true;
         result.message = "launcher configuration loaded";

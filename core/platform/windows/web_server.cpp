@@ -356,6 +356,24 @@ struct WebServer::Impl final : std::enable_shared_from_this<Impl> {
         }
     }
 
+    static bool ConstantTimeEqual(std::string_view left, std::string_view right) noexcept {
+        if (left.size() != right.size()) return false;
+        unsigned char diff = 0;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            diff |= static_cast<unsigned char>(left[i]) ^ static_cast<unsigned char>(right[i]);
+        }
+        return diff == 0;
+    }
+
+    static bool SafeOwner(std::string_view owner) noexcept {
+        if (owner.empty() || owner.size() > 128U) return false;
+        if (owner.find("..") != std::string_view::npos) return false;
+        for (const unsigned char ch : owner) {
+            if (ch < 0x20U || ch == 0x7FU || ch == '/' || ch == '\\') return false;
+        }
+        return true;
+    }
+
     Reply Handle(const Request& request) {
         const auto host = request.headers.find("host");
         if (host == request.headers.end() || host->second != Authority()) return {403, {}, {}};
@@ -373,7 +391,7 @@ struct WebServer::Impl final : std::enable_shared_from_this<Impl> {
         std::string path = request.path.substr(app->route.size() - 1);
         if (path.starts_with("/api/")) {
             const auto token = request.headers.find(ABC_TEXT("x-" ABC_BRAND_LOWER "-token"));
-            if (token == request.headers.end() || token->second != app->session_token) return {403, {}, {}};
+            if (token == request.headers.end() || !ConstantTimeEqual(token->second, app->session_token)) return {403, {}, {}};
             auto pending = std::make_shared<PendingReply>();
             if (!submit(app->scope->Owner(), app->handle.generation,
                     [app, request, path, pending] { Call(app, request, path, pending); })) return {};
@@ -498,7 +516,9 @@ StatusV1 WebServer::Register(std::shared_ptr<PluginScope> scope,
     const std::filesystem::path& package, std::string_view assets,
     WebCallbackV1 callback, void* callback_user,
     GenerationHandleV1* application, std::shared_ptr<void> callback_lifetime) noexcept {
-    if (!application || !scope || !callback || !SafeRelative(assets)) return Status(kStatusInvalidArgument);
+    if (!application || !scope || !callback || !SafeRelative(assets) || !Impl::SafeOwner(scope->Owner())) {
+        return Status(kStatusInvalidArgument);
+    }
     *application = {};
     if (!impl_->running.load()) return Status(kStatusUnavailable);
     std::shared_ptr<Impl::Application> app;
