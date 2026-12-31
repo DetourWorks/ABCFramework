@@ -118,8 +118,11 @@ struct LauncherAppSpec final {
     std::string open_official_launcher_label;
     std::vector<LauncherLaunchModeSpec> extra_launch_modes;
 
-    // Optional footer widget drawn on the left side of the Launch command row (e.g. support buttons).
+    // Optional footer widget drawn on the left side of the Launch command row.
     std::function<void(const LauncherTabContext& context)> draw_launch_footer_left;
+
+    // Optional section drawn inside Settings right above About (e.g. product support links).
+    std::function<void(const LauncherTabContext& context)> draw_settings_footer;
 
     // Optional product-specific release mirror / extra download link extractor.
     std::function<std::vector<LauncherExternalLink>(

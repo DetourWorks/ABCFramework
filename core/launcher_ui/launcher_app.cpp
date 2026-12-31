@@ -2829,8 +2829,9 @@ void DrawAboutSettings(const LauncherAppSpec& spec, const Translator& translator
 }
 
 void DrawSettingsMode(
-    HWND window, LauncherController& controller, const LauncherAppSpec& spec,
-    const LauncherSnapshot& snapshot, const Translator& translator) {
+    HWND window, Graphics& graphics, LauncherController& controller, const LauncherAppSpec& spec,
+    const LauncherSnapshot& snapshot, const Translator& translator,
+    const std::filesystem::path& runtime_root, const std::filesystem::path& payload_root) {
     ImGui::BeginChild("SettingsPage", {0.0f, 0.0f}, ImGuiChildFlags_None, ImGuiWindowFlags_None);
     DrawAppearanceSettings(controller, snapshot, translator);
     DrawBackgroundSettings(window, controller, snapshot, translator);
@@ -2844,6 +2845,23 @@ void DrawSettingsMode(
     DrawPerformanceSettings(controller, spec, snapshot, translator);
     DrawStartupSettings(snapshot, translator);
     DrawUpdateSettings(controller, spec, snapshot, translator);
+    if (spec.draw_settings_footer) {
+        LauncherTabContext tab_ctx{
+            .window = window,
+            .device = graphics.device.Get(),
+            .context = graphics.context.Get(),
+            .translator = &translator,
+            .dpi_scale = g_launcher_dpi_scale,
+            .busy = snapshot.busy,
+            .selected_client = snapshot.selected_client,
+            .game_directory = snapshot.game_directory,
+            .launcher_executable = snapshot.launcher_executable,
+            .runtime_root = runtime_root,
+            .payload_root = payload_root,
+            .request_redraw = [&graphics] { graphics.redraw_required = true; },
+        };
+        spec.draw_settings_footer(tab_ctx);
+    }
     DrawAboutSettings(spec, translator);
     ImGui::EndChild();
 }
@@ -3021,7 +3039,7 @@ void DrawLauncherFrame(
     if (selected_tab == 0) {
         DrawLaunchMode(window, graphics, controller, spec, snapshot, translator, runtime_root, payload_root);
     } else if (selected_tab == settings_tab) {
-        DrawSettingsMode(window, controller, spec, snapshot, translator);
+        DrawSettingsMode(window, graphics, controller, spec, snapshot, translator, runtime_root, payload_root);
     } else {
         const auto& extra = spec.extra_tabs[static_cast<std::size_t>(selected_tab - 1)];
         if (extra.draw_with_context) {
