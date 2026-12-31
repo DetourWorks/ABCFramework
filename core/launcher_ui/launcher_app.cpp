@@ -2866,6 +2866,134 @@ void DrawSettingsMode(
     ImGui::EndChild();
 }
 
+void LauncherDrawEmphasis(const std::string& text) {
+    ImGui::TextUnformatted(text.c_str());
+    if (ImGui::GetItemRectSize().y > ImGui::GetTextLineHeight() * 1.6f) return;
+    const ImVec2 origin = ImGui::GetItemRectMin();
+    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+        ImVec2(origin.x + (std::max)(0.5f, Scale(0.5f)), origin.y),
+        ImGui::GetColorU32(ImGuiCol_Text), text.c_str());
+}
+
+void LauncherDrawNoticeRuns(const std::vector<NoticeRun>& runs) {
+    const auto& theme = PlatformUiTheme();
+    ImGui::PushTextWrapPos();
+    for (std::size_t index = 0; index < runs.size(); ++index) {
+        if (index > 0) ImGui::SameLine(0.0f, 0.0f);
+        const NoticeRun& run = runs[index];
+        switch (run.style) {
+        case NoticeRunStyle::Text:
+            ImGui::TextUnformatted(run.text.c_str());
+            break;
+        case NoticeRunStyle::Emphasis:
+            LauncherDrawEmphasis(run.text);
+            break;
+        case NoticeRunStyle::Code:
+            ImGui::TextColored(LauncherMutedInk(), "%s", run.text.c_str());
+            break;
+        case NoticeRunStyle::Link:
+            ImGui::TextColored(ThemeColor(theme.accent), "%s", run.text.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", run.url.c_str());
+            }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !run.url.empty()) {
+                const std::wstring url = Utf8Wide(run.url);
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
+    }
+    ImGui::PopTextWrapPos();
+}
+
+void LauncherDrawHeading(const std::vector<NoticeRun>& runs, const bool muted) {
+    std::string text;
+    for (const NoticeRun& run : runs) text += run.text;
+    if (text.empty()) return;
+    ImFont* const font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize() * 1.18f;
+    const ImVec2 measured = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
+    const ImVec4 ink = muted ? LauncherMutedInk() : LauncherInk();
+    if (measured.x > ImGui::GetContentRegionAvail().x) {
+        ImGui::TextWrapped("%s", text.c_str());
+        return;
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList* const draw = ImGui::GetWindowDrawList();
+    const ImU32 color = ImGui::GetColorU32(ink);
+    const float bold = (std::max)(0.6f, Scale(0.6f));
+    draw->AddText(font, size, origin, color, text.c_str());
+    draw->AddText(font, size, ImVec2(origin.x + bold, origin.y), color, text.c_str());
+    ImGui::Dummy(measured);
+}
+
+void LauncherDrawReleaseNotes(const NoticeDocument& document) {
+    for (std::size_t index = 0; index < document.blocks.size(); ++index) {
+        const NoticeBlock& block = document.blocks[index];
+        switch (block.kind) {
+        case NoticeBlockKind::Heading:
+        case NoticeBlockKind::Subheading:
+            LauncherDrawHeading(block.runs, index == 0);
+            ImGui::Spacing();
+            break;
+        case NoticeBlockKind::Paragraph:
+            LauncherDrawNoticeRuns(block.runs);
+            ImGui::Spacing();
+            break;
+        case NoticeBlockKind::Bullet:
+            ImGui::Bullet();
+            ImGui::SameLine();
+            LauncherDrawNoticeRuns(block.runs);
+            ImGui::Spacing();
+            break;
+        case NoticeBlockKind::Numbered:
+            ImGui::TextUnformatted(block.marker.c_str());
+            ImGui::SameLine();
+            LauncherDrawNoticeRuns(block.runs);
+            ImGui::Spacing();
+            break;
+        case NoticeBlockKind::Separator:
+            ImGui::Separator();
+            break;
+        }
+    }
+}
+
+std::string LauncherNotesMarkdown(const std::string& notes) {
+    std::string cleaned;
+    cleaned.reserve(notes.size());
+    for (std::size_t index = 0; index < notes.size(); ++index) {
+        const char character = notes[index];
+        if (character != '*') {
+            cleaned.push_back(character);
+            continue;
+        }
+        const bool line_start = index == 0 || notes[index - 1] == '\n' ||
+            (notes[index - 1] == ' ' && index > 1 && notes[index - 2] == '\n');
+        if (line_start) {
+            cleaned.push_back(character);
+            continue;
+        }
+        if (index + 1 < notes.size() && notes[index + 1] == '*') {
+            cleaned.append("**");
+            ++index;
+        }
+    }
+    return cleaned;
+}
+
+const NoticeDocument* LauncherReleaseNotes(const std::string& version, const std::string& notes) {
+    static std::string parsed_for;
+    static NoticeDocument document;
+    const std::string key = version + ':' + std::to_string(notes.size());
+    if (key != parsed_for) {
+        document = ParseNoticeMarkdown(LauncherNotesMarkdown(notes), 0);
+        parsed_for = key;
+    }
+    return &document;
+}
+
 void DrawUpdatePrompt(
     LauncherController& controller, const LauncherAppSpec& spec,
     const LauncherSnapshot& snapshot, const Translator& translator) {
@@ -2909,7 +3037,7 @@ void DrawUpdatePrompt(
     ImGui::Spacing();
     if (!update.notes.empty()) {
         const float pane_width = Scale(760.0f);
-        const float pane_height = Scale(340.0f);
+        const float pane_height = Scale(380.0f);
         const ImVec2 pane_min = ImGui::GetCursorScreenPos();
         const ImVec2 pane_max(pane_min.x + pane_width, pane_min.y + pane_height);
         const auto& theme = PlatformUiTheme();
@@ -2924,9 +3052,7 @@ void DrawUpdatePrompt(
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(18.0f, 14.0f));
         ImGui::BeginChild("##update-notes", {pane_width, pane_height},
             ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextUnformatted(update.notes.c_str());
-        ImGui::PopTextWrapPos();
+        LauncherDrawReleaseNotes(*LauncherReleaseNotes(update.remote_version, update.notes));
         ImGui::EndChild();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
@@ -2951,20 +3077,18 @@ void DrawUpdatePrompt(
         controller.InstallUpdate();
     }
     if (!update.extra_links.empty()) {
-        ImGui::Spacing();
-        const float link_h = ButtonHeight(36.0f);
         float total_w = 0.0f;
         for (std::size_t i = 0; i < update.extra_links.size(); ++i) {
-            if (i != 0) total_w += Scale(12.0f);
+            if (i != 0) total_w += Scale(8.0f);
             total_w += ImGui::CalcTextSize(update.extra_links[i].label.c_str()).x + Scale(30.0f);
         }
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
             (std::max)(0.0f, (ImGui::GetContentRegionAvail().x - total_w) * 0.5f));
         for (std::size_t i = 0; i < update.extra_links.size(); ++i) {
-            if (i != 0) ImGui::SameLine(0.0f, Scale(12.0f));
+            if (i != 0) ImGui::SameLine(0.0f, Scale(8.0f));
             const auto& link = update.extra_links[i];
             const float w = ImGui::CalcTextSize(link.label.c_str()).x + Scale(30.0f);
-            if (LauncherChip(link.label.c_str(), {w, link_h}, !link.url.empty())) {
+            if (LauncherChip(link.label.c_str(), {w, row_height}, !link.url.empty())) {
                 const std::wstring url = Utf8Wide(link.url);
                 ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
