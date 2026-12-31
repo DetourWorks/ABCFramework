@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -136,7 +137,9 @@ int RunDiagnosticCli(int argc, wchar_t** argv, const DiagnosticCliSpec& spec) {
     const std::string pipe_prefix_utf8 = Utf8(pipe_prefix).value_or(brand);
     const std::string game_exe = spec.game_executable.empty()
         ? std::string(ABC_LAUNCHER_GAME_EXECUTABLE_A) : spec.game_executable;
-    const std::string usage = BuildUsage(spec, tool, brand, pipe_prefix_utf8, game_exe);
+    const std::string usage = !spec.usage_override.empty()
+        ? spec.usage_override
+        : BuildUsage(spec, tool, brand, pipe_prefix_utf8, game_exe);
 
     if (argc >= 2) {
         const std::wstring_view first(argv[1]);
@@ -149,9 +152,16 @@ int RunDiagnosticCli(int argc, wchar_t** argv, const DiagnosticCliSpec& spec) {
         std::cerr << usage;
         return 2;
     }
+    const std::wstring_view pid_text(argv[2]);
+    if (pid_text.empty() || !std::all_of(pid_text.begin(), pid_text.end(),
+            [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; })) {
+        std::cerr << usage;
+        return 2;
+    }
+    errno = 0;
     wchar_t* end{};
     const unsigned long pid = wcstoul(argv[2], &end, 10);
-    if (pid == 0 || end == argv[2] || *end != L'\0') {
+    if (pid == 0 || errno == ERANGE || end == argv[2] || *end != L'\0') {
         std::cerr << usage;
         return 2;
     }
@@ -190,7 +200,21 @@ int RunDiagnosticCli(int argc, wchar_t** argv, const DiagnosticCliSpec& spec) {
     }
     request.push_back('\n');
 
-    const std::wstring pipe_name = L"\\\\.\\pipe\\LOCAL\\" + pipe_prefix + L"-" + std::to_wstring(pid);
+    std::wstring pipe_name;
+    if (spec.resolve_pipe_name) {
+        DWORD resolve_error = ERROR_SUCCESS;
+        pipe_name = spec.resolve_pipe_name(static_cast<DWORD>(pid), resolve_error);
+        if (pipe_name.empty()) {
+            std::cerr << "process query failed: " << resolve_error << '\n';
+            if (resolve_error == ERROR_ACCESS_DENIED) {
+                std::cerr << "hint: access denied; the target process belongs to a higher integrity "
+                             "level, or to another Windows user\n";
+            }
+            return 3;
+        }
+    } else {
+        pipe_name = L"\\\\.\\pipe\\LOCAL\\" + pipe_prefix + L"-" + std::to_wstring(pid);
+    }
     const std::string pipe_name_utf8 = Utf8(pipe_name).value_or(std::string{});
     HANDLE pipe = INVALID_HANDLE_VALUE;
     DWORD pipe_error = ERROR_FILE_NOT_FOUND;

@@ -2,6 +2,9 @@
 
 #include <abc/brand_config.hpp>
 
+#include <Windows.h>
+
+#include <functional>
 #include <string>
 
 ABC_NAMESPACE_BEGIN
@@ -15,6 +18,9 @@ struct DiagnosticCliSpec final {
     bool include_ue_commands{true};
     bool include_pak_commands{false};
     std::string extra_commands_help;
+    std::string usage_override;
+    // Return empty and set win32_error to abort with exit code 3 (e.g. ERROR_ACCESS_DENIED).
+    std::function<std::wstring(DWORD pid, DWORD& win32_error)> resolve_pipe_name;
 };
 
 [[nodiscard]] int RunDiagnosticCli(
