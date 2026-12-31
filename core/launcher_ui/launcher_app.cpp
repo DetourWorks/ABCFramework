@@ -15,6 +15,7 @@
 #include <abc/platform_ui_theme.hpp>
 #include <abc/runtime_launch.hpp>
 #include <abc/safe_zip.hpp>
+#include <abc/telemetry.hpp>
 #include <abc/ui_config.hpp>
 #include <abc/ui_resource_decoder.hpp>
 #include <abc/ui_theme_config.hpp>
@@ -467,6 +468,8 @@ struct LauncherUpdateStatus final {
     std::string page_url;
     launcher::ReleaseAsset asset;
     std::string notes;
+    std::string quark_url;
+    std::string baidu_url;
     LauncherUpdateFailure failure{LauncherUpdateFailure::None};
     int http_status{};
     std::string detail;
@@ -624,6 +627,7 @@ struct LauncherSnapshot final {
     bool close_after_attach{false};
     bool compatibility_mode{false};
     bool close_pending{};
+    bool launcher_executable_approved{};
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
     std::vector<launcher::AttachableProcess> processes;
@@ -667,6 +671,15 @@ public:
               .skip_official_launcher = initial_config.skip_official_launcher,
               .close_after_attach = initial_config.close_after_attach,
               .compatibility_mode = initial_config.compatibility_mode,
+              .launcher_executable_approved = initial_config.FindClient(initial_config.selected_client)
+                  ? initial_config.FindClient(initial_config.selected_client)->launcher_executable_approved
+                  : false,
+              .game_directory = initial_config.FindClient(initial_config.selected_client)
+                  ? initial_config.FindClient(initial_config.selected_client)->game_directory
+                  : std::filesystem::path{},
+              .launcher_executable = initial_config.FindClient(initial_config.selected_client)
+                  ? initial_config.FindClient(initial_config.selected_client)->launcher_executable
+                  : std::filesystem::path{},
               .theme = initial_config.theme,
               .language = initial_config.language,
               .artwork = initial_config.artwork,
@@ -713,6 +726,7 @@ public:
             state_.selected_client = key;
             state_.game_directory = paths.game_directory;
             state_.launcher_executable = paths.launcher_executable;
+            state_.launcher_executable_approved = paths.launcher_executable_approved;
             state_.processes.clear();
             state_.attached_process = 0;
         }
@@ -745,13 +759,41 @@ public:
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return;
             key = state_.selected_client;
+            const auto& client = ActiveClientSpec(key);
             state_.launcher_executable = std::move(executable);
-            configuration_.ForClient(key).launcher_executable = state_.launcher_executable;
+            state_.launcher_executable_approved = client.require_launcher_approval;
+            auto& paths = configuration_.ForClient(key);
+            paths.launcher_executable = state_.launcher_executable;
+            paths.launcher_executable_approved = state_.launcher_executable_approved;
         }
         Queue(MessageId::LauncherStatusScanningLocal, [this] {
             const auto saved = PersistConfigurationImpl();
             RefreshProcessesImpl();
             if (!saved.Ok()) PublishMessage(MessageId::LauncherStatusUnexpectedFailure, MessageKind::Error, saved.message);
+        });
+    }
+
+    void OpenOfficialLauncher() {
+        Queue(MessageId::LauncherStatusScanningLocal, [this] {
+            const auto snapshot = Snapshot();
+            const auto& client = ActiveClientSpec(snapshot.selected_client);
+            std::filesystem::path launcher;
+            if (!client.require_launcher_approval || snapshot.launcher_executable_approved) {
+                launcher = snapshot.launcher_executable;
+            }
+            const auto opened = launcher.empty() ? static_cast<INT_PTR>(SE_ERR_FNF)
+                : reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", launcher.c_str(),
+                    nullptr, launcher.parent_path().c_str(), SW_SHOWNORMAL));
+            std::scoped_lock lock(state_mutex_);
+            if (opened > 32) {
+                state_.message = MakeMessage(MessageId::LauncherStatusLaunchAttached, {"0"});
+                state_.message_kind = MessageKind::Success;
+                if (configuration_.close_after_attach) state_.close_pending = true;
+            } else {
+                state_.message = MakeMessage(MessageId::LauncherStatusLaunchAttachFailed,
+                    {std::to_string(static_cast<DWORD>(opened))});
+                state_.message_kind = MessageKind::Error;
+            }
         });
     }
 
@@ -1027,9 +1069,15 @@ public:
                 ? std::filesystem::path(client.game_executable)
                 : client.relative_game_executable;
             const std::filesystem::path game_exe = snapshot.game_directory / rel_exe;
-            const std::filesystem::path launch_exe =
-                (!spec_.show_official_launcher_path || snapshot.skip_official_launcher)
-                ? game_exe : snapshot.launcher_executable;
+            const bool use_official = spec_.show_official_launcher_path && !snapshot.skip_official_launcher;
+            if (use_official && client.require_launcher_approval && !snapshot.launcher_executable_approved) {
+                std::scoped_lock lock(state_mutex_);
+                state_.message = MakeMessage(MessageId::LauncherStatusLaunchAttachFailed,
+                    {std::to_string(ERROR_FILE_NOT_FOUND)});
+                state_.message_kind = MessageKind::Error;
+                return;
+            }
+            const std::filesystem::path launch_exe = use_official ? snapshot.launcher_executable : game_exe;
 
             std::error_code ec;
             if (launch_exe.empty() || !std::filesystem::is_regular_file(launch_exe, ec) || ec) {
@@ -1175,6 +1223,12 @@ public:
             state_.update.remote_version = release->version;
             state_.update.page_url = release->page_url;
             state_.update.notes = release->notes;
+            if constexpr (requires { release->quark_url; }) {
+                state_.update.quark_url = release->quark_url;
+            }
+            if constexpr (requires { release->baidu_url; }) {
+                state_.update.baidu_url = release->baidu_url;
+            }
             if (const auto* asset = launcher::FindRuntimeAsset(*release)) {
                 state_.update.asset = *asset;
             }
@@ -1362,10 +1416,15 @@ private:
         }
         const auto discovered = client.discover_paths(preferred);
         std::scoped_lock lock(state_mutex_);
-        configuration_.ForClient(key) = discovered;
+        auto& target = configuration_.ForClient(key);
+        const bool keep_approval = target.launcher_executable_approved &&
+            PathsEqual(target.launcher_executable, discovered.launcher_executable);
+        target = discovered;
+        target.launcher_executable_approved = keep_approval;
         if (state_.selected_client == key) {
             state_.game_directory = discovered.game_directory;
             state_.launcher_executable = discovered.launcher_executable;
+            state_.launcher_executable_approved = keep_approval;
         }
     }
 
@@ -1407,6 +1466,9 @@ private:
         {
             std::scoped_lock lock(state_mutex_);
             copy = configuration_;
+        }
+        if (spec_.save_config) {
+            return spec_.save_config(payload_root_, copy);
         }
         return SaveLauncherConfig(configuration_path_, copy);
     }
@@ -1563,6 +1625,7 @@ float g_launcher_dpi_scale{1.0f};
 bool g_launcher_dpi_changed{};
 bool g_launcher_hotkey_capture{};
 bool g_update_prompt_requested{};
+std::function<bool(HWND, UINT, WPARAM, LPARAM)> g_window_message_filter;
 std::optional<std::uint32_t> g_launcher_captured_hotkey;
 
 float DpiScale(UINT dpi) noexcept {
@@ -1846,6 +1909,7 @@ void DrawLauncherThemeImages(
 }
 
 LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (g_window_message_filter && g_window_message_filter(window, message, wparam, lparam)) return 0;
     if (HandleLauncherHotkeyMessage(message, wparam, lparam)) return 0;
     if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
     switch (message) {
@@ -2267,8 +2331,47 @@ void DrawProcessOverview(
 }
 
 void DrawLaunchMode(
-    HWND window, LauncherController& controller, const LauncherAppSpec& spec,
-    const LauncherSnapshot& snapshot, const Translator& translator) {
+    HWND window, Graphics& graphics, LauncherController& controller, const LauncherAppSpec& spec,
+    const LauncherSnapshot& snapshot, const Translator& translator,
+    const std::filesystem::path& runtime_root, const std::filesystem::path& payload_root) {
+    static int selected_launch_mode = 0;
+    const LauncherTabContext tab_ctx{
+        .window = window,
+        .device = graphics.device.Get(),
+        .context = graphics.context.Get(),
+        .translator = &translator,
+        .dpi_scale = g_launcher_dpi_scale,
+        .busy = snapshot.busy,
+        .selected_client = snapshot.selected_client,
+        .game_directory = snapshot.game_directory,
+        .launcher_executable = snapshot.launcher_executable,
+        .runtime_root = runtime_root,
+        .payload_root = payload_root,
+        .request_redraw = [&graphics] { graphics.redraw_required = true; },
+    };
+
+    if (!spec.extra_launch_modes.empty()) {
+        std::vector<const char*> mode_labels;
+        const std::string primary = !spec.primary_launch_mode_label.empty()
+            ? spec.primary_launch_mode_label
+            : std::string(IsChineseLocale(translator) ? "注入模式" : "Inject Mode");
+        mode_labels.push_back(primary.c_str());
+        for (const auto& m : spec.extra_launch_modes) mode_labels.push_back(m.label.c_str());
+        glass::SegmentedOptions seg;
+        seg.height = 46.0f;
+        seg.padding_x = 26.0f;
+        seg.scale = g_launcher_dpi_scale;
+        if (snapshot.busy) seg.disabled_mask = (1U << mode_labels.size()) - 1U;
+        if (selected_launch_mode >= static_cast<int>(mode_labels.size())) selected_launch_mode = 0;
+        static_cast<void>(glass::SegmentedControl("launch-delivery-mode", mode_labels, selected_launch_mode, seg));
+        ImGui::Spacing();
+        if (selected_launch_mode > 0) {
+            const auto& extra = spec.extra_launch_modes[static_cast<std::size_t>(selected_launch_mode - 1)];
+            if (extra.draw) extra.draw(tab_ctx);
+            return;
+        }
+    }
+
     const auto& client = controller.ActiveClientSpec(snapshot.selected_client);
     if (spec.show_official_launcher_path) {
         ImGui::TextUnformatted(OfficialLauncherDirText(translator));
@@ -2295,6 +2398,19 @@ void DrawLaunchMode(
         }
     }
 
+    if (spec.show_skip_official_launcher_toggle) {
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(IsChineseLocale(translator) ? "跳过官方启动器" : "Skip official launcher");
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(80.0f));
+        bool skip_official = snapshot.skip_official_launcher;
+        ImGui::BeginDisabled(snapshot.busy);
+        if (glass::Switch("##skip-official-launcher", &skip_official)) {
+            controller.SetSkipOfficialLauncher(skip_official);
+        }
+        ImGui::EndDisabled();
+    }
+
     if (spec.show_close_after_attach_toggle) {
         ImGui::Spacing();
         ImGui::AlignTextToFramePadding();
@@ -2308,6 +2424,19 @@ void DrawLaunchMode(
         ImGui::EndDisabled();
     }
 
+    if (spec.show_compatibility_mode_toggle) {
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(IsChineseLocale(translator) ? "兼容注入模式" : "Compatibility injection mode");
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - Scale(80.0f));
+        bool compat = snapshot.compatibility_mode;
+        ImGui::BeginDisabled(snapshot.busy);
+        if (glass::Switch("##compatibility-mode", &compat)) {
+            controller.SetCompatibilityMode(compat);
+        }
+        ImGui::EndDisabled();
+    }
+
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
@@ -2315,7 +2444,7 @@ void DrawLaunchMode(
     if (ImGui::BeginChild("LaunchModeContent", {0.0f, 0.0f}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
         DrawProcessOverview(controller, snapshot, translator);
 
-        // Bottom-right command row matching AnomalyLauncher pixel geometry.
+        // Bottom command row matching AnomalyLauncher pixel geometry.
         const bool has_attachable = std::any_of(snapshot.processes.begin(), snapshot.processes.end(),
             [](const auto& p) { return p.Compatible(); });
         const bool can_inject = !snapshot.busy && snapshot.core_available && has_attachable;
@@ -2328,12 +2457,31 @@ void DrawLaunchMode(
         const float inject_width = spec.show_inject_running_button
             ? (std::max)(200.0f, CommandButtonWidth(0xe8e5, inject_label))
             : 0.0f;
-        const float gap = spec.show_inject_running_button ? 12.0f : 0.0f;
+        const char* official_label = IsChineseLocale(translator) ? "打开官方启动器" : "Open Official Launcher";
+        const float official_width = spec.show_open_official_launcher_button
+            ? (std::max)(180.0f, CommandButtonWidth(0xe8b7, official_label))
+            : 0.0f;
+        const float gap_inject = spec.show_inject_running_button ? 12.0f : 0.0f;
+        const float gap_official = spec.show_open_official_launcher_button ? 12.0f : 0.0f;
 
-        ImGui::SetCursorPosY((std::max)(ImGui::GetCursorPosY() + Scale(20.0f),
-            ImGui::GetWindowHeight() - Scale(kLaunchActionRowBottom)));
+        const float row_y = (std::max)(ImGui::GetCursorPosY() + Scale(20.0f),
+            ImGui::GetWindowHeight() - Scale(kLaunchActionRowBottom));
+        if (spec.draw_launch_footer_left) {
+            ImGui::SetCursorPosY(row_y);
+            spec.draw_launch_footer_left(tab_ctx);
+        }
+        ImGui::SetCursorPosY(row_y);
         ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(),
-            ImGui::GetWindowWidth() - Scale(inject_width + gap + launch_width) - Scale(16.0f)));
+            ImGui::GetWindowWidth() - Scale(official_width + gap_official + inject_width + gap_inject + launch_width) - Scale(16.0f)));
+        if (spec.show_open_official_launcher_button) {
+            const bool can_open_official = !snapshot.busy && !snapshot.launcher_executable.empty() &&
+                (!client.require_launcher_approval || snapshot.launcher_executable_approved);
+            if (CommandButton("open-official-launcher", 0xe8b7, official_label, false, can_open_official,
+                    {official_width, kLaunchActionRowHeight})) {
+                controller.OpenOfficialLauncher();
+            }
+            ImGui::SameLine(0.0f, Scale(12.0f));
+        }
         if (spec.show_inject_running_button) {
             if (CommandButton("inject-running-process", 0xe8e5, inject_label, false, can_inject,
                     {inject_width, kLaunchActionRowHeight})) {
@@ -2530,7 +2678,8 @@ void DrawLanguageSettings(
 }
 
 void DrawPerformanceSettings(
-    LauncherController& controller, const LauncherSnapshot& snapshot, const Translator& translator) {
+    LauncherController& controller, const LauncherAppSpec& spec,
+    const LauncherSnapshot& snapshot, const Translator& translator) {
     DrawSettingsSection(translator, MessageId::LauncherSectionPerformance);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(Text(translator, MessageId::LauncherSettingFrameRateLimit));
@@ -2539,11 +2688,16 @@ void DrawPerformanceSettings(
     const auto preview = std::to_string(snapshot.frame_rate_limit) + " FPS";
     ImGui::BeginDisabled(snapshot.busy);
     if (glass::BeginCombo("##launcher-frame-rate", preview.c_str())) {
-        for (const int rate : kLauncherFrameRates) {
+        const auto draw_option = [&](int rate) {
             const auto label = std::to_string(rate) + " FPS";
             const bool selected = rate == snapshot.frame_rate_limit;
             if (ImGui::Selectable(label.c_str(), selected)) controller.SetFrameRateLimit(rate);
             if (selected) ImGui::SetItemDefaultFocus();
+        };
+        if (!spec.frame_rate_presets.empty()) {
+            for (const int rate : spec.frame_rate_presets) draw_option(rate);
+        } else {
+            for (const int rate : kLauncherFrameRates) draw_option(rate);
         }
         ImGui::EndCombo();
     }
@@ -2634,7 +2788,7 @@ void DrawSettingsMode(
         ImGui::PopTextWrapPos();
     }
     DrawLanguageSettings(controller, snapshot, translator);
-    DrawPerformanceSettings(controller, snapshot, translator);
+    DrawPerformanceSettings(controller, spec, snapshot, translator);
     DrawStartupSettings(snapshot, translator);
     DrawUpdateSettings(controller, spec, snapshot, translator);
     DrawAboutSettings(spec, translator);
@@ -2725,6 +2879,25 @@ void DrawUpdatePrompt(
             {install_w, 44.0f})) {
         controller.InstallUpdate();
     }
+    if (!update.quark_url.empty() || !update.baidu_url.empty()) {
+        ImGui::Spacing();
+        const float mirror_h = ButtonHeight(36.0f);
+        if (!update.quark_url.empty()) {
+            const char* label = IsChineseLocale(translator) ? "夸克网盘下载" : "Quark Drive";
+            if (LauncherChip(label, {0.0f, mirror_h})) {
+                const std::wstring url = Utf8Wide(update.quark_url);
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (!update.baidu_url.empty()) ImGui::SameLine(0.0f, Scale(12.0f));
+        }
+        if (!update.baidu_url.empty()) {
+            const char* label = IsChineseLocale(translator) ? "百度网盘下载" : "Baidu Drive";
+            if (LauncherChip(label, {0.0f, mirror_h})) {
+                const std::wstring url = Utf8Wide(update.baidu_url);
+                ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
+    }
     ImGui::Dummy({0.0f, Scale(8.0f)});
     ImGui::EndPopup();
     ImGui::PopStyleVar();
@@ -2733,7 +2906,8 @@ void DrawUpdatePrompt(
 void DrawLauncherFrame(
     HWND window, Graphics& graphics, LauncherController& controller, const LauncherAppSpec& spec,
     const std::string& title_utf8, const LauncherSnapshot& snapshot, int& selected_tab,
-    const Translator& translator) {
+    const Translator& translator, const std::filesystem::path& runtime_root,
+    const std::filesystem::path& payload_root) {
     if (!snapshot.busy) {
         if (const auto captured = CaptureLauncherHotkey()) controller.SetToggleKey(*captured);
     }
@@ -2791,12 +2965,30 @@ void DrawLauncherFrame(
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
     const int settings_tab = static_cast<int>(spec.extra_tabs.size()) + 1;
     if (selected_tab == 0) {
-        DrawLaunchMode(window, controller, spec, snapshot, translator);
+        DrawLaunchMode(window, graphics, controller, spec, snapshot, translator, runtime_root, payload_root);
     } else if (selected_tab == settings_tab) {
         DrawSettingsMode(window, controller, spec, snapshot, translator);
     } else {
         const auto& extra = spec.extra_tabs[static_cast<std::size_t>(selected_tab - 1)];
-        if (extra.draw) extra.draw(window, translator, g_launcher_dpi_scale, snapshot.busy);
+        if (extra.draw_with_context) {
+            LauncherTabContext tab_ctx{
+                .window = window,
+                .device = graphics.device.Get(),
+                .context = graphics.context.Get(),
+                .translator = &translator,
+                .dpi_scale = g_launcher_dpi_scale,
+                .busy = snapshot.busy,
+                .selected_client = snapshot.selected_client,
+                .game_directory = snapshot.game_directory,
+                .launcher_executable = snapshot.launcher_executable,
+                .runtime_root = runtime_root,
+                .payload_root = payload_root,
+                .request_redraw = [&graphics] { graphics.redraw_required = true; },
+            };
+            extra.draw_with_context(tab_ctx);
+        } else if (extra.draw) {
+            extra.draw(window, translator, g_launcher_dpi_scale, snapshot.busy);
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -2886,8 +3078,16 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
         : (runtime_root / L"config" / ABC_BRAND_CONFIG_INI_W);
 
     const AnalyzerConfig ini_config = AnalyzerConfig::Load(ini_path);
-    const auto loaded_cfg = LoadLauncherConfig(DefaultLauncherConfigPath(exe_dir), spec.default_theme);
+    const auto loaded_cfg = spec.load_config
+        ? spec.load_config(exe_dir)
+        : LoadLauncherConfig(DefaultLauncherConfigPath(exe_dir), spec.default_theme);
     auto initial_config = loaded_cfg.config;
+    if (!loaded_cfg.loaded) {
+        initial_config.close_after_attach = spec.default_close_after_attach;
+        initial_config.skip_official_launcher = spec.default_skip_official_launcher;
+        if (spec.default_frame_rate > 0) initial_config.frame_rate_limit = spec.default_frame_rate;
+        if (!spec.default_theme.empty()) initial_config.theme = spec.default_theme;
+    }
     if (initial_config.selected_client.empty() ||
         std::none_of(spec.clients.begin(), spec.clients.end(), [&](const auto& c) {
             return c.key == initial_config.selected_client;
@@ -2950,6 +3150,29 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
         UnregisterClassW(window_class.lpszClassName, instance);
         g_graphics = nullptr;
         return 3;
+    }
+
+    if (spec.accept_dropped_files) {
+        DragAcceptFiles(window, TRUE);
+    }
+    g_window_message_filter = spec.on_window_message;
+
+    std::jthread telemetry_worker;
+    if (spec.enable_telemetry && ini_config.telemetry_enabled) {
+        TelemetryOptions telemetry_options;
+        if (!ini_config.telemetry_endpoint.empty()) telemetry_options.endpoint = ini_config.telemetry_endpoint;
+        telemetry_options.language = LocaleName(translator->locale());
+        telemetry_options.mode = "launcher";
+        LauncherTelemetryUsage usage{
+            .theme = initial_config.theme,
+            .custom_background = !initial_config.artwork.background.empty() &&
+                initial_config.artwork.background_mode != 0,
+        };
+        if (!telemetry_options.endpoint.empty()) {
+            telemetry_worker = std::jthread([telemetry_options, usage](std::stop_token stop) {
+                ReportLauncherUsage(telemetry_options, usage, stop);
+            });
+        }
     }
 
     IMGUI_CHECKVERSION();
@@ -3035,7 +3258,8 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         DrawLauncherFrame(window, graphics, controller, spec, title_utf8, snapshot, selected_tab,
-            snapshot.translator != nullptr ? *snapshot.translator : *translator);
+            snapshot.translator != nullptr ? *snapshot.translator : *translator,
+            runtime_root, exe_dir);
         if (snapshot.restart_pending || snapshot.close_pending) {
             PostMessageW(window, WM_CLOSE, 0, 0);
         }
@@ -3059,6 +3283,9 @@ int RunLauncherApp(HINSTANCE instance, PWSTR command_line, LauncherAppSpec spec)
     }
 
     if (frame_timer != nullptr) CloseHandle(frame_timer);
+    g_window_message_filter = {};
+    telemetry_worker.request_stop();
+    if (telemetry_worker.joinable()) telemetry_worker.join();
     controller.AttachWindow(nullptr);
     glass::ShutdownRenderer();
     ImGui_ImplDX11_Shutdown();

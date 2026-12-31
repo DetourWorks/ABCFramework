@@ -22,6 +22,8 @@ inline constexpr int kLauncherDefaultFrameRate = 60;
 struct LauncherClientPaths final {
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
+    // Session-only approval flag for clients whose cached launcher path must be confirmed by the user.
+    bool launcher_executable_approved{};
 };
 
 struct LauncherThemeArtwork final {
